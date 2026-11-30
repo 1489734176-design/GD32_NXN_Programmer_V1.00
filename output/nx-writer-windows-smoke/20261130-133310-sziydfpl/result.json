@@ -1,0 +1,26 @@
+{
+  "started_utc": "2026-11-30T05:33:10.445570+00:00",
+  "python": "3.12.14 (main, Sep  1 2026, 14:17:39) [MSC v.1944 64 bit (AMD64)]",
+  "mode": "build-and-verify",
+  "roles": {
+    "full": {
+      "error": "Traceback (most recent call last):\n  File \"D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\windows_release\\build.py\", line 98, in main\n    run([sys.executable, '-B', '-m', 'PyInstaller', '--noconfirm', '--distpath', exe.parent,\n  File \"D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\windows_release\\build.py\", line 32, in run\n    subprocess.run(args, cwd=cwd, env=env, stdout=out, stderr=subprocess.STDOUT, check=True,\n  File \"C:\\Users\\mym02\\AppData\\Roaming\\uv\\python\\cpython-3.12.14-windows-x86_64-none\\Lib\\subprocess.py\", line 571, in run\n    raise CalledProcessError(retcode, process.args,\nsubprocess.CalledProcessError: Command '['D:\\\\mym\\\\NXN\\\\6.烧录器\\\\DAPlink\\\\GD32-HID\\\\GD32-HID\\\\tools\\\\.venv\\\\Scripts\\\\python.exe', '-B', '-m', 'PyInstaller', '--noconfirm', '--distpath', WindowsPath('D:/mym/NXN/6.烧录器/DAPlink/.planning/nx-freeze/20261130-133310-sziydfpl/dist'), '--workpath', WindowsPath('D:/mym/NXN/6.烧录器/DAPlink/.planning/nx-freeze/20261130-133310-sziydfpl/full'), WindowsPath('D:/mym/NXN/6.烧录器/DAPlink/GD32-HID/GD32-HID/tools/windows_release/writer.spec'), '--', 'full']' returned non-zero exit status 1.\n"
+    },
+    "customer": {
+      "error": "Traceback (most recent call last):\n  File \"D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\windows_release\\build.py\", line 97, in main\n    raise FileNotFoundError('Waiting for implementation: ' + ', '.join(missing))\nFileNotFoundError: Waiting for implementation: customer_writer.py, image_reader.py, probe_device.py\n"
+    }
+  },
+  "ok": false,
+  "packages": {
+    "PyInstaller": "6.22.3",
+    "pyinstaller-hooks-contrib": "2026.10",
+    "PyQt5": "5.15.11",
+    "PyQt5-Qt5": "5.15.2",
+    "PyQt5-sip": "12.20.1",
+    "PyUSB": "1.3.1",
+    "libusb-package": "1.0.30.1",
+    "intelhex": "2.3.0"
+  },
+  "error": "Traceback (most recent call last):\n  File \"D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\windows_release\\build.py\", line 108, in main\n    raise RuntimeError('One or more requested builds failed; release directory unchanged')\nRuntimeError: One or more requested builds failed; release directory unchanged\n",
+  "finished_utc": "2026-11-30T05:33:25.043312+00:00"
+}

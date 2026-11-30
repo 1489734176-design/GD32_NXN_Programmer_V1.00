@@ -1,0 +1,108 @@
+D:\mym\NXN\6.烧录器\DAPlink\GD32-HID\GD32-HID\tools\.venv\Scripts\python.exe -B -m PyInstaller --noconfirm --distpath D:\mym\NXN\6.烧录器\DAPlink\.planning\nx-freeze\20261130-135751-v_obttcq\dist --workpath D:\mym\NXN\6.烧录器\DAPlink\.planning\nx-freeze\20261130-135751-v_obttcq\full D:\mym\NXN\6.烧录器\DAPlink\GD32-HID\GD32-HID\tools\windows_release\writer.spec -- full
+264 INFO: PyInstaller: 6.22.3, contrib hooks: 2026.10
+264 INFO: Python: 3.12.14
+307 INFO: Platform: Windows-11-10.0.26200-SP0
+307 INFO: Python environment: D:\mym\NXN\6.烧录器\DAPlink\GD32-HID\GD32-HID\tools\.venv
+464 INFO: Module search paths (PYTHONPATH):
+['D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\windows_release',
+ 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\.planning\\nx-freeze\\20261130-135751-v_obttcq',
+ 'C:\\Users\\mym02\\AppData\\Roaming\\uv\\python\\cpython-3.12.14-windows-x86_64-none\\python312.zip',
+ 'C:\\Users\\mym02\\AppData\\Roaming\\uv\\python\\cpython-3.12.14-windows-x86_64-none\\DLLs',
+ 'C:\\Users\\mym02\\AppData\\Roaming\\uv\\python\\cpython-3.12.14-windows-x86_64-none\\Lib',
+ 'C:\\Users\\mym02\\AppData\\Roaming\\uv\\python\\cpython-3.12.14-windows-x86_64-none',
+ 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv',
+ 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages',
+ 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\windows_release',
+ 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools']
+1029 INFO: Appending 'datas' from .spec
+1029 INFO: checking Analysis
+1030 INFO: Building Analysis because Analysis-00.toc is non existent
+1030 INFO: Looking for Python shared library...
+1030 INFO: Using Python shared library: C:\Users\mym02\AppData\Roaming\uv\python\cpython-3.12.14-windows-x86_64-none\python312.dll
+1030 INFO: Running Analysis Analysis-00.toc
+1030 INFO: Target bytecode optimization level: 0
+1030 INFO: Initializing module dependency graph...
+1032 INFO: Initializing module graph hook caches...
+1046 INFO: Analyzing modules for base_library.zip ...
+2654 INFO: Processing standard module hook 'hook-encodings.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks'
+3304 INFO: Processing standard module hook 'hook-math.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks'
+4115 INFO: Processing standard module hook 'hook-pickle.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks'
+5388 INFO: Processing standard module hook 'hook-heapq.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks'
+5743 INFO: Caching module dependency graph...
+5783 INFO: Analyzing D:\mym\NXN\6.烧录器\DAPlink\GD32-HID\GD32-HID\tools\windows_release\full_entry.py
+5816 INFO: Processing standard module hook 'hook-PyQt5.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks'
+6312 INFO: Processing standard module hook 'hook-PyQt5.QtCore.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks'
+10281 INFO: Processing standard module hook 'hook-PyQt5.QtWidgets.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks'
+17161 INFO: Processing standard module hook 'hook-PyQt5.QtGui.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks'
+56189 INFO: Processing standard module hook 'hook-usb.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\windows_release\\hooks'
+56265 INFO: Processing standard module hook 'hook-_ctypes.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks'
+56314 INFO: Processing standard module hook 'hook-platform.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks'
+56351 INFO: Processing standard module hook 'hook-libusb_package.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\windows_release\\hooks'
+56354 INFO: Processing pre-safe-import-module hook 'hook-importlib_resources.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks\\pre_safe_import_module'
+56356 INFO: SetuptoolsInfo: initializing cached setuptools info...
+57028 INFO: Processing standard module hook 'hook-importlib_resources.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks'
+57054 INFO: Processing pre-safe-import-module hook 'hook-zipp.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks\\pre_safe_import_module'
+57055 INFO: Setuptools: 'zipp' appears to be a setuptools-vendored copy - creating alias to 'setuptools._vendor.zipp'!
+57062 INFO: Processing standard module hook 'hook-setuptools.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks'
+57076 INFO: Processing pre-safe-import-module hook 'hook-distutils.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks\\pre_safe_import_module'
+57114 INFO: Processing standard module hook 'hook-sysconfig.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks'
+57120 INFO: Processing pre-safe-import-module hook 'hook-jaraco.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks\\pre_safe_import_module'
+57121 INFO: Setuptools: 'jaraco' appears to be a full setuptools-vendored copy - creating alias to 'setuptools._vendor.jaraco'!
+57129 INFO: Processing pre-safe-import-module hook 'hook-more_itertools.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks\\pre_safe_import_module'
+57131 INFO: Setuptools: 'more_itertools' appears to be a setuptools-vendored copy - creating alias to 'setuptools._vendor.more_itertools'!
+57257 INFO: Processing standard module hook 'hook-_osx_support.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks'
+57261 INFO: Processing pre-safe-import-module hook 'hook-typing_extensions.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks\\pre_safe_import_module'
+57269 INFO: Processing pre-safe-import-module hook 'hook-packaging.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks\\pre_safe_import_module'
+57570 INFO: Processing standard module hook 'hook-setuptools._vendor.jaraco.text.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks'
+57808 INFO: Processing pre-safe-import-module hook 'hook-backports.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks\\pre_safe_import_module'
+57809 INFO: Setuptools: 'backports' appears to be a full setuptools-vendored copy - creating alias to 'setuptools._vendor.backports'!
+58287 INFO: Processing pre-safe-import-module hook 'hook-tomli.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks\\pre_safe_import_module'
+58292 INFO: Setuptools: 'tomli' appears to be a setuptools-vendored copy - creating alias to 'setuptools._vendor.tomli'!
+58822 INFO: Processing pre-safe-import-module hook 'hook-wheel.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks\\pre_safe_import_module'
+58823 INFO: Setuptools: 'wheel' appears to be a setuptools-vendored copy - creating alias to 'setuptools._vendor.wheel'!
+58866 INFO: Processing standard module hook 'hook-sqlite3.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks'
+59454 INFO: Processing standard module hook 'hook-difflib.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks'
+59648 INFO: Processing standard module hook 'hook-PyQt5.QtNetwork.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks'
+60888 INFO: Processing module hooks (post-graph stage)...
+60894 WARNING: Hidden import "importlib_resources.trees" not found!
+60894 WARNING: Hidden import "sip" not found!
+61064 INFO: Processing standard module hook 'hook-webbrowser.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks'
+61135 INFO: Processing standard module hook 'hook-multiprocessing.util.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks'
+61275 INFO: Processing standard module hook 'hook-xml.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks'
+61533 INFO: Performing binary vs. data reclassification (104 entries)
+61554 INFO: Looking for ctypes DLLs
+61575 INFO: Analyzing run-time hooks ...
+61577 INFO: Including run-time hook 'pyi_rth_inspect.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks\\rthooks'
+61579 INFO: Including run-time hook 'pyi_rth_pyqt5.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks\\rthooks'
+61581 INFO: Processing pre-find-module-path hook 'hook-_pyi_rth_utils.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks\\pre_find_module_path'
+61583 INFO: Processing standard module hook 'hook-_pyi_rth_utils.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks'
+61586 INFO: Including run-time hook 'pyi_rth_pkgutil.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks\\rthooks'
+61587 INFO: Including run-time hook 'pyi_rth_usb.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\_pyinstaller_hooks_contrib\\rthooks'
+61589 INFO: Including run-time hook 'pyi_rth_setuptools.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks\\rthooks'
+61590 INFO: Including run-time hook 'pyi_rth_multiprocessing.py' from 'D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyInstaller\\hooks\\rthooks'
+61599 INFO: Creating base_library.zip...
+61618 INFO: Looking for dynamic libraries
+62156 INFO: Extra DLL search directories (AddDllDirectory): ['D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyQt5\\Qt5\\bin']
+62156 INFO: Extra DLL search directories (PATH): ['D:\\mym\\NXN\\6.烧录器\\DAPlink\\GD32-HID\\GD32-HID\\tools\\.venv\\Lib\\site-packages\\PyQt5\\Qt5\\bin']
+63155 INFO: Warnings written to D:\mym\NXN\6.烧录器\DAPlink\.planning\nx-freeze\20261130-135751-v_obttcq\full\writer\warn-writer.txt
+63198 INFO: Graph cross-reference written to D:\mym\NXN\6.烧录器\DAPlink\.planning\nx-freeze\20261130-135751-v_obttcq\full\writer\xref-writer.html
+63269 INFO: checking PYZ
+63269 INFO: Building PYZ because PYZ-00.toc is non existent
+63269 INFO: Building PYZ (ZlibArchive) D:\mym\NXN\6.烧录器\DAPlink\.planning\nx-freeze\20261130-135751-v_obttcq\full\writer\PYZ-00.pyz
+63615 INFO: Building PYZ (ZlibArchive) D:\mym\NXN\6.烧录器\DAPlink\.planning\nx-freeze\20261130-135751-v_obttcq\full\writer\PYZ-00.pyz completed successfully.
+63633 INFO: checking PKG
+63633 INFO: Building PKG because PKG-00.toc is non existent
+63633 INFO: Building PKG (CArchive) NX-Writer.pkg
+73940 INFO: Building PKG (CArchive) NX-Writer.pkg completed successfully.
+73944 INFO: Bootloader D:\mym\NXN\6.烧录器\DAPlink\GD32-HID\GD32-HID\tools\.venv\Lib\site-packages\PyInstaller\bootloader\Windows-64bit-intel\runw.exe
+73944 INFO: checking EXE
+73944 INFO: Building EXE because EXE-00.toc is non existent
+73944 INFO: Building EXE from EXE-00.toc
+73944 INFO: Copying bootloader EXE to D:\mym\NXN\6.烧录器\DAPlink\.planning\nx-freeze\20261130-135751-v_obttcq\dist\NX-Writer.exe
+74025 INFO: Copying icon to EXE
+74086 INFO: Copying 0 resources to EXE
+74086 INFO: Embedding manifest in EXE
+74145 INFO: Appending PKG archive to EXE
+74285 INFO: Fixing EXE headers
+74814 INFO: Building EXE from EXE-00.toc completed successfully.
+74818 INFO: Build complete! The results are available in: D:\mym\NXN\6.烧录器\DAPlink\.planning\nx-freeze\20261130-135751-v_obttcq\dist

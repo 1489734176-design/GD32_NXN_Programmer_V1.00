@@ -1,11 +1,15 @@
 """Publish a local package over HTTP/SQLite and install it on a USB protocol model."""
+import os
+import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import remote_image_flow
 from remote_image import RemoteImage
+from image_reader import ImageReader
 from remote_image_client import RemoteImageClient, RemoteImageRejected
 from remote_image_device import CommittedImageError, export_image
 from remote_image_server import create_server
@@ -57,6 +61,32 @@ class TransferTests(unittest.TestCase):
             self.flow.pull_image(self.customer, self.target, 12, 'code')
         self.assertEqual(self.customer.query(12, 'code')['remaining'], 1)
         self.assertEqual(self.target.current, 1)
+
+    def test_client_transfer_and_rollback_never_open_host_files_for_writing(self):
+        self.publisher.publish(self.image, 'ram', 2)
+        reader = ImageReader(self.publisher.url)
+        owner = threading.get_ident()
+        active = True
+        writes = []
+
+        def observe(event, args):
+            if not active or threading.get_ident() != owner:
+                return  # Server uses its own SQLite database in a different thread.
+            if event in ('tempfile.mkdtemp', 'tempfile.mkstemp', 'os.mkdir', 'os.rename') or (
+                    event == 'open' and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC)):
+                writes.append(event)
+
+        sys.addaudithook(observe)
+        try:
+            self.assertEqual(reader.query(12, 'ram')['used'], 0)
+            self.assertEqual(self.flow.pull_image(reader, self.target, 12, 'ram')['used'], 1)
+            self.assertEqual(export_image(self.target, 12), self.image)
+            self.target.fail_push = 'stg.dat'
+            with self.assertRaisesRegex(RuntimeError, '已扣'):
+                self.flow.pull_image(reader, self.target, 12, 'ram')
+        finally:
+            active = False
+        self.assertEqual(writes, [])
 
     def test_confirmed_write_with_cleanup_warning_remains_successful(self):
         from remote_image_device import InstalledImage

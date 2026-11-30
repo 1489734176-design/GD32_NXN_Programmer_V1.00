@@ -1,0 +1,26 @@
+{
+  "exe_sha256": "ada29cbda257903990d51ae2e979245499b456c69de1dd0ac3ddc18658a7f4ac",
+  "bytes": 41547290,
+  "pe_subsystem": "WINDOWS_GUI",
+  "carchive_entries": 195,
+  "pyz_modules": 393,
+  "zip_members": 155,
+  "assets": {
+    "nxn_brand.png": "9e90c05448e98674934183ab88f007bd648200fa7675aea1247cfd3df6cb2a14"
+  },
+  "usb_dll_sha256": "698752cd7f4634c36a7e5dd18006ef27b839fd851db571b3991c750351d8bf55",
+  "compared_live_key": true,
+  "project_sources": {
+    "customer_writer.py": "198a0e81b04e0c3f4c2965d3664c8e26e419f2f136a50d2280a421397179ed87",
+    "desktop_qt.py": "ba0f08c01a2e66fd3a1a02b082b3738e52f4e35988190d460fe0ba68b5a3d41f",
+    "frozen_smoke.py": "266d055d485f158e9542dc4ed6b7778134385e7cbd77813edca41c58fb61e767",
+    "image_details.py": "2983d5358577a4b9e23ec7be2fba23507f00480690abd13aae4f7493416ec09d",
+    "image_reader.py": "8308c486e1c3a0642021d6f367866a544baaa869acf942038459b5ea6696d177",
+    "image_tool.py": "9afa87aa064eccfcac6bcb4aee714713b4bf9b06a7ce623c95622262bae2de5b",
+    "opt_config.py": "f644e1c0c11e2c416de5d4af781e8002c285002d1a6cce7ee75bcb975102206f",
+    "probe_device.py": "1ffaacf3b7edcc5718492883306f870c7521169f28fdaf5e11d1fcc9b091958d",
+    "remote_image.py": "ca0dd8e05bf92c37c309d66a5deb72cecdb31f94bce88042c5b9402f33cf4915",
+    "remote_image_device.py": "b6871f1988c679f48d91a0e4e1f1f7ced56a362fab7800579c7bb93e0cd3a81b",
+    "remote_image_flow.py": "d52be2b16b32d16861707b3b87215978cb71bee335f0d095a7cf85504f18bf3a"
+  }
+}

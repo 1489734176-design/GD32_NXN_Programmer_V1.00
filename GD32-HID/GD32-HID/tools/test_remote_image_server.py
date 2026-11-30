@@ -46,14 +46,53 @@ class ServiceTests(unittest.TestCase):
                                  channel_b=False, quota_enabled=True, quota_remaining=73,
                                  program=b"\x01\x05\xff", algorithm=(fixtures / "MM32G001-OPT_ext.bin").read_bytes())
 
-    def request(self, path, body=None, headers=None):
+    def request(self, path, body=None, headers=None, *, response_headers=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=2)
         try:
             connection.request("GET" if body is None else "POST", path, body, headers or {})
             response = connection.getresponse()
+            if response_headers is not None:
+                response_headers.update(response.headers.items())
             return response.status, response.read()
         finally:
             connection.close()
+
+    def test_browser_home_lists_only_metadata_and_does_not_charge(self):
+        self.assertIn('暂无已发布镜像', self.request('/')[1].decode())
+        self.client.publish(replace(self.image, desc='<safe>'), 'private-code', 2)
+        headers = {}
+        status, body = self.request('/', response_headers=headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers['Content-Type'], 'text/html; charset=utf-8')
+        self.assertEqual(headers['Cache-Control'], 'no-store')
+        self.assertIn("frame-ancestors 'none'", headers['Content-Security-Policy'])
+        page = body.decode()
+        for value in (str(self.db.parent), '打开文件夹', '017', 'app.bin', '&lt;safe&gt;'):
+            self.assertIn(value, page)
+        for value in ('<safe>', 'private-code', self.key, base64.b64encode(self.image.encode()).decode()):
+            self.assertNotIn(value, page)
+        self.assertEqual(self.reader.query(17, 'private-code')['used'], 0)
+        for path in ('/publisher.key', '/images.sqlite3', '/local/open-folder'):
+            self.assertEqual(self.request(path)[0], 404)
+
+    def test_folder_action_requires_loopback_and_same_origin_and_uses_fixed_path(self):
+        host = f'127.0.0.1:{self.server.server_port}'
+        origin = {'Origin': 'http://' + host}
+        with patch('os.startfile', create=True) as show:
+            for headers in ({}, {'Origin': 'null'}, {'Origin': 'https://other.invalid'},
+                            dict(origin, Host='other.invalid'), dict(origin, **{'Sec-Fetch-Site':'cross-site'})):
+                self.assertEqual(self.request('/local/open-folder', b'', headers)[0], 403)
+            self.assertEqual(self.request('/', headers={'Host':'other.invalid'})[0], 403)
+            self.assertEqual(self.request('/local/open-folder', b'path=C:/', origin)[0], 400)
+            from remote_image_server import Handler
+            with patch.object(Handler, 'address_string', return_value='192.0.2.17'):
+                self.assertEqual(self.request('/', headers={'Host':host})[0], 403)
+                self.assertEqual(self.request('/local/open-folder', b'', origin)[0], 403)
+            show.assert_not_called()
+            headers = {}
+            self.assertEqual(self.request('/local/open-folder', b'', origin, response_headers=headers), (303, b''))
+            self.assertEqual(headers['Location'], '/')
+            show.assert_called_once_with(self.db.parent.resolve())
 
     def test_publish_query_claim_and_database_persistence(self):
         status, body = self.request("/health")

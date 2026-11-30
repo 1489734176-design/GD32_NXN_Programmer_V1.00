@@ -3,6 +3,7 @@ import argparse
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import secrets
@@ -10,6 +11,7 @@ import sqlite3
 import tempfile
 from contextlib import closing
 from datetime import datetime, timezone
+from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from uuid import uuid4
@@ -58,6 +60,12 @@ class ImageStore:
         db = sqlite3.connect(self.path, timeout=10)
         db.row_factory = sqlite3.Row
         return db
+
+    def published_entries(self):
+        # The browser must never load packages, extraction-code hashes or key material.
+        with closing(self.connect()) as db:
+            return db.execute("""SELECT slot, published_at, summary, allowance, used
+                                 FROM images ORDER BY slot""").fetchall()
 
     def publish(self, slot, code, request):
         limit = request.get("limit")
@@ -110,6 +118,33 @@ class ImageStore:
         return response
 
 
+def _home_page(store):
+    lines = []
+    for entry in store.published_entries():
+        summary = json.loads(entry["summary"])
+        published = datetime.fromisoformat(entry["published_at"]).astimezone()
+        cells = (f'{entry["slot"]:03d}', summary.get("program_name") or "—",
+                 summary.get("desc") or "—", published.strftime("%Y-%m-%d %H:%M:%S"),
+                 f'{entry["used"]} / {entry["allowance"]}')
+        lines.append("<tr>" + "".join(f"<td>{escape(str(cell))}</td>" for cell in cells) + "</tr>")
+    rows = "".join(lines) or '<tr><td colspan="5">暂无已发布镜像</td></tr>'
+    return f"""<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>本机镜像库 · NX Writer</title><style>
+body{{font:16px/1.6 system-ui,sans-serif;color:#182535;background:#f3f6f8;margin:0}}
+main{{max-width:64rem;margin:3rem auto;padding:0 1rem}}section{{background:white;padding:1.4rem;border-radius:.65rem;margin:1rem 0}}
+h1,h2,p,form{{margin:0 0 .65rem}}h2{{font-size:1.15rem}}code{{overflow-wrap:anywhere}}
+button{{background:#145d75;color:white;border:0;border-radius:.35rem;padding:.55rem 1rem;font:inherit;cursor:pointer}}
+.table{{overflow-x:auto}}table{{border-collapse:collapse;width:100%}}th,td{{text-align:left;border-bottom:1px solid #dce3e8;padding:.55rem}}
+</style></head><body><main><h1>本机镜像库</h1>
+<section><h2>存储文件夹</h2><p><code>{escape(str(store.path.parent.resolve()))}</code></p>
+<form method="post" action="/local/open-folder"><button type="submit">打开文件夹</button></form>
+<p>在本机资源管理器中打开。已发布的固件保存在 images.sqlite3 数据库里，不是单独的 BIN 文件。</p></section>
+<section><h2>已发布镜像（{len(lines)}）</h2><p>查看此列表不会扣减领取次数。</p><div class="table">
+<table><thead><tr><th>镜像号</th><th>主程序</th><th>说明</th><th>发布时间（本机）</th><th>已领取 / 允许</th></tr></thead>
+<tbody>{rows}</tbody></table></div></section></main></body></html>""".encode("utf-8")
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 10
 
@@ -126,11 +161,58 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _require_local_browser(self):
+        port = self.server.server_port
+        hosts = self.headers.get_all("Host", [])
+        if (not ipaddress.ip_address(self.address_string()).is_loopback or len(hosts) != 1
+                or hosts[0] not in (f"127.0.0.1:{port}", f"localhost:{port}")
+                or "Forwarded" in self.headers or "X-Forwarded-For" in self.headers):
+            raise Rejected(403, "此页面仅允许发布电脑本机访问")
+        return "http://" + hosts[0]
+
     def do_GET(self):
-        if self.path == "/health":
+        if self.path == "/":
+            try:
+                self._require_local_browser()
+                page = _home_page(self.server.store)
+            except Rejected as exc:
+                self.send_json(exc.status, {"error": str(exc)})
+                return
+            except (sqlite3.Error, ValueError, TypeError):
+                self.send_json(503, {"error": "暂时无法读取镜像列表"})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
+                             "base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+            self.send_header("Referrer-Policy", "same-origin")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+        elif self.path == "/health":
             self.send_json(200, {"status": "ok"})
         else:
             self.send_json(404, {"error": "未知的镜像服务接口"})
+
+    def _open_folder(self):
+        origin = self._require_local_browser()
+        if (self.headers.get_all("Origin", []) != [origin] or
+                self.headers.get_all("Sec-Fetch-Site", []) not in ([], ["same-origin"])):
+            raise Rejected(403, "请从本机镜像库页面打开文件夹")
+        if ("Transfer-Encoding" in self.headers or
+                self.headers.get_all("Content-Length", []) not in ([], ["0"])):
+            raise Rejected(400, "打开文件夹不接受参数")
+        try:
+            os.startfile(self.server.store.path.parent.resolve())
+        except (OSError, AttributeError):
+            raise Rejected(503, "无法打开资源管理器，请将首页显示的目录复制到资源管理器") from None
+        self.send_response(303)
+        self.send_header("Location", "/")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def read_json(self, maximum):
         lengths = self.headers.get_all("Content-Length", [])
@@ -153,6 +235,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
+            if self.path == "/local/open-folder":
+                self._open_folder()
+                return
             if self.path not in ("/v1/publish", "/v1/query", "/v1/claim"):
                 raise Rejected(404, "未知的镜像服务接口")
             publish = self.path == "/v1/publish"

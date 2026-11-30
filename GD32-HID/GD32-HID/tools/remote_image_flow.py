@@ -2,6 +2,13 @@
 from remote_image_device import CommittedImageError, install_image, preflight
 
 
+class ChargedPullError(RuntimeError):
+    def __init__(self, receipt, detail):
+        self.receipt = receipt
+        self.detail = detail
+        super().__init__(receipt + detail)
+
+
 def pull_image(client, device, slot, code):
     info = client.query(slot, code)
     if info['remaining'] == 0:
@@ -12,9 +19,9 @@ def pull_image(client, device, slot, code):
     try:
         installed = install_image(device, slot, image)
     except CommittedImageError as exc:
-        raise RuntimeError(f"{charge}镜像 {slot:03d} 已写入，请在烧录器上核对当前选择。{exc}") from exc
+        raise ChargedPullError(charge, f"镜像 {slot:03d} 已写入，请在烧录器上核对当前选择。{exc}") from exc
     except Exception as exc:
-        raise RuntimeError(f"{charge}烧录器未确认镜像 {slot:03d} 写入成功：{exc}") from exc
+        raise ChargedPullError(charge, f"烧录器未确认镜像 {slot:03d} 写入成功：{exc}") from exc
     result = dict(receipt, device_display_name=installed.display_name)
     if installed.warning:
         result['warning'] = installed.warning

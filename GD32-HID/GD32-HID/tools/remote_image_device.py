@@ -1,9 +1,7 @@
 """Read and apply portable images using the programmer's existing USB commands."""
 from dataclasses import dataclass
 from hashlib import sha256
-from pathlib import Path
 import re
-from tempfile import TemporaryDirectory
 
 from image_tool import (
     IMAGE_BANK_SIZE, IMAGE_BANK_VERSION, IMAGE_FW_MAX, IMAGE_ID_NONE, IMAGE_RECORD_SIZE,
@@ -69,11 +67,8 @@ def _read(device, path, maximum):
     size = device.file_size(path)
     if size is None or not 0 < size <= maximum:
         raise RuntimeError(f"设备文件缺失或长度无效：{path}")
-    with TemporaryDirectory() as directory:
-        local = Path(directory) / "asset"
-        received = device.pull(path, str(local))
-        data = local.read_bytes()
-    if len(data) != size or received != size:
+    data = device.pull_bytes(path, size)
+    if len(data) != size:
         raise RuntimeError(f"设备文件读取不完整：{path}（{len(data)}/{size} B）")
     return data
 
@@ -285,10 +280,7 @@ def preflight(device, slot, info):
 
 
 def _push(device, path, data):
-    with TemporaryDirectory() as directory:
-        local = Path(directory) / "asset"
-        local.write_bytes(data)
-        sent = device.push(str(local), path)
+    sent = device.push_bytes(path, data)
     if sent != len(data) or device.file_size(path) != len(data):
         raise RuntimeError(f"设备文件写入不完整：{path}")
 

@@ -1,0 +1,34 @@
+{
+  "exe_sha256": "e81998d120de9729e03bb134fac8f1fcd4f93dc1d63eb4725556d1779ada2675",
+  "bytes": 42837893,
+  "pe_subsystem": "WINDOWS_GUI",
+  "carchive_entries": 203,
+  "pyz_modules": 409,
+  "zip_members": 155,
+  "assets": {
+    "nxn_brand.png": "9e90c05448e98674934183ab88f007bd648200fa7675aea1247cfd3df6cb2a14",
+    "chip_config.json": "2080b3dbf9314b2f84b16b1f464561ea12894ccae70d4aa0ea955aa14d5c34ef",
+    "algorithms/MM32G001-OPT_ext.bin": "e57044eef0df86f37b894929260e94e0b990f1f0ff8e9664b11da109a3201012",
+    "algorithms/MM32SPIN0230-OPT_ext.bin": "d5f480439b4cf26c382ef92fd07fa48fe72317d8ddd84eaccbee4052c2043359"
+  },
+  "usb_dll_sha256": "698752cd7f4634c36a7e5dd18006ef27b839fd851db571b3991c750351d8bf55",
+  "compared_live_key": true,
+  "project_sources": {
+    "daplink_manager.py": "5374c1afdbaa2fcad3888cd7ec0e491f933d7718defa59352ba93bd34b5fd60b",
+    "desktop_qt.py": "ba0f08c01a2e66fd3a1a02b082b3738e52f4e35988190d460fe0ba68b5a3d41f",
+    "frozen_smoke.py": "444b5e9f2d27f155c2b8c7e3d2d7d3eb091040509f912119e4b7169e1a06b407",
+    "full_writer.py": "297a33e7543990b90717b1da4d956493495eb97ecd9dc35ab03e65b5fb25362e",
+    "image_details.py": "2983d5358577a4b9e23ec7be2fba23507f00480690abd13aae4f7493416ec09d",
+    "image_reader.py": "8308c486e1c3a0642021d6f367866a544baaa869acf942038459b5ea6696d177",
+    "image_tool.py": "9afa87aa064eccfcac6bcb4aee714713b4bf9b06a7ce623c95622262bae2de5b",
+    "local_program.py": "7de2771d2d3556b4d2afabc42a97ce7f69f21974d9e716768c93c848c5acbb35",
+    "opt_config.py": "f644e1c0c11e2c416de5d4af781e8002c285002d1a6cce7ee75bcb975102206f",
+    "probe_device.py": "d3d7fa273c843285a9a5164407fcafbe196c33a92b171276b26b194471abe7a9",
+    "remote_image.py": "ca0dd8e05bf92c37c309d66a5deb72cecdb31f94bce88042c5b9402f33cf4915",
+    "remote_image_client.py": "cfac2ee2144e1b5b7c79b9ec94ddec161598df0c94cdc2988a6227f6b2134cd4",
+    "remote_image_device.py": "0c6796ee00deb2e6c4de891da0461b5b99f27ea17987b45d6e52d64c7a83fe65",
+    "remote_image_dialog.py": "5d10af628618d175f5a215aea5f63df2f1c99e46a9fb78fcbff5d8544323469b",
+    "remote_image_flow.py": "d52be2b16b32d16861707b3b87215978cb71bee335f0d095a7cf85504f18bf3a",
+    "remote_image_server.py": "99548ec438ecc5276e2bf7b20dde00ba8db8946b432789bba571259590d8505f"
+  }
+}

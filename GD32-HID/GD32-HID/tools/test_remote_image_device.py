@@ -2,7 +2,6 @@
 import struct
 import unittest
 from dataclasses import replace
-from pathlib import Path
 
 from image_tool import IMAGE_REC_DISPLAY_NAME, bank_crc, empty_record, pack_record, parse_bank, unpack_record
 
@@ -92,17 +91,17 @@ class MemoryProbe:
     def get_free(self):
         return dict(free_kb=self.free_kb, total_kb=16000)
 
-    def pull(self, remote, local, callback=None):
+    def pull_bytes(self, remote, maximum):
         data = self.files[remote.lower()]
+        if len(data) > maximum:
+            raise ValueError('oversize file')
         if self.short_read == remote.lower():
             data = data[:-1]
-        Path(local).write_bytes(data)
-        return len(data)
+        return data
 
-    def push(self, local, remote, callback=None):
+    def push_bytes(self, remote, data):
         self.current = 255  # Opening any file for write invalidates the live selection.
         self.written.append(remote.lower())
-        data = Path(local).read_bytes()
         self.files[remote.lower()] = data
         if self.fail_push and self.fail_push in remote:
             self.files[remote.lower()] = data[:1]
