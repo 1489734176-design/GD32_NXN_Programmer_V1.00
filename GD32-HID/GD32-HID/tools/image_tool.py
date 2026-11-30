@@ -33,6 +33,8 @@ IMAGE_BANK_VALID = 0x01
 IMAGE_REC_VALID = 0x01
 IMAGE_REC_OPT = 0x02
 IMAGE_REC_SUM = 0x04
+IMAGE_REC_DISPLAY_NAME = 0x20
+IMAGE_CAP_DISPLAY_NAME = 0x01
 IMAGE_FW_MAX = 102400
 IMAGE_ID_NONE = 0xFF
 
@@ -185,6 +187,11 @@ def opt_name_for(program: str) -> str:
     dot = program.rfind(".")
     base = program[:dot] if dot > 0 else program
     return base + "_opt.bin"
+
+
+def display_program_name(slot: int, program: str) -> str:
+    """The programmer screen shows the basename without its current slot prefix."""
+    return program.removeprefix(f"{slot:03d}_")
 
 
 def build_opt_bytes(chip: dict, encrypt: bool) -> bytes:

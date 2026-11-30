@@ -7,21 +7,29 @@ from tempfile import TemporaryDirectory
 
 from image_tool import (
     IMAGE_BANK_SIZE, IMAGE_BANK_VERSION, IMAGE_FW_MAX, IMAGE_ID_NONE, IMAGE_RECORD_SIZE,
-    IMAGE_REC_OPT, IMAGE_REC_SUM, IMAGE_REC_VALID, IMAGE_SLOTS, bank_crc, build_bank,
-    commit_detail_text, empty_record, pack_record, sum32, unpack_record,
+    IMAGE_REC_DISPLAY_NAME, IMAGE_REC_OPT, IMAGE_REC_SUM, IMAGE_REC_VALID, IMAGE_SLOTS,
+    bank_crc, build_bank, commit_detail_text, display_program_name, empty_record, pack_record,
+    sum32, unpack_record,
 )
 from remote_image import RemoteImage, validate_filename, validate_summary
 
 
-BIN = "0:/download/bin/"
-ALGO = "0:/download/firmware/"
-STAGE = "0:/download/stg.dat"
+DOWNLOAD = "0:/download/"
+BIN = DOWNLOAD + "bin/"
+ALGO = DOWNLOAD + "firmware/"
+STAGE = DOWNLOAD + "stg.dat"
 CHANNEL_SET = 0x08
 CHANNEL_B = 0x10
 # The firmware copies both reserved bytes unchanged. Old/locally created
 # records contain zero. Track which assets this importer actually created.
 _OWNER_TAG = 0xD7
-_OWNER_BITS = {"algorithm": 1, "program": 2, "opt": 4}
+_OWNER_BITS = {"algorithm": 1, "program": 2, "opt": 4, "display_name": 8}
+
+
+@dataclass(frozen=True)
+class InstalledImage:
+    display_name: str
+    warning: str | None = None
 
 
 class CommittedImageError(RuntimeError):
@@ -101,6 +109,23 @@ def _saved_quota(device, name, current):
     return _read_quota(device, name, restore=True)
 
 
+def _saved_program_name(device, rec):
+    physical = rec["bin"]
+    if not rec["flags"] & IMAGE_REC_DISPLAY_NAME or len(physical) > 28:
+        return physical  # FatFs permits at most 32 characters including ".nam".
+    path = DOWNLOAD + physical + ".nam"
+    size = device.file_size(path)
+    if size is None or not 1 <= size <= 31:
+        return physical
+    data = _read(device, path, size)  # A USB or short-read error must reach the caller.
+    try:
+        name = data.decode("ascii")
+        validate_filename(name)
+    except ValueError:
+        return physical
+    return name
+
+
 def export_image(device, slot, *, quota_setting=None):
     """Read an indexed slot with its saved balance or a publisher-supplied burn limit."""
     device.ensure_connection()
@@ -113,6 +138,7 @@ def export_image(device, slot, *, quota_setting=None):
         raise RuntimeError(f"镜像 {slot:03d} 为空")
     for name in (rec["algo"], rec["bin"]):
         validate_filename(name)  # Check the basename before any USB file access.
+    program_name = _saved_program_name(device, rec)
     program = _read(device, BIN + rec["bin"], IMAGE_FW_MAX)
     if rec["flags"] & IMAGE_REC_SUM and sum32(program) != rec["checksum"]:
         raise RuntimeError(f"镜像 {slot:03d} 的主程序 SUM32 与存档不符")
@@ -128,7 +154,7 @@ def export_image(device, slot, *, quota_setting=None):
     if _image_info(device, slot) != info or _record(device, slot) != raw:
         raise RuntimeError("读取期间镜像表已更改，请重试")
     channel = bool(rec["flags"] & CHANNEL_B) if rec["flags"] & CHANNEL_SET else None
-    return RemoteImage(slot, rec["chip"], rec["desc"], rec["bin"], rec["algo"], channel,
+    return RemoteImage(slot, rec["chip"], rec["desc"], program_name, rec["algo"], channel,
                        enabled, remaining, program, algo, opt)
 
 
@@ -146,8 +172,9 @@ def _file(device, summary, kind, path, in_use):
     old = device.file_size(path)
     if old is None:
         return None if path.lower() in in_use else _File(kind, path, size, True)
-    if kind == "program" and path.lower() not in in_use:
-        # Identical bytes can be a manual task with its own quota ledger.
+    if kind == "program":
+        # Every claim starts a batch. Its named SET must never reset statistics
+        # for an existing slot or a manually selected file before the commit.
         return None
     if old == size and sha256(_read(device, path, size)).hexdigest() == summary[kind + "_sha256"]:
         return _File(kind, path, size, False)
@@ -156,25 +183,33 @@ def _file(device, summary, kind, path, in_use):
 
 def _paths(rec):
     if not rec["valid"]:
-        return ()
-    names = [ALGO + rec["algo"], BIN + rec["bin"]]
+        return {}
+    names = {"algorithm": ALGO + rec["algo"], "program": BIN + rec["bin"]}
     if rec["flags"] & IMAGE_REC_OPT:
-        names.append(BIN + _opt_name(rec["bin"]))
-    return tuple(path.lower() for path in names)
+        names["opt"] = BIN + _opt_name(rec["bin"])
+    if rec["flags"] & IMAGE_REC_DISPLAY_NAME:
+        names["display_name"] = DOWNLOAD + rec["bin"] + ".nam"
+    return {kind: path.lower() for kind, path in names.items()}
 
 
-def _names(preferred, prefix, fingerprint):
+def _names(preferred, prefix, fingerprint, alternate=None):
     yield preferred
+    if alternate and alternate != preferred:
+        try:
+            validate_filename(alternate)  # Stripping a prefix can expose a reserved FAT name.
+        except ValueError:
+            pass
+        else:
+            yield alternate
     # Keep a non-overwriting alternative if even a hash-prefixed name collides.
     for index in range(256):
         suffix = "" if index == 0 else f"-{index:x}"
         yield f"{prefix}{fingerprint[:12]}{suffix}.bin"
 
 
-def _plan_files(device, slot, summary, info, records):
+def _plan_files(device, slot, summary, records):
     entries = [unpack_record(raw) for raw in records]
-    others = {path for rec in entries if rec["id"] != slot for path in _paths(rec)}
-    live = others.union(_paths(entries[slot]))
+    live = {path for rec in entries for path in _paths(rec).values()}
     for algo in _names(summary["algorithm_name"], "rimg-a-", summary["algorithm_sha256"]):
         algorithm = _file(device, summary, "algorithm", ALGO + algo, live)
         if algorithm:
@@ -185,25 +220,28 @@ def _plan_files(device, slot, summary, info, records):
     balance = (summary["quota_enabled"], summary["quota_remaining"])
     key = f'{summary["program_sha256"]}|{summary["opt_sha256"]}|{balance}'
     digest = sha256(key.encode("ascii")).hexdigest()
-    for name in _names(summary["program_name"], f"{slot:03d}_r", digest):
+    original = summary["program_name"]
+    visible = display_program_name(slot, original)
+    for name in _names(original, f"{slot:03d}_r", digest, visible):
         main = BIN + name
-        if main.lower() in others:
-            continue  # Quotas are bound to the program basename, even if bytes match.
         program = _file(device, summary, "program", main, live)
         if not program:
             continue
         files = [algorithm, program]
         if summary["opt_size"]:
-            opt = _file(device, summary, "opt", BIN + _opt_name(name), live)
+            opt_name = _opt_name(name)
+            if len(opt_name) > 32:
+                continue
+            opt = _file(device, summary, "opt", BIN + opt_name, live)
             if not opt:
                 continue
             files.append(opt)
-        if main.lower() in live:
-            # A live quota must never change ahead of the atomic index commit.
-            if main.lower() != (BIN + entries[slot]["bin"]).lower() or (
-                    _saved_quota(device, name, info["current"]) != balance):
+        if name != original:
+            label = DOWNLOAD + name + ".nam"
+            if len(name) > 28 or label.lower() in live or device.file_size(label) is not None:
                 continue
-        return algo, name, files, main.lower() not in live
+            files.append(_File("display_name", label, len(original), True))
+        return algo, name, files
     raise RuntimeError("设备上未找到可用的主程序文件名")
 
 
@@ -214,14 +252,14 @@ def _prepare(device, slot, summary):
     info = _image_info(device, slot)
     records = ([_record(device, i) for i in range(IMAGE_SLOTS)] if info["flags"] & 1
                else [empty_record(i) for i in range(IMAGE_SLOTS)])
-    for directory in ("0:/download/", BIN, ALGO):
+    for directory in (DOWNLOAD, BIN, ALGO):
         try:
             device.list_dir(directory)
         except FileNotFoundError:
             device.mkdir(directory)
             device.list_dir(directory)
     _read_quota(device, None)
-    algo, name, files, set_quota = _plan_files(device, slot, summary, info, records)
+    algo, name, files = _plan_files(device, slot, summary, records)
     capacity = device.get_free()
     free, total = capacity["free_kb"], capacity["total_kb"]
     if type(free) is not int or type(total) is not int or not 0 <= free <= total or total <= 0:
@@ -237,7 +275,7 @@ def _prepare(device, slot, summary):
         raise RuntimeError(f"烧录器空间不足，需要约 {(need + 1023) // 1024} KiB，剩余 {free} KiB")
     if _image_info(device, slot) != info:
         raise RuntimeError("预检期间镜像表已更改，请重试")
-    return info, records, algo, name, files, set_quota
+    return info, records, algo, name, files
 
 
 def preflight(device, slot, info):
@@ -308,34 +346,37 @@ def _restore(device, info, original, slot, new_record, created):
 
 def _owned_paths(raw):
     tag, mask = raw[-2:]
-    if tag != _OWNER_TAG or mask & ~7:
+    if tag != _OWNER_TAG or mask & ~15:
         return set()
-    return {p for bit, p in zip((1, 2, 4), _paths(unpack_record(raw))) if mask & bit}
+    return {path for kind, path in _paths(unpack_record(raw)).items() if mask & _OWNER_BITS[kind]}
 
 
 def _obsolete_paths(old, records):
-    # Only reclaim collision names generated here. User-maintained algorithms
-    # and ordinary firmware names may also be used by the manual file picker.
+    # Only reclaim our metadata and generated collision names. User-maintained
+    # algorithms and ordinary firmware names may also serve the manual picker.
     entries = [unpack_record(raw) for raw in records]
-    live = {path for entry in entries for path in _paths(entry)}
+    live = {path for entry in entries for path in _paths(entry).values()}
+    old_label = _paths(unpack_record(old)).get("display_name")
     for path in _owned_paths(old):
         directory, name = path.rsplit("/", 1)
         generated = (r"rimg-a-[0-9a-f]{12}(?:-[0-9a-f]{1,2})?\.bin"
                      if path.startswith(ALGO) else
                      r"[0-9]{3}_r[0-9a-f]{12}(?:-[0-9a-f]{1,2})?(?:_opt)?\.bin")
         # DOS 8.3 aliases can refer to the same long filename.
-        if (path not in live and re.fullmatch(generated, name) and
+        if (path not in live and (path == old_label or re.fullmatch(generated, name)) and
                 not any(p.startswith(directory + "/") and "~" in p for p in live)):
             yield path
 
 
-def _confirm(device, slot, seq, record, name, balance):
+def _confirm(device, slot, seq, record, name, balance, program_name):
     try:
         state = _image_info(device, slot)
         if state["seq"] != seq or state["current"] != slot or _record(device, slot) != record:
             raise RuntimeError("当前镜像号或记录不符")
         if _read_quota(device, name) != balance:
             raise RuntimeError("离线烧录余量不符")
+        if _saved_program_name(device, unpack_record(record)) != program_name:
+            raise RuntimeError("主程序显示名不符")
     except Exception as exc:
         raise CommittedImageError(f"镜像已写入，无法确认最终状态。请在烧录器核对当前选择：{exc}") from exc
 
@@ -343,10 +384,12 @@ def _confirm(device, slot, seq, record, name, balance):
 def install_image(device, slot, image):
     """Apply a claimed package. Never reconnect or retry a lost USB write."""
     summary = image.summary()
-    info, old, algo, name, files, set_quota = _prepare(device, slot, summary)
+    info, old, algo, name, files = _prepare(device, slot, summary)
     flags = IMAGE_REC_VALID | IMAGE_REC_SUM
     if image.opt is not None:
         flags |= IMAGE_REC_OPT
+    if name != image.program_name:
+        flags |= IMAGE_REC_DISPLAY_NAME
     if image.channel_b is not None:
         flags |= CHANNEL_SET | (CHANNEL_B if image.channel_b else 0)
     records = old.copy()
@@ -362,15 +405,22 @@ def install_image(device, slot, image):
             if file.upload:
                 if device.file_size(file.path) is not None:
                     raise RuntimeError(f"设备文件在预检后已更改：{file.path}")
-                started = True
+                if not started:
+                    started = True
+                    # A previous unnumbered STAGE may have left a consumed
+                    # or mismatched quota token. Start a fresh import session.
+                    device.stage_algorithm("")
+                if file.kind == "program":
+                    # The first successfully closed BIN after STAGE identifies
+                    # the one named SET that initializes total and used.
+                    device.stage_algorithm(algo)
                 created.append(file.path)
-                data = getattr(image, file.kind)
+                data = (image.program_name.encode("ascii") if file.kind == "display_name"
+                        else getattr(image, file.kind))
                 _push(device, file.path, data)
                 if _read(device, file.path, file.size) != data:
                     raise RuntimeError(f"设备文件回读校验失败：{file.path}")
-        started = True
-        if set_quota:
-            device.set_burn_quota(image.quota_enabled, image.quota_remaining, name)
+        device.set_burn_quota(image.quota_enabled, image.quota_remaining, name)
         seq = _commit(device, info["seq"], slot, records)
     except Exception as error:
         if not started:
@@ -386,22 +436,27 @@ def install_image(device, slot, image):
         raise
 
     balance = (image.quota_enabled, image.quota_remaining)
-    _confirm(device, slot, seq, records[slot], name, balance)
+    _confirm(device, slot, seq, records[slot], name, balance, image.program_name)
     obsolete = list(_obsolete_paths(old[slot], records))
+    warning = None
     if obsolete:
-        warning = None
         try:
             for path in obsolete:
                 if device.file_size(path) is not None:
+                    if _image_info(device, slot)["seq"] != seq:
+                        break  # A new bank can reference the previously obsolete file.
                     device.rm(path)
         except Exception as exc:
             warning = f"镜像已写入并确认，旧文件清理未完成：{exc}"
         # DELETE invalidates the OLED selection even for an unreferenced file.
         try:
+            if _image_info(device, slot)["seq"] != seq:
+                raise RuntimeError("清理期间镜像表已更改")
             result = device.image_abort()
             if result["detail"] or result["current"] != slot:
                 raise RuntimeError("恢复当前选择失败")
         except Exception as exc:
             raise CommittedImageError(f"镜像已写入，请在烧录器核对当前选择：{exc}") from exc
-        _confirm(device, slot, seq, records[slot], name, balance)
-        return warning
+        _confirm(device, slot, seq, records[slot], name, balance, image.program_name)
+    screen_name = image.program_name if info.get("display_name", False) else name
+    return InstalledImage(display_program_name(slot, screen_name), warning)

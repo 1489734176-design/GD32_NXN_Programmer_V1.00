@@ -1050,10 +1050,10 @@ static void image_clear_import_session(void)
     quota_import_consumed = 0;
 }
 
-/* INFO -> [ver][slots][effective][flags][seq:4] */
+/* INFO -> [ver][slots][effective][flags][seq:4][optional capabilities] */
 static void cmd_image_info(usb_dev *udev)
 {
-    uint8_t resp[8], flags = 0;
+    uint8_t resp[9], flags = 0;
     uint32_t seq = image_store_seq();
     if(image_store_valid()) flags |= 1U;
     if(image_store_fault()) flags |= 2U;
@@ -1063,6 +1063,7 @@ static void cmd_image_info(usb_dev *udev)
     resp[3] = flags;
     resp[4] = (uint8_t)seq; resp[5] = (uint8_t)(seq >> 8);
     resp[6] = (uint8_t)(seq >> 16); resp[7] = (uint8_t)(seq >> 24);
+    resp[8] = IMAGE_CAP_DISPLAY_NAME;
     send_response(udev, STATUS_OK, resp, sizeof(resp));
 }
 

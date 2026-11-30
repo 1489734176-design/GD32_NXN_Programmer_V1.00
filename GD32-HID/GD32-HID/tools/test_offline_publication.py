@@ -10,6 +10,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import daplink_manager as host
 from intelhex import IntelHex
+from image_tool import unpack_record
+from local_program import LoadedProgram
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QFileDialog
 import remote_image_dialog as remote_ui
@@ -17,8 +19,18 @@ from remote_image_client import RemoteImageClient
 from remote_image_device import export_image
 from remote_image_flow import pull_image
 from remote_image_server import create_server
-from test_remote_image_device import MemoryProbe
+from test_remote_image_device import BIN, MemoryProbe
 from test_remote_image_server import running
+
+
+class ImageInfoTest(unittest.TestCase):
+    def test_image_info_accepts_older_firmware_and_checks_display_capability_bit(self):
+        device = host.DAPLinkDevice()
+        response = b"\x00\x01\x64\x09\x01\x01\x00\x00\x00"
+        for suffix, capability in ((b"", False), (b"\x02", False), (b"\x01", True)):
+            with self.subTest(suffix=suffix), patch.object(device, "_send_cmd", return_value=response + suffix):
+                info = device.image_info()
+                self.assertEqual((info["current"], info["seq"], info["display_name"]), (9, 1, capability))
 
 
 class OfflinePublicationTest(unittest.TestCase):
@@ -111,6 +123,35 @@ class OfflinePublicationTest(unittest.TestCase):
         info = client.query(70, "020927")
         image, _ = client.claim(70, "020927", info["revision"])
         self.assertEqual((image.program, image.desc, image.quota_remaining), (b"saved slot", "ON-DEVICE", 612))
+
+    def test_pull_keeps_original_name_and_initializes_new_batch_despite_device_collision(self):
+        image = LoadedProgram("BLDC-6Step.bin", b"\x03\x12").as_remote_image(
+            9, "MM32G0001A", "32", True, True, 100, b"\x7f\x80")
+        RemoteImageClient(self.url, "publisher").publish(image, "020927", 1)
+        target = MemoryProbe()
+        image_info = target.image_info
+        target.image_info = lambda: dict(image_info(), display_name=True)
+        target.add_image(9, program=image.program_name, data=b"previous release")
+        original = image.program_name.lower()
+        target.batch_stats[original] = (110, 12)
+        target.balances[original] = (True, 98)
+        target.files[BIN + "bldc-6step.bin"] = b"manual file"
+        target.saved = target.current = 9
+
+        receipt = pull_image(RemoteImageClient(self.url), target, 9, "020927")
+        actual = unpack_record(target.records[9])["bin"].lower()
+        self.assertNotEqual(actual, original)
+        self.assertEqual(receipt["device_display_name"], "BLDC-6Step.bin")
+        self.assertEqual((receipt["used"], receipt["remaining"]), (1, 0))
+        self.assertEqual(export_image(target, 9).program_name, image.program_name)
+        self.assertEqual(target.batch_stats[actual], (100, 0))
+        self.assertEqual(target.balances[actual], (True, 100))
+        self.assertTrue(target.burn_current())
+        self.assertTrue(target.burn_current())
+        self.assertEqual(target.batch_stats[actual], (100, 2))
+        self.assertEqual(target.balances[actual], (True, 98))
+        self.assertEqual(target.batch_stats[original], (110, 12))
+        self.assertEqual(target.files[BIN + "bldc-6step.bin"], b"manual file")
 
 
 if __name__ == "__main__":

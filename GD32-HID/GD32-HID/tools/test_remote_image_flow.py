@@ -33,6 +33,8 @@ class TransferTests(unittest.TestCase):
         old_record = self.target.records[1]
         info = self.flow.pull_image(self.customer, self.target, 12, '001')
         self.assertEqual((info['remaining'], self.target.current, self.target.records[1]), (0, 12, old_record))
+        self.assertEqual((info['program_name'], info['device_display_name']), ('012_demo.bin', 'demo.bin'))
+        self.assertNotIn('device_display_name', self.customer.query(12, '001'))
         installed = export_image(self.target, 12)
         self.assertEqual((installed.program, installed.opt, installed.quota_remaining), (PROGRAM, OPT, 42))
         with self.assertRaisesRegex(RuntimeError, '用尽'):
@@ -57,10 +59,13 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(self.target.current, 1)
 
     def test_confirmed_write_with_cleanup_warning_remains_successful(self):
+        from remote_image_device import InstalledImage
         self.publisher.publish(self.image, 'code', 1)
-        with patch.object(self.flow, 'install_image', return_value='旧文件未清理'):
+        installed = InstalledImage('r010203040506.bin', '旧文件未清理')
+        with patch.object(self.flow, 'install_image', return_value=installed):
             info = self.flow.pull_image(self.customer, self.target, 12, 'code')
         self.assertEqual((info['remaining'], info.get('warning')), (0, '旧文件未清理'))
+        self.assertEqual((info['program_name'], info['device_display_name']), ('012_demo.bin', 'r010203040506.bin'))
 
     def test_known_committed_write_reports_only_selection_uncertainty(self):
         self.publisher.publish(self.image, 'code', 1)

@@ -109,6 +109,7 @@ static char g_last_status_b[64] = {0};
 /* 当前成功导入的主固件SUM32；有效标记独立保存，校验值00000000也有效。 */
 static uint32_t g_program_checksum;
 static uint8_t g_program_checksum_valid;
+static char g_image_program_name[32];
 
 /* 选择改变仅标记；Flash写入安排在主任务临界区外，失败时暂停烧录。 */
 static uint8_t g_selection_dirty;
@@ -318,10 +319,45 @@ static void show_chip_name(uint16_t y)
 
 /* 主界面显示真实文件名：物理名 "001_xxx.bin" 去掉当前镜像号前缀；
  * 手动选择/非当前镜像保持原样。烧录仍用 app_data.bin_name 的物理名。 */
+/* Load display-only metadata in the main task after validating the selected files. */
+static void load_image_display_name(const image_record_t *rec)
+{
+    char path[52];
+    UINT got = 0, i;
+    FSIZE_t size;
+    FRESULT read_result = FR_INT_ERR;
+    g_image_program_name[0] = 0;
+    if(!(rec->flags & IMAGE_REC_FLAG_DISPLAY_NAME) ||
+       !memchr(rec->bin, 0, sizeof(rec->bin)) || strlen(rec->bin) > 28U)
+        return;
+
+    sprintf(path, "0:/download/%s.nam", rec->bin);
+    if(f_open(&fd, path, FA_READ) != FR_OK) return;
+    size = f_size(&fd);
+    if(size && size < sizeof(g_image_program_name))
+        read_result = f_read(&fd, g_image_program_name, (UINT)size, &got);
+    if(f_close(&fd) != FR_OK || read_result != FR_OK || got != size)
+        goto invalid;
+    for(i = 0; i < got; i++)
+        if(g_image_program_name[i] < ' ' || g_image_program_name[i] > '~' ||
+           strchr("/\\:*?\"<>|", g_image_program_name[i]))
+            goto invalid;
+    if(g_image_program_name[got - 1U] == '.' || g_image_program_name[got - 1U] == ' ')
+        goto invalid;
+    g_image_program_name[got] = 0;
+    return;
+invalid:
+    g_image_program_name[0] = 0;
+}
+
 static const char *firmware_display_name(void)
 {
     const char *name = (const char *)app_data.bin_name;
+    const image_record_t *rec = image_store_current_record();
     uint8_t id = image_store_current();
+    if(rec && (rec->flags & IMAGE_REC_FLAG_DISPLAY_NAME) &&
+       g_image_program_name[0] && !strcmp(name, rec->bin))
+        name = g_image_program_name;
     if(id < IMAGE_SLOTS && name[0] == (char)('0' + id / 100U) &&
        name[1] == (char)('0' + (id / 10U) % 10U) &&
        name[2] == (char)('0' + id % 10U) && name[3] == '_')
@@ -628,6 +664,7 @@ static void sync_image_display_to_selection(void)
     {
         image_store_select_ram(id);
         use_image_channel(&rec);
+        load_image_display_name(&rec);
     }
     else
         image_store_clear_current_ram();
@@ -713,6 +750,7 @@ uint8_t image_apply(uint8_t id)
         return IMG_ERR_TABLE;
     }
     use_image_channel(&rec);
+    load_image_display_name(&rec);
     reset_feedback(); g_ui_ready = 0; oled.Refresh_flag = 1;
     return IMG_OK;
 }
@@ -844,6 +882,7 @@ void start_page(void)
                     app_data.bin_name[sizeof(app_data.bin_name) - 1] = 0;
                     app_data.opt_enable = (rec.flags & IMAGE_REC_FLAG_OPT) ? 1 : 0;
                     use_image_channel(&rec);
+                    load_image_display_name(&rec);
                     g_program_checksum = sum;
                     g_program_checksum_valid = 1;
                     mark_selection_dirty();

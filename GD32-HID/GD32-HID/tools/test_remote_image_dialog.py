@@ -120,7 +120,7 @@ class RemoteImageDialogTests(unittest.TestCase):
 
         def query(slot, code):
             actions.append((slot, code, threading.get_ident()))
-            return INFO
+            return dict(INFO, device_display_name="unverified.bin")
 
         with patch("remote_image_dialog.RemoteImageClient") as client:
             client.return_value.query.side_effect = query
@@ -137,7 +137,8 @@ class RemoteImageDialogTests(unittest.TestCase):
                       "允许 5", "已提取 2", "剩余 3"):
             self.assertIn(field, log)
         self.assertRegex(log, r"程序烧录次数限制\s+17 次")
-        for hidden in ("MM32G0001A", "算法", INFO["algorithm_name"], "OPT"):
+        self.assertRegex(log, r"主程序\s+blue\.bin\s+SUM32")
+        for hidden in ("MM32G0001A", "算法", INFO["algorithm_name"], "OPT", "烧录器显示", "unverified.bin"):
             self.assertNotIn(hidden, log)
         self.assertNotIn(CODE, log)
         self.assertNotIn(KEY, log)
@@ -155,7 +156,7 @@ class RemoteImageDialogTests(unittest.TestCase):
             release.wait(3)
             # First-generation stored slots can omit the chip field.
             return dict(INFO, chip="", algorithm_name="MM32SPIN0230-OPT_ext.bin",
-                        quota_enabled=False, quota_remaining=0)
+                        quota_enabled=False, quota_remaining=0, device_display_name="blue.bin")
 
         with patch("remote_image_dialog.pull_image", side_effect=pull), \
                 patch.object(QMessageBox, "question", side_effect=[QMessageBox.No, QMessageBox.Yes]) as ask:
@@ -181,9 +182,21 @@ class RemoteImageDialogTests(unittest.TestCase):
         for visible in ("拉取成功", "NX32F002TS", "提取次数", "已提取 2"):
             self.assertIn(visible, log)
         self.assertRegex(log, r"程序烧录次数限制\s+不限次数")
-        for hidden in ("MM32SPIN0230", "算法", "OPT"):
+        self.assertRegex(log, r"主程序\s+blue\.bin\s+SUM32")
+        for hidden in ("MM32SPIN0230", "算法", "OPT", "烧录器显示"):
             self.assertNotIn(hidden, log)
         self.assertTrue(dialog.close())
+
+    def test_successful_pull_logs_verified_legacy_screen_name_beside_publication(self):
+        dialog = self.open_dialog()
+        result = dict(INFO, device_display_name="r010203040506.bin")
+        with patch("remote_image_dialog.pull_image", return_value=result), \
+                patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            dialog.btn_pull.click()
+            self.until(lambda: dialog.btn_query.isEnabled())
+        log = dialog.log.toPlainText()
+        self.assertRegex(log, r"主程序\s+blue\.bin\s+SUM32  A1B2C3D4")
+        self.assertRegex(log, r"烧录器显示\s+r010203040506\.bin")
 
     def test_publish_snapshots_local_image_on_gui_thread_and_sends_it_off_thread(self):
         image = local_image()
@@ -210,6 +223,8 @@ class RemoteImageDialogTests(unittest.TestCase):
         for visible in ("推送成功", "NX32F001T", "允许 13 次", "已提取 0 次", "剩余 13 次"):
             self.assertIn(visible, log)
         self.assertRegex(log, r"程序烧录次数限制\s+0 次")
+        self.assertRegex(log, r"主程序\s+blue\.bin\s+SUM32")
+        self.assertNotIn("烧录器显示", log)
         for hidden in ("MM32G0001A", "算法", "mm32.bin", "OPT"):
             self.assertNotIn(hidden, log)
 

@@ -76,7 +76,7 @@ from local_program import LoadedProgram
 from image_tool import (
     CMD_IMAGE_INFO, CMD_IMAGE_COMMIT, CMD_IMAGE_ABORT, CMD_QUOTA_PEEK,
     CMD_GET_FREE, CMD_IMAGE_GET_RECORD, IMAGE_TIMEOUT, IMAGE_RECORD_SIZE,
-    IMAGE_SLOTS, IMAGE_FW_MAX, IMAGE_ID_NONE, ImageCommitError, ImageTarget,
+    IMAGE_SLOTS, IMAGE_FW_MAX, IMAGE_ID_NONE, IMAGE_CAP_DISPLAY_NAME, ImageCommitError, ImageTarget,
     unique_firmware_name, opt_name_for,
 )
 
@@ -454,7 +454,8 @@ class DAPLinkDevice:
         if len(resp) < 9:
             raise RuntimeError("镜像 INFO 响应无效")
         return dict(version=resp[1], slots=resp[2], current=resp[3],
-                    flags=resp[4], seq=struct.unpack_from('<I', resp, 5)[0])
+                    flags=resp[4], seq=struct.unpack_from('<I', resp, 5)[0],
+                    display_name=len(resp) >= 10 and bool(resp[9] & IMAGE_CAP_DISPLAY_NAME))
 
     def image_get_record(self, index):
         if not 0 <= index < IMAGE_SLOTS:
