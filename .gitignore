@@ -31,6 +31,7 @@ Bootloader/Bootloader/git.png
 .workbuddy-ai/
 .claude/
 .planning/
+**/.remote_image_service/
 
 # ===== 资料目录下的 Keil 编译中间产物 =====
 资料/**/Objects/

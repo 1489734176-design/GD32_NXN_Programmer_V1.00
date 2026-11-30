@@ -17,6 +17,7 @@ import struct
 import threading
 import tempfile
 import re
+from contextlib import contextmanager
 
 # ─── Qt 平台插件路径修复（必须在 import PyQt5 之前执行）───────────────────────
 # 问题：工程路径含中文（6.烧录器）。Qt 5.15 的插件加载器使用 Win32 ANSI(非Unicode)
@@ -229,8 +230,12 @@ class DAPLinkDevice:
 
     def list_dir(self, path="/"):
         resp = self._send_cmd(bytes([CMD_LIST_DIR]) + self._fix_path(path).encode('utf-8'))
-        if resp[0] == STATUS_ERR:
-            raise RuntimeError(f"List failed: {path}")
+        if resp == bytes([STATUS_ERR]):
+            raise FileNotFoundError(f"设备无法打开目录 {path}")
+        if resp == bytes([STATUS_BUSY]):
+            raise RuntimeError(f"烧录器正忙，无法读取目录 {path}")
+        if not resp or resp[0] != STATUS_OK:
+            raise RuntimeError(f"读取目录 {path} 时设备响应无效")
         data = resp[1:].decode('utf-8', errors='replace').strip()
         result = []
         for entry in data.split('\n'):
@@ -268,26 +273,36 @@ class DAPLinkDevice:
             raise RuntimeError(f"Incomplete write: {sent}/{file_size} bytes")
         return sent
 
-    def file_exists(self, remote_path):
+    @contextmanager
+    def _open_read(self, remote_path):
+        """Return the length of an open device file, or None on an explicit OPEN error."""
         resp = self._send_cmd(bytes([CMD_OPEN_READ]) + self._fix_path(remote_path).encode('utf-8'))
-        if not resp or resp[0] != STATUS_OK:
-            return False
-        close_resp = self._send_cmd(bytes([CMD_CLOSE_FILE]))
-        if not close_resp or close_resp[0] != STATUS_OK:
-            raise RuntimeError(f"Close failed after checking: {remote_path}")
-        return True
+        if resp == bytes([STATUS_ERR]):
+            yield None
+            return
+        if resp == bytes([STATUS_BUSY]):
+            raise RuntimeError(f"烧录器正忙，无法打开 {remote_path}")
+        completed = False
+        try:
+            if len(resp) != 5 or resp[0] != STATUS_OK:
+                raise RuntimeError(f"打开 {remote_path} 时设备返回的文件长度无效")
+            yield struct.unpack_from('<I', resp, 1)[0]
+            completed = True
+        finally:
+            # OPEN 的应答损坏时设备仍可能持有文件；CLOSE 在 EOF 自动关闭之后同样有效。
+            try:
+                if self._send_cmd(bytes([CMD_CLOSE_FILE])) != bytes([STATUS_OK]):
+                    raise RuntimeError(f"设备未确认关闭 {remote_path}")
+            except Exception:
+                if completed:
+                    raise  # 保留先前的读取错误；成功路径必须确认关闭。
+
+    def file_exists(self, remote_path):
+        return self.file_size(remote_path) is not None
 
     def file_size(self, remote_path):
-        """OPEN_READ 返回的文件大小；打不开返回 None，随后 CLOSE 幂等。"""
-        resp = self._send_cmd(bytes([CMD_OPEN_READ]) + self._fix_path(remote_path).encode('utf-8'))
-        if not resp or resp[0] != STATUS_OK or len(resp) < 5:
-            return None
-        size = struct.unpack_from('<I', resp, 1)[0]
-        try:
-            self._send_cmd(bytes([CMD_CLOSE_FILE]))
-        except Exception:
-            pass
-        return size
+        with self._open_read(remote_path) as size:
+            return size
 
     def stage_algorithm(self, algorithm_name):
         if len(algorithm_name.encode('ascii')) > 31:  # 空名称用于取消失败的导入会话。
@@ -386,31 +401,34 @@ class DAPLinkDevice:
         return result
 
     def pull(self, remote_path, local_path, callback=None):
-        resp = self._send_cmd(bytes([CMD_OPEN_READ]) + self._fix_path(remote_path).encode('utf-8'))
-        if resp[0] != STATUS_OK:
-            raise RuntimeError(f"Open read failed: {remote_path}")
-        file_size = struct.unpack('<I', resp[1:5])[0]
         received = 0
+        temporary = None
         try:
-            with open(local_path, 'wb') as f:
-                while received < file_size:
-                    req_len = min(MAX_DATA, file_size - received)
-                    resp = self._send_cmd(bytes([CMD_READ_DATA, req_len]))
-                    if resp[0] == STATUS_ERR:
-                        raise RuntimeError(f"Read error at {received}")
-                    data = resp[1:]
-                    f.write(data)
-                    received += len(data)
-                    if callback:
-                        callback(received, file_size)
-                    if resp[0] == STATUS_EOF:
-                        break
+            with self._open_read(remote_path) as file_size:
+                if file_size is None:
+                    raise RuntimeError(f"无法打开设备文件 {remote_path}")
+                directory = os.path.dirname(os.path.abspath(local_path))
+                with tempfile.NamedTemporaryFile(dir=directory, delete=False) as output:
+                    temporary = output.name
+                    while received < file_size:
+                        req_len = min(MAX_DATA, file_size - received)
+                        resp = self._send_cmd(bytes([CMD_READ_DATA, req_len]))
+                        if not resp or resp[0] not in (STATUS_OK, STATUS_EOF):
+                            raise RuntimeError(f"设备读取失败 {remote_path}（{received}/{file_size} 字节）")
+                        data = resp[1:]
+                        if not 0 < len(data) <= req_len:
+                            raise RuntimeError(f"设备读取数据长度无效 {remote_path}（偏移 {received}）")
+                        received += len(data)
+                        if resp[0] == STATUS_EOF and received != file_size:
+                            raise RuntimeError(f"设备文件提前结束 {remote_path}（{received}/{file_size} 字节）")
+                        output.write(data)
+                        if callback:
+                            callback(received, file_size)
+            os.replace(temporary, local_path)
+            temporary = None
         finally:
-            # 新固件在 EOF 时自动关闭；旧固件需要显式 CLOSE。关闭失败不掩盖读取结果。
-            try:
-                self._send_cmd(bytes([CMD_CLOSE_FILE]))
-            except Exception:
-                pass
+            if temporary is not None:
+                os.unlink(temporary)
         return received
 
     def mkdir(self, path):
@@ -880,6 +898,10 @@ class DAPLinkManager(QMainWindow):
         self.cmb_image.setToolTip("指定后，导入程序将覆盖此镜像号并切换到该镜像；其他镜像不变。")
         self.cmb_image.currentIndexChanged.connect(self._update_toolbar_state)
         image_row.addWidget(self.cmb_image)
+        self.btn_remote_image = QPushButton("镜像推取")
+        self.btn_remote_image.setToolTip("推送、查询或拉取所选镜像号。查询可在未连接烧录器时使用。")
+        self.btn_remote_image.clicked.connect(self._on_remote_image)
+        image_row.addWidget(self.btn_remote_image)
         image_row.addWidget(QLabel("烧录说明："))
         self.edit_image_desc = QLineEdit()
         self.edit_image_desc.setAccessibleName("烧录说明")
@@ -1149,6 +1171,7 @@ class DAPLinkManager(QMainWindow):
         self.spin_quota.setEnabled(idle and self.chk_quota.isChecked())
         self.cmb_image.setEnabled(idle)
         slot = self.cmb_image.currentData()
+        self.btn_remote_image.setEnabled(idle and slot is not None and self._connection_job is None)
         self.edit_image_desc.setEnabled(idle and slot is not None)
         self.btn_import.setToolTip("普通导入，不写镜像槽。" if slot is None else
                                    f"导入到镜像 {slot:03d}，覆盖该槽的原有内容。")
@@ -1160,6 +1183,38 @@ class DAPLinkManager(QMainWindow):
         self.remote_tree.setEnabled(not active)
         self.remote_path_input.setEnabled(not active)
         self._update_toolbar_state()
+
+    def _on_remote_image(self):
+        from remote_image_dialog import RemoteImageDialog
+
+        slot = self.cmb_image.currentData()
+        if slot is None or self._connection_job is not None or self.import_in_progress or self._usb_busy:
+            return
+        was_connected = self.device.is_connected()
+        dialog = RemoteImageDialog(slot, self.device, self)
+        self._usb_busy = True
+        self._update_toolbar_state()
+        try:
+            dialog.exec_()
+        finally:
+            self._usb_busy = False
+            if not self._watch_connection:
+                if self.device.is_connected():
+                    self.device.disconnect()
+                self.device.identity = None
+            elif not self.device.is_connected():
+                self._show_offline("等待烧录器重新连接…")
+            elif not was_connected:
+                self._show_connected()
+                self._navigate_remote("/")
+            elif dialog.last_pull is not None:
+                self._navigate_remote(self.current_remote_path)
+            if dialog.last_pull is not None and self.device.is_connected():
+                checksum = dialog.last_pull.get("checksum")
+                value = "--------" if checksum is None else f"{checksum:08X}"
+                self.lbl_checksum.setText(f"Checksum(SUM32): {value}")
+            dialog.deleteLater()
+            self._update_toolbar_state()
 
     def _start_worker(self, worker, callback):
         self._usb_busy = True
@@ -1216,12 +1271,15 @@ class DAPLinkManager(QMainWindow):
             self._show_offline("等待烧录器重新连接…")
             self.lbl_status_text.setToolTip(job.error)
         elif not job.probe:
-            self.lbl_status_icon.setStyleSheet("color: #21814d; font-size: 16px;")
-            self.lbl_status_text.setText("已连接")
-            self.lbl_status_text.setToolTip("断电后会自动重新连接")
-            self.statusBar().showMessage("烧录器已连接")
+            self._show_connected()
             self._navigate_remote("/")
         self._update_toolbar_state()
+
+    def _show_connected(self):
+        self.lbl_status_icon.setStyleSheet("color: #21814d; font-size: 16px;")
+        self.lbl_status_text.setText("已连接")
+        self.lbl_status_text.setToolTip("断电后会自动重新连接")
+        self.statusBar().showMessage("烧录器已连接")
 
     def _show_offline(self, text):
         self.lbl_status_icon.setStyleSheet("color: #a36616; font-size: 16px;")
