@@ -1,4 +1,4 @@
-"""对主界面选定的镜像号执行本机服务发布、查询和领取。"""
+"""对主界面选定的镜像号执行发布、查询和领取。"""
 from datetime import datetime
 import re
 
@@ -9,6 +9,7 @@ from PyQt5.QtWidgets import (
 )
 
 from image_details import _summary_lines
+from image_reader import normalize_url
 
 from remote_image import RemoteImage
 from remote_image_client import DEFAULT_KEY_PATH, DEFAULT_URL, RemoteImageClient
@@ -21,7 +22,7 @@ ACTION_NAMES = {"publish": "推送", "query": "查询", "pull": "拉取"}
 
 class RemoteImageWorker(QThread):
     def __init__(self, action, slot, code, limit, publisher_key, image=None, device=None,
-                 device_publish_quota=None):
+                 device_publish_quota=None, *, server_url):
         super().__init__()
         self.action = action
         self.device = device
@@ -31,13 +32,14 @@ class RemoteImageWorker(QThread):
         self.code = code
         self.limit = limit
         self.publisher_key = publisher_key
+        self.server_url = server_url
         self.info = None
         self.lines = ()
         self.error = ""
 
     def run(self):
         try:
-            client = RemoteImageClient(DEFAULT_URL, publisher_key=self.publisher_key)
+            client = RemoteImageClient(self.server_url, publisher_key=self.publisher_key)
             if self.action == "query":
                 info = client.query(self.slot, self.code)
             elif self.action == "publish":
@@ -89,7 +91,9 @@ class RemoteImageDialog(QDialog):
         root.addLayout(controls, 2)
         access_box = QGroupBox(f"镜像 {slot:03d}")
         access = QFormLayout(access_box)
-        access.addRow("本机服务", QLabel(DEFAULT_URL))
+        self.edit_server = QLineEdit(DEFAULT_URL)
+        self.edit_server.setPlaceholderText("http://服务器地址:8765")
+        access.addRow("服务器地址", self.edit_server)
         self.edit_code = QLineEdit()
         self.edit_code.setPlaceholderText("输入提取码")
         self.edit_code.setToolTip("最多 128 个 UTF-8 字节，保留前导零。")
@@ -120,11 +124,7 @@ class RemoteImageDialog(QDialog):
         self.edit_key = QLineEdit()
         self.edit_key.setEchoMode(QLineEdit.Password)
         self.edit_key.setPlaceholderText("仅推送时需要")
-        self.edit_key.setToolTip(f"本机服务首次启动时生成发布密钥：{DEFAULT_KEY_PATH}")
-        try:
-            self.edit_key.setText(DEFAULT_KEY_PATH.read_text(encoding="utf-8").strip())
-        except (OSError, UnicodeError):
-            pass  # 未自动加载时仍可手动粘贴发布凭据。
+        self.edit_key.setToolTip("填写所选服务器的发布密钥。默认本机服务可自动读取。")
         publish.addRow("发布凭据", self.edit_key)
         self.btn_publish = QPushButton("推送到服务器")
         self.btn_publish.setToolTip("将所选来源发布到此镜像号，烧录次数限制取自主界面设置。")
@@ -148,9 +148,20 @@ class RemoteImageDialog(QDialog):
         self.btn_close.clicked.connect(self.reject)
         self.edit_code.textChanged.connect(self._update_controls)
         self.edit_key.textChanged.connect(self._update_controls)
+        self.edit_server.textChanged.connect(self._load_publisher_key)
         self.cmb_source.currentIndexChanged.connect(self._update_controls)
         self.edit_code.setFocus()
+        self._load_publisher_key(self.edit_server.text())
         self._update_controls()
+
+    def _load_publisher_key(self, address):
+        key = ""
+        if address.strip().rstrip("/") == DEFAULT_URL:
+            try:
+                key = DEFAULT_KEY_PATH.read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeError):
+                pass
+        self.edit_key.setText(key)
 
     def _update_controls(self):
         idle = self.worker is None
@@ -162,7 +173,7 @@ class RemoteImageDialog(QDialog):
         source_ready = source == "local" or (source == "device" and self.usb_available)
         self.btn_publish.setEnabled(ready and source_ready and bool(self.edit_key.text().strip()))
         self.cmb_source.setEnabled(idle and self.cmb_source.count() > 1)
-        for control in (self.edit_code, self.edit_key, self.spin_limit, self.btn_close):
+        for control in (self.edit_server, self.edit_code, self.edit_key, self.spin_limit, self.btn_close):
             control.setEnabled(idle)
 
     def set_pull_available(self, available):
@@ -177,6 +188,11 @@ class RemoteImageDialog(QDialog):
     def _start(self, action):
         button = {"query": self.btn_query, "pull": self.btn_pull, "publish": self.btn_publish}[action]
         if self.worker is not None or not button.isEnabled():
+            return
+        try:
+            server_url = normalize_url(self.edit_server.text())
+        except ValueError:
+            self._append("请输入有效的 HTTP 或 HTTPS 服务器地址。")
             return
         image = None
         source = self.cmb_source.currentData() if action == "publish" else None
@@ -199,7 +215,8 @@ class RemoteImageDialog(QDialog):
         device = self.device if action == "pull" or source == "device" else None
         quota = self.device_publish_quota if source == "device" else None
         self.worker = RemoteImageWorker(action, self.slot, self.edit_code.text(), self.spin_limit.value(),
-                                        key, image=image, device=device, device_publish_quota=quota)
+                                        key, image=image, device=device, device_publish_quota=quota,
+                                        server_url=server_url)
         self.worker.finished.connect(self._finished, Qt.QueuedConnection)
         self._append(f"正在{ACTION_NAMES[action]}镜像 {self.slot:03d}…")
         self._update_controls()

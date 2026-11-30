@@ -144,6 +144,46 @@ class RemoteImageDialogTests(unittest.TestCase):
         self.assertNotIn(KEY, log)
         self.assertTrue(all(line.startswith("[") for line in log.splitlines()))
 
+    def test_remote_address_does_not_reuse_local_key_and_publishes_there(self):
+        import remote_image_dialog as remote
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from urllib.parse import urlsplit
+        from remote_image_server import create_server
+        from image_reader import ImageReader
+        from dataclasses import replace
+        from test_remote_image import make_image
+        from test_remote_image_server import running
+
+        temp = Path(self.enterContext(TemporaryDirectory()))
+        local_key = temp / "local.key"
+        local_key.write_text("local-only-key", encoding="ascii")
+        database = temp / "linux-service.sqlite3"
+        server = create_server("0.0.0.0", 0, database, KEY)
+        url = self.enterContext(running(server))
+        url = f"http://localhost:{urlsplit(url).port}"
+        image = replace(make_image(), slot=7)
+        with patch.object(remote, "DEFAULT_KEY_PATH", local_key):
+            dialog = remote.RemoteImageDialog(7, NoUSB(), build_image=lambda: image)
+            self.addCleanup(dialog.close)
+            self.assertEqual(dialog.edit_key.text(), "local-only-key")
+            dialog.edit_server.setText(url)
+            dialog.edit_code.setText(CODE)
+            self.assertEqual(dialog.edit_key.text(), "")
+            self.assertFalse(dialog.btn_publish.isEnabled())
+            dialog.edit_key.setText(KEY)
+            dialog.btn_publish.click()
+            self.until(lambda: dialog.worker is None)
+            self.assertIn("推送成功", dialog.log.toPlainText())
+            reader = ImageReader(url)
+            info = reader.query(7, CODE)
+            self.assertEqual(info["used"], 0)
+            received, info = reader.claim(7, CODE, info["revision"])
+            self.assertEqual(received, image)
+            self.assertEqual(info["used"], 1)
+            dialog.edit_server.setText(remote.DEFAULT_URL)
+            self.assertEqual(dialog.edit_key.text(), "local-only-key")
+
     def test_pull_requires_overwrite_and_charge_confirmation_and_cannot_close_while_busy(self):
         dialog = self.open_dialog()
         entered, release = threading.Event(), threading.Event()

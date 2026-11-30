@@ -3,6 +3,7 @@ import base64
 import concurrent.futures
 import http.client
 import json
+import os
 import secrets
 import sqlite3
 import tempfile
@@ -15,7 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from remote_image_client import ClaimOutcomeUnknown, RemoteImageClient, RemoteImageError, RemoteImageRejected
-from remote_image_server import create_server, load_or_create_key
+from remote_image_server import create_server, load_or_create_key, main
 from remote_image import RemoteImage
 
 
@@ -67,7 +68,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(headers['Cache-Control'], 'no-store')
         self.assertIn("frame-ancestors 'none'", headers['Content-Security-Policy'])
         page = body.decode()
-        for value in (str(self.db.parent), '打开文件夹', '017', 'app.bin', '&lt;safe&gt;'):
+        for value in (str(self.db.parent), '017', 'app.bin', '&lt;safe&gt;'):
             self.assertIn(value, page)
         for value in ('<safe>', 'private-code', self.key, base64.b64encode(self.image.encode()).decode()):
             self.assertNotIn(value, page)
@@ -76,6 +77,8 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(self.request(path)[0], 404)
 
     def test_folder_action_requires_loopback_and_same_origin_and_uses_fixed_path(self):
+        self.server.open_folder_supported = True
+        self.assertIn('打开文件夹', self.request('/')[1].decode())
         host = f'127.0.0.1:{self.server.server_port}'
         origin = {'Origin': 'http://' + host}
         with patch('os.startfile', create=True) as show:
@@ -93,6 +96,31 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(self.request('/local/open-folder', b'', origin, response_headers=headers), (303, b''))
             self.assertEqual(headers['Location'], '/')
             show.assert_called_once_with(self.db.parent.resolve())
+
+    def test_headless_home_shows_path_without_folder_action(self):
+        self.server.open_folder_supported = False
+        status, body = self.request('/')
+        self.assertEqual(status, 200)
+        self.assertIn(str(self.db.parent.resolve()), body.decode())
+        self.assertNotIn('/local/open-folder', body.decode())
+        self.assertEqual(self.request('/local/open-folder', b'',
+                                      {'Origin': self.url})[0], 404)
+
+    def test_command_line_accepts_host_port_and_data_dir(self):
+        data_dir = self.db.parent / '镜像 数据'
+        with patch('remote_image_server.create_server') as create, patch('builtins.print'):
+            server = create.return_value.__enter__.return_value
+            server.handle_request.side_effect = KeyboardInterrupt
+            main(['--host', '0.0.0.0', '--port', '18765', '--data-dir', str(data_dir)])
+        key = (data_dir / 'publisher.key').read_text(encoding='ascii').strip()
+        create.assert_called_once_with('0.0.0.0', 18765, data_dir / 'images.sqlite3', key)
+
+    @unittest.skipUnless(os.name == 'nt', 'Winsock wildcard/specific-address overlap')
+    def test_standalone_does_not_take_over_an_existing_port(self):
+        with self.assertRaises(OSError):
+            create_server('0.0.0.0', self.server.server_port,
+                          self.db.with_name('other.sqlite3'), self.key)
+        self.assertFalse(self.db.with_name('other.sqlite3').exists())
 
     def test_publish_query_claim_and_database_persistence(self):
         status, body = self.request("/health")

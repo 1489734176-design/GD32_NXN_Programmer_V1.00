@@ -1,13 +1,16 @@
 @echo off
 setlocal
-chcp 65001 >nul
-cd /d "%~dp0"
+set PYTHONUTF8=1
+cd /d "%~dp0" || exit /b 1
 if exist ".venv\Scripts\python.exe" (
-    ".venv\Scripts\python.exe" remote_image_server.py %*
-) else (
-    py -3.12 remote_image_server.py %*
+    ".venv\Scripts\python.exe" -B remote_image_server.py %*
+    goto done
 )
+py -3.12 -c "import sqlite3" >nul 2>&1
 if errorlevel 1 (
-    pause
-    exit /b 1
+    python -B remote_image_server.py %*
+) else (
+    py -3.12 -B remote_image_server.py %*
 )
+:done
+exit /b %errorlevel%

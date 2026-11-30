@@ -1,4 +1,4 @@
-"""本机镜像发布服务。运行 python remote_image_server.py 启动。"""
+"""Windows 和 Linux 镜像发布服务。运行 python remote_image_server.py 启动。"""
 import argparse
 import base64
 import hashlib
@@ -7,8 +7,11 @@ import ipaddress
 import json
 import os
 import secrets
+import signal
+import socket
 import sqlite3
 import tempfile
+import threading
 from contextlib import closing
 from datetime import datetime, timezone
 from html import escape
@@ -18,6 +21,10 @@ from uuid import uuid4
 
 from remote_image import MAX_PACKAGE_BYTES, RemoteImage
 from remote_image_client import DEFAULT_KEY_PATH, MAX_JSON_BYTES, validate_publisher_key
+
+
+LOOPBACK = "127.0.0.1"
+SERVICE_PORT = 8765
 
 
 class Rejected(Exception):
@@ -47,7 +54,7 @@ def _info(summary, revision, published_at, limit, used):
 class ImageStore:
     def __init__(self, db_path):
         self.path = Path(db_path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with closing(self.connect()) as db, db:
             db.execute("""CREATE TABLE IF NOT EXISTS images (
                 slot INTEGER PRIMARY KEY CHECK (slot BETWEEN 0 AND 99),
@@ -118,7 +125,7 @@ class ImageStore:
         return response
 
 
-def _home_page(store):
+def _home_page(store, open_folder_supported):
     lines = []
     for entry in store.published_entries():
         summary = json.loads(entry["summary"])
@@ -128,6 +135,10 @@ def _home_page(store):
                  f'{entry["used"]} / {entry["allowance"]}')
         lines.append("<tr>" + "".join(f"<td>{escape(str(cell))}</td>" for cell in cells) + "</tr>")
     rows = "".join(lines) or '<tr><td colspan="5">暂无已发布镜像</td></tr>'
+    folder_control = (
+        '<form method="post" action="/local/open-folder"><button type="submit">打开文件夹</button></form>'
+        if open_folder_supported else '<p>可复制上方路径，在服务所在机器上访问。</p>'
+    )
     return f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>本机镜像库 · NX Writer</title><style>
@@ -138,8 +149,8 @@ button{{background:#145d75;color:white;border:0;border-radius:.35rem;padding:.55
 .table{{overflow-x:auto}}table{{border-collapse:collapse;width:100%}}th,td{{text-align:left;border-bottom:1px solid #dce3e8;padding:.55rem}}
 </style></head><body><main><h1>本机镜像库</h1>
 <section><h2>存储文件夹</h2><p><code>{escape(str(store.path.parent.resolve()))}</code></p>
-<form method="post" action="/local/open-folder"><button type="submit">打开文件夹</button></form>
-<p>在本机资源管理器中打开。已发布的固件保存在 images.sqlite3 数据库里，不是单独的 BIN 文件。</p></section>
+{folder_control}
+<p>已发布的固件保存在 images.sqlite3 数据库里。</p></section>
 <section><h2>已发布镜像（{len(lines)}）</h2><p>查看此列表不会扣减领取次数。</p><div class="table">
 <table><thead><tr><th>镜像号</th><th>主程序</th><th>说明</th><th>发布时间（本机）</th><th>已领取 / 允许</th></tr></thead>
 <tbody>{rows}</tbody></table></div></section></main></body></html>""".encode("utf-8")
@@ -164,8 +175,12 @@ class Handler(BaseHTTPRequestHandler):
     def _require_local_browser(self):
         port = self.server.server_port
         hosts = self.headers.get_all("Host", [])
+        local_names = (LOOPBACK, "localhost")
+        allowed = {f"{name}:{port}" for name in local_names}
+        if port == 80:
+            allowed.update(local_names)
         if (not ipaddress.ip_address(self.address_string()).is_loopback or len(hosts) != 1
-                or hosts[0] not in (f"127.0.0.1:{port}", f"localhost:{port}")
+                or hosts[0] not in allowed
                 or "Forwarded" in self.headers or "X-Forwarded-For" in self.headers):
             raise Rejected(403, "此页面仅允许发布电脑本机访问")
         return "http://" + hosts[0]
@@ -174,7 +189,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/":
             try:
                 self._require_local_browser()
-                page = _home_page(self.server.store)
+                page = _home_page(self.server.store, self.server.open_folder_supported)
             except Rejected as exc:
                 self.send_json(exc.status, {"error": str(exc)})
                 return
@@ -197,6 +212,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(404, {"error": "未知的镜像服务接口"})
 
     def _open_folder(self):
+        if not self.server.open_folder_supported:
+            raise Rejected(404, "请在服务所在机器上访问首页显示的目录")
         origin = self._require_local_browser()
         if (self.headers.get_all("Origin", []) != [origin] or
                 self.headers.get_all("Sec-Fetch-Site", []) not in ([], ["same-origin"])):
@@ -276,19 +293,75 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
 
+class MirrorServer(ThreadingHTTPServer):
+    # Winsock SO_REUSEADDR can allow another process to bind a live port.
+    allow_reuse_address = os.name != "nt"
+    allow_reuse_port = False
+    daemon_threads = False
+    timeout = 0.1
+    open_folder_supported = os.name == "nt"
+
+    def __init__(self, address):
+        self._clients = set()
+        self._lock = threading.Lock()
+        super().__init__(address, Handler, bind_and_activate=False)
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            host, port = self.server_address
+            if host != "0.0.0.0" and port:
+                # Check for a wildcard listener before binding a specific interface.
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                    probe.bind(("0.0.0.0", port))
+        super().server_bind()
+
+    def get_request(self):
+        conn, address = super().get_request()
+        with self._lock:
+            self._clients.add(conn)
+        return conn, address
+
+    def close_request(self, request):
+        with self._lock:
+            self._clients.discard(request)
+        super().close_request(request)
+
+    def finish_request(self, request, client_address):
+        try:
+            super().finish_request(request, client_address)
+        except ConnectionError:
+            pass  # A client disconnected, or shutdown interrupted a partial request.
+
+    def server_close(self):
+        with self._lock:
+            for conn in self._clients:
+                try:
+                    conn.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        super().server_close()
+
+
 def create_server(host, port, db_path, publisher_key):
     validate_publisher_key(publisher_key)
-    store = ImageStore(db_path)
-    server = ThreadingHTTPServer((host, port), Handler)
-    server.store = store
-    server.publisher_auth = ("Bearer " + publisher_key).encode("ascii")
+    server = MirrorServer((host, port))
+    try:
+        server.server_bind()
+        server.store = ImageStore(db_path)
+        server.publisher_auth = ("Bearer " + publisher_key).encode("ascii")
+        server.server_activate()
+    except BaseException:
+        server.server_close()
+        raise
     return server
 
 
 def load_or_create_key(path):
     path = Path(path)
     if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd, staging = tempfile.mkstemp(prefix=".publisher-", dir=path.parent)
         try:
             with os.fdopen(fd, "w", encoding="ascii") as output:
@@ -309,19 +382,45 @@ def load_or_create_key(path):
     return key
 
 
-def main():
-    parser = argparse.ArgumentParser(description="本机镜像服务（HTTP / SQLite）")
-    parser.add_argument("--port", type=int, default=8765, help="监听端口，默认 8765")
-    parser.add_argument("--data-dir", type=Path, default=DEFAULT_KEY_PATH.parent,
+def default_data_dir():
+    if os.name == "nt":
+        return DEFAULT_KEY_PATH.parent
+    xdg_data_home = Path(os.environ.get("XDG_DATA_HOME", ""))
+    if not xdg_data_home.is_absolute():
+        xdg_data_home = Path.home() / ".local" / "share"
+    return xdg_data_home / "nx-writer" / "service"
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="镜像服务（HTTP / SQLite）")
+    parser.add_argument("--host", type=ipaddress.IPv4Address, default=LOOPBACK,
+                        help="监听 IPv4 地址，默认 127.0.0.1，0.0.0.0 监听所有 IPv4 接口")
+    parser.add_argument("--port", type=int, default=SERVICE_PORT, help="监听端口，默认 8765")
+    parser.add_argument("--data-dir", type=Path,
                         help="本地密钥和数据库目录")
-    args = parser.parse_args()
-    key_path = args.data_dir / "publisher.key"
+    args = parser.parse_args(argv)
+    if not 0 <= args.port <= 65535:
+        parser.error("监听端口必须在 0 至 65535 之间")
+    stopping = False
+
+    def stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
     try:
+        data_dir = (args.data_dir or default_data_dir()).expanduser().resolve()
+        key_path = data_dir / "publisher.key"
         key = load_or_create_key(key_path)
-        with create_server("127.0.0.1", args.port, args.data_dir / "images.sqlite3", key) as server:
-            print(f"本地镜像服务 http://127.0.0.1:{server.server_port}  (Ctrl+C 结束)", flush=True)
-            print(f"发布密钥文件 {key_path.resolve()}", flush=True)
-            server.serve_forever()
+        with create_server(str(args.host), args.port, data_dir / "images.sqlite3", key) as server:
+            previous_handler = signal.signal(signal.SIGTERM, stop) if os.name == "posix" else None
+            try:
+                print(f"镜像服务监听 http://{args.host}:{server.server_port}  (Ctrl+C 结束)", flush=True)
+                print(f"发布密钥文件 {key_path}", flush=True)
+                while not stopping:
+                    server.handle_request()
+            finally:
+                if previous_handler is not None:
+                    signal.signal(signal.SIGTERM, previous_handler)
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError, sqlite3.Error) as exc:

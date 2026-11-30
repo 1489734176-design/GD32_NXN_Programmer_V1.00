@@ -1,11 +1,7 @@
 """NX Writer with opt-in local mirror hosting. Run with python full_writer.py."""
 import ipaddress
-import os
-import socket
 import sqlite3
 import sys
-import threading
-from http.server import ThreadingHTTPServer
 
 from daplink_manager import DAPLinkManager  # Sets the Qt plugin paths before importing Qt.
 from PyQt5.QtCore import QThread, pyqtSignal
@@ -16,10 +12,8 @@ from PyQt5.QtWidgets import (
 )
 
 import remote_image_client
-from remote_image_server import Handler, ImageStore, load_or_create_key
-
-
-SERVICE_PORT = 8765
+from remote_image_server import LOOPBACK, SERVICE_PORT, ImageStore, load_or_create_key
+from remote_image_server import MirrorServer as _MirrorServer
 
 
 def _lan_ipv4_addresses():
@@ -38,64 +32,12 @@ def _lan_ipv4_addresses():
     return [str(ip) for ip in sorted(addresses)]
 
 
-class _MirrorServer(ThreadingHTTPServer):
-    # Windows SO_REUSEADDR allows another server's live port to be rebound.
-    allow_reuse_address = os.name != 'nt'
-    allow_reuse_port = False
-    daemon_threads = False
-    timeout = 0.1
-
-    def __init__(self, address):
-        self._clients = set()
-        self._lock = threading.Lock()
-        super().__init__(address, Handler, bind_and_activate=False)
-
-    def server_bind(self):
-        if os.name == 'nt':
-            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            host, port = self.server_address
-            if host == '127.0.0.1' and port:
-                # Winsock can shadow an existing wildcard listener with a specific
-                # address. Check the whole port before binding; never listen on it.
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                    probe.bind(('0.0.0.0', port))
-        super().server_bind()
-
-    def get_request(self):
-        conn, address = super().get_request()
-        with self._lock:
-            self._clients.add(conn)
-        return conn, address
-
-    def close_request(self, request):
-        with self._lock:
-            self._clients.discard(request)
-        super().close_request(request)
-
-    def finish_request(self, request, client_address):
-        try:
-            super().finish_request(request, client_address)
-        except ConnectionError:
-            pass  # Peer disconnected, or Stop interrupted a partial request.
-
-    def server_close(self):
-        # No more accepts. Wake partially read HTTP requests, then join all handlers.
-        with self._lock:
-            for conn in self._clients:
-                try:
-                    conn.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-        super().server_close()
-
-
 class _ServiceThread(QThread):
     listening = pyqtSignal(int)
 
     def __init__(self, lan, parent):
         super().__init__(parent)
-        self.host = '0.0.0.0' if lan else '127.0.0.1'
+        self.host = '0.0.0.0' if lan else LOOPBACK
         self.port = SERVICE_PORT
         self.key_path = remote_image_client.DEFAULT_KEY_PATH
         self.error = ''
