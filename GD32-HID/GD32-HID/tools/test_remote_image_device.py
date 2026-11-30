@@ -167,6 +167,20 @@ class DeviceTests(unittest.TestCase):
         # Also export the current slot whose archive is stale after a burn.
         self.assertEqual(self.usb.export_image(self.source, 1).quota_remaining, 42)
 
+    def test_publisher_quota_override_does_not_open_or_modify_device_ledgers(self):
+        def no_quota_io(*args):
+            self.fail("发布设置覆盖时不能读取或者修改烧录器次数")
+        self.source.get_burn_quota = no_quota_io
+        self.source.quota_peek = no_quota_io
+        self.source.set_burn_quota = no_quota_io
+        for setting, expected in [((True, 3), (True, 3)), ((True, 0), (True, 0)),
+                                  ((False, 15), (False, 0))]:
+            with self.subTest(setting=setting):
+                image = self.usb.export_image(self.source, 7, quota_setting=setting)
+                self.assertEqual((image.quota_enabled, image.quota_remaining), expected)
+                self.assertEqual((image.program, image.algorithm, image.opt), (PROGRAM, ALGORITHM, OPT))
+                self.assertEqual(self.source.written, [])
+
     def test_round_trip_empty_target_preserves_legacy_fields(self):
         for chip, desc in [("", "IMAGE 000"), ("X" * 16, "Y" * 24)]:
             with self.subTest(chip=chip):

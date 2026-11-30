@@ -15,6 +15,7 @@ import daplink_manager as host
 from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QDialog, QLineEdit, QMessageBox, QPushButton
+from remote_image import RemoteImage
 
 
 CODE = "001260"
@@ -24,6 +25,17 @@ INFO = dict(slot=7, chip="MM32G0001A", desc="Blue board", program_name="007_blue
             checksum=0xA1B2C3D4, program_size=1024, algorithm_size=128, opt_size=16,
             algorithm_sha256="a" * 64, revision="revision-2", published_at="2026-11-27T10:05:12Z",
             limit=5, used=2, remaining=3)
+
+
+class NoUSB:
+    def __getattr__(self, name):
+        raise AssertionError(f"本地操作访问了 USB：{name}")
+
+
+def local_image():
+    algorithm = struct.pack("<14I", *([0] * 13), 16) + bytes(16)
+    return RemoteImage(7, "MM32G0001A", "Blue board", "007_blue.bin", "mm32.bin",
+                       True, True, 0, b"local firmware", algorithm)
 
 
 class RemoteImageDialogTests(unittest.TestCase):
@@ -52,7 +64,7 @@ class RemoteImageDialogTests(unittest.TestCase):
         window._connection_job = object()
         try:
             window._update_toolbar_state()
-            self.assertFalse(button.isEnabled())
+            self.assertTrue(button.isEnabled())
         finally:
             window._connection_job = None
         window.cmb_image.setCurrentIndex(window.cmb_image.findData(99))
@@ -81,9 +93,10 @@ class RemoteImageDialogTests(unittest.TestCase):
         self.assertFalse(window._usb_busy)
         self.assertTrue(window.btn_remote_image.isEnabled())
 
-    def open_dialog(self):
+    def open_dialog(self, build_image=None, device=None, device_publish_quota=None):
         from remote_image_dialog import RemoteImageDialog
-        dialog = RemoteImageDialog(7, object())
+        dialog = RemoteImageDialog(7, device if device is not None else NoUSB(),
+                                   build_image=build_image, device_publish_quota=device_publish_quota)
         self.addCleanup(dialog.close)
         dialog.show()
         self.app.processEvents()
@@ -96,6 +109,11 @@ class RemoteImageDialogTests(unittest.TestCase):
         from remote_image_dialog import DEFAULT_URL
         self.assertFalse(dialog.btn_publish.isEnabled())
         dialog.edit_key.setText(KEY)
+        self.assertFalse(dialog.btn_publish.isEnabled())
+        self.assertTrue(dialog.btn_query.isEnabled())
+        self.assertTrue(dialog.btn_pull.isEnabled())
+        self.assertIn("加载程序", dialog.btn_publish.toolTip())
+        self.assertIn("选择芯片", dialog.btn_publish.toolTip())
         self.assertEqual(dialog.edit_key.echoMode(), QLineEdit.Password)
         gui_thread = threading.get_ident()
         actions = []
@@ -114,10 +132,13 @@ class RemoteImageDialogTests(unittest.TestCase):
         self.assertNotEqual(actions[0][2], gui_thread)
         log = dialog.log.toPlainText()
         local_time = datetime(2026, 11, 27, 10, 5, 12, tzinfo=timezone.utc).astimezone()
-        for field in ("007", "Blue board", "MM32G0001A", "A1B2C3D4",
-                      local_time.strftime("%Y-%m-%d %H:%M:%S %z"), "设备烧录",
-                      "17", "允许 5", "已提取 2", "剩余 3"):
+        for field in ("007", "Blue board", "NX32F001T", "A1B2C3D4",
+                      local_time.strftime("%Y-%m-%d %H:%M:%S %z"),
+                      "允许 5", "已提取 2", "剩余 3"):
             self.assertIn(field, log)
+        self.assertRegex(log, r"程序烧录次数限制\s+17 次")
+        for hidden in ("MM32G0001A", "算法", INFO["algorithm_name"], "OPT"):
+            self.assertNotIn(hidden, log)
         self.assertNotIn(CODE, log)
         self.assertNotIn(KEY, log)
         self.assertTrue(all(line.startswith("[") for line in log.splitlines()))
@@ -132,7 +153,9 @@ class RemoteImageDialogTests(unittest.TestCase):
             calls.append((device, slot, code))
             entered.set()
             release.wait(3)
-            return INFO
+            # First-generation stored slots can omit the chip field.
+            return dict(INFO, chip="", algorithm_name="MM32SPIN0230-OPT_ext.bin",
+                        quota_enabled=False, quota_remaining=0)
 
         with patch("remote_image_dialog.pull_image", side_effect=pull), \
                 patch.object(QMessageBox, "question", side_effect=[QMessageBox.No, QMessageBox.Yes]) as ask:
@@ -154,22 +177,123 @@ class RemoteImageDialogTests(unittest.TestCase):
                 release.set()
             self.until(lambda: dialog.btn_query.isEnabled())
         self.assertEqual(calls, [(dialog.device, 7, CODE)])
-        self.assertIn("拉取成功", dialog.log.toPlainText())
+        log = dialog.log.toPlainText()
+        for visible in ("拉取成功", "NX32F002TS", "提取次数", "已提取 2"):
+            self.assertIn(visible, log)
+        self.assertRegex(log, r"程序烧录次数限制\s+不限次数")
+        for hidden in ("MM32SPIN0230", "算法", "OPT"):
+            self.assertNotIn(hidden, log)
         self.assertTrue(dialog.close())
 
-    def test_publish_uses_extraction_limit_and_reports_open_failure_without_credentials(self):
-        dialog = self.open_dialog()
+    def test_publish_snapshots_local_image_on_gui_thread_and_sends_it_off_thread(self):
+        image = local_image()
+        threads = []
+        def build_image():
+            threads.append(threading.get_ident())
+            return image
+        def publish(package, code, limit):
+            threads.append(threading.get_ident())
+            return dict(INFO, **package.summary(), limit=limit, used=0, remaining=limit)
+        dialog = self.open_dialog(build_image, device_publish_quota=(True, 99))
+        self.assertEqual(dialog.cmb_source.currentText(), "已载入的程序")
         dialog.edit_key.setText(KEY)
         dialog.spin_limit.setValue(13)
-        with patch("remote_image_dialog.publish_image", side_effect=ConnectionError(
-                f"未找到烧录器，提取码={CODE}，发布凭据={KEY}")) as publish, \
-                patch("remote_image_dialog.RemoteImageClient") as client:
+        with patch("remote_image_dialog.RemoteImageClient") as client:
+            client.return_value.publish.side_effect = publish
             dialog.btn_publish.click()
             self.until(lambda: dialog.btn_publish.isEnabled())
-            publish.assert_called_once_with(client.return_value, dialog.device, 7, CODE, 13)
+            client.return_value.publish.assert_called_once_with(image, CODE, 13)
+            client.return_value.claim.assert_not_called()
+        self.assertEqual(threads[0], threading.get_ident())
+        self.assertNotEqual(threads[1], threads[0])
+        log = dialog.log.toPlainText()
+        for visible in ("推送成功", "NX32F001T", "允许 13 次", "已提取 0 次", "剩余 13 次"):
+            self.assertIn(visible, log)
+        self.assertRegex(log, r"程序烧录次数限制\s+0 次")
+        for hidden in ("MM32G0001A", "算法", "mm32.bin", "OPT"):
+            self.assertNotIn(hidden, log)
+
+    def test_config_error_stays_on_gui_without_network_or_charge(self):
+        def build_image():
+            raise ValueError("本地程序长度超限")
+        dialog = self.open_dialog(build_image, device_publish_quota=(True, 10))
+        dialog.edit_key.setText(KEY)
+        with patch("remote_image_dialog.RemoteImageClient") as client:
+            dialog.btn_publish.click()
+            self.assertIsNone(dialog.worker)
+            client.assert_not_called()
+        self.assertIn("本地程序长度超限", dialog.log.toPlainText())
+        self.assertTrue(dialog.btn_publish.isEnabled())
+
+    def test_connection_check_blocks_only_usb_actions(self):
+        dialog = self.open_dialog(local_image, device_publish_quota=(True, 5))
+        dialog.edit_key.setText(KEY)
+        dialog.set_pull_available(False)
+        self.assertFalse(dialog.btn_pull.isEnabled())
+        self.assertTrue(dialog.btn_query.isEnabled())
+        self.assertTrue(dialog.btn_publish.isEnabled())
+        with patch.object(QMessageBox, "question") as confirmation:
+            dialog._start("pull")
+            confirmation.assert_not_called()
+        dialog.cmb_source.setCurrentIndex(dialog.cmb_source.findData("device"))
+        self.assertFalse(dialog.btn_publish.isEnabled())
+        with patch("remote_image_dialog.RemoteImageWorker") as worker:
+            dialog._start("publish")
+            worker.assert_not_called()
+        self.assertTrue(dialog.btn_query.isEnabled())
+        dialog.set_pull_available(True)
+        self.assertTrue(dialog.btn_pull.isEnabled())
+        self.assertTrue(dialog.btn_publish.isEnabled())
+
+    def test_device_source_publishes_saved_content_and_host_quota(self):
+        from test_remote_image_device import MemoryProbe
+        probe = MemoryProbe()
+        probe.add_image(7, data=b"saved device firmware", chip="MM32SPIN0230")
+        def publish(image, code, limit):
+            return dict(INFO, **image.summary())
+        for build in (None, local_image):
+            with self.subTest(local_program=build is not None):
+                dialog = self.open_dialog(build, probe, (True, 11))
+                if build is not None:
+                    dialog.cmb_source.setCurrentIndex(dialog.cmb_source.findData("device"))
+                self.assertEqual(dialog.cmb_source.currentText(), "烧录器镜像 007")
+                dialog.edit_key.setText(KEY)
+                with patch("remote_image_dialog.RemoteImageClient") as client:
+                    client.return_value.publish.side_effect = publish
+                    dialog.btn_publish.click()
+                    self.until(lambda: dialog.btn_publish.isEnabled())
+                    client.return_value.publish.assert_called_once()
+                    image, code, _limit = client.return_value.publish.call_args.args
+                self.assertEqual((image.program, image.slot, image.quota_remaining, code),
+                                 (b"saved device firmware", 7, 11, CODE))
+                log = dialog.log.toPlainText()
+                self.assertIn("NX32F002TS", log)
+                self.assertRegex(log, r"程序烧录次数限制\s+11 次")
+                self.assertNotIn("MM32SPIN0230", log)
+
+    def test_explicit_device_source_does_not_fall_back_when_slot_is_empty(self):
+        from test_remote_image_device import MemoryProbe
+        dialog = self.open_dialog(local_image, MemoryProbe(), (False, 0))
+        dialog.edit_key.setText(KEY)
+        dialog.cmb_source.setCurrentIndex(dialog.cmb_source.findData("device"))
+        with patch("remote_image_dialog.RemoteImageClient") as client:
+            dialog.btn_publish.click()
+            self.until(lambda: dialog.btn_publish.isEnabled())
+            client.return_value.publish.assert_not_called()
+        self.assertIn("007 为空", dialog.log.toPlainText())
+
+    def test_publish_reports_server_failure_without_credentials(self):
+        dialog = self.open_dialog(local_image)
+        dialog.edit_key.setText(KEY)
+        dialog.spin_limit.setValue(13)
+        with patch("remote_image_dialog.RemoteImageClient") as client:
+            client.return_value.publish.side_effect = ConnectionError(
+                f"无法连接镜像服务，提取码={CODE}，发布凭据={KEY}")
+            dialog.btn_publish.click()
+            self.until(lambda: dialog.btn_publish.isEnabled())
             self.assertEqual(client.call_args.kwargs["publisher_key"], KEY)
         log = dialog.log.toPlainText()
-        self.assertIn("未找到烧录器", log)
+        self.assertIn("无法连接镜像服务", log)
         self.assertNotIn(CODE, log)
         self.assertNotIn(KEY, log)
         dialog.edit_code.setText("  ")

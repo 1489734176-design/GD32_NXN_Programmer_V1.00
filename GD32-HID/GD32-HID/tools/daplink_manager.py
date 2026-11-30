@@ -16,8 +16,9 @@ import os
 import struct
 import threading
 import tempfile
-import re
 from contextlib import contextmanager
+from hashlib import sha256
+from pathlib import Path
 
 # ─── Qt 平台插件路径修复（必须在 import PyQt5 之前执行）───────────────────────
 # 问题：工程路径含中文（6.烧录器）。Qt 5.15 的插件加载器使用 Win32 ANSI(非Unicode)
@@ -45,8 +46,6 @@ def _fix_qt_plugin_path():
 
 _fix_qt_plugin_path()
 
-from intelhex import IntelHex
-
 import usb.core
 import usb.util
 
@@ -73,6 +72,7 @@ from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal, QSize
 from PyQt5.QtGui import QIcon, QFont, QColor, QPixmap
 
 from opt_config import OptConfig, CHIP_DISPLAY_NAMES
+from local_program import LoadedProgram
 from image_tool import (
     CMD_IMAGE_INFO, CMD_IMAGE_COMMIT, CMD_IMAGE_ABORT, CMD_QUOTA_PEEK,
     CMD_GET_FREE, CMD_IMAGE_GET_RECORD, IMAGE_TIMEOUT, IMAGE_RECORD_SIZE,
@@ -595,11 +595,14 @@ class ImportWorker(QThread):
     finished = pyqtSignal(bool, str)
 
     def __init__(self, device, program_path, algorithm_name, opt_path=None, quota_setting=None, channel_b=False,
-                 image_target=None):
+                 image_target=None, *, program_name=None):
         super().__init__()
         self.image_target = image_target
         self.device = device
         self.program_path = program_path
+        self.program_name = program_name or os.path.basename(program_path)
+        if image_target is None and opt_path is not None:
+            self.program_name = self._ordinary_opt_program_name(self.program_name)
         self.algorithm_name = algorithm_name
         self.opt_path = opt_path
         self.channel_b = bool(channel_b)
@@ -609,6 +612,19 @@ class ImportWorker(QThread):
         self.quota_result = None  # 只保存设备确认成功的次数，供上位机显示实际已写入的值。
         self.quota_error = ""  # 区分次数加载失败与程序上传失败，避免错误提示误导用户。
 
+    @staticmethod
+    def _ordinary_opt_program_name(name):
+        # PREPARE stops at the first dot, while the runtime uses the last.
+        # FF_MAX_LFN=32 leaves 24 characters before "_opt.bin".
+        stem = os.path.splitext(name)[0]
+        if "." not in stem and len(stem) <= 24 and not stem.lower().endswith("_opt"):
+            return name
+        # FatFs treats case variants as the same file. Keep distinct revisions
+        # and long stems from collapsing to the same name when shortening them.
+        digest = sha256(name.lower().encode("utf-8")).hexdigest()[:10]
+        prefix = stem.replace(".", "_")[:13].strip(" _-") or "fw"
+        return f"{prefix}_{digest}.bin"
+
     # 后台导入固件、算法和可选OPT文件，确认准备完成后设备转入离线烧录。
     def run(self):
         self.checksum = None  # 每次导入开始清除此前结果，失败不能沿用旧校验值。
@@ -617,7 +633,7 @@ class ImportWorker(QThread):
         session_started = False
         try:
             # Reopening is safe here, never after a file or quota write has started.
-            prog_name = os.path.basename(self.program_path)
+            prog_name = self.program_name
             if self.image_target is not None:
                 if not 0 < os.path.getsize(self.program_path) <= IMAGE_FW_MAX:
                     raise ValueError(f"镜像固件不能为空，且不能超过 {IMAGE_FW_MAX // 1024} KB。")
@@ -652,7 +668,7 @@ class ImportWorker(QThread):
 
             opt_required = self.opt_path is not None
             if opt_required:
-                opt_name = opt_name_for(prog_name) if self.image_target is not None else os.path.basename(self.opt_path)
+                opt_name = opt_name_for(prog_name)
                 self.log.emit("Uploading OPT: " + opt_name)
                 written = self.device.push(
                     self.opt_path,
@@ -716,9 +732,11 @@ class DAPLinkManager(QMainWindow):
         self.opt_config = OptConfig()
         self.current_chip = None
         self.current_model = ''
+        self.loaded_program = None
         self.import_in_progress = False
         self._watch_connection = False
         self._connection_job = None
+        self._remote_dialog = None
         self._usb_busy = False
         self._upload_queue = []
         self._opt_widgets = {}
@@ -753,6 +771,16 @@ class DAPLinkManager(QMainWindow):
 
         self.toolbar.addSeparator()
 
+        self.btn_load_program = QAction("从文件载入", self)
+        self.btn_load_program.setToolTip("选择 BIN 或 HEX，将程序保存在上位机内存中。")
+        self.btn_load_program.triggered.connect(self._on_load_program)
+        self.toolbar.addAction(self.btn_load_program)
+        self.btn_inject_program = QAction("注入烧录器", self)
+        self.btn_inject_program.triggered.connect(self._on_inject_program)
+        self.toolbar.addAction(self.btn_inject_program)
+
+        self.toolbar.addSeparator()
+
         self.btn_upload = QAction("⬆ 上传", self)
         self.btn_upload.triggered.connect(self._on_upload)
         self.toolbar.addAction(self.btn_upload)
@@ -776,12 +804,6 @@ class DAPLinkManager(QMainWindow):
         self.btn_refresh = QAction("🔄 刷新", self)
         self.btn_refresh.triggered.connect(self._on_refresh)
         self.toolbar.addAction(self.btn_refresh)
-
-        self.toolbar.addSeparator()
-
-        self.btn_import = QAction("⚡ 导入程序", self)
-        self.btn_import.triggered.connect(self._on_import_program)
-        self.toolbar.addAction(self.btn_import)
 
         # ── Central Widget ──
         central = QWidget()
@@ -807,7 +829,11 @@ class DAPLinkManager(QMainWindow):
         product = QLabel(self.windowTitle())
         product.setObjectName("productTitle")
         banner_layout.addWidget(product)
-        banner_layout.addStretch()
+        self.lbl_loaded_program = QLabel("尚未载入程序")
+        self.lbl_loaded_program.setTextFormat(Qt.PlainText)
+        self.lbl_loaded_program.setAlignment(Qt.AlignCenter)
+        self.lbl_loaded_program.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        banner_layout.addWidget(self.lbl_loaded_program, 1)
         status_layout = QVBoxLayout()
         status_layout.setSpacing(1)
         row1 = QHBoxLayout()
@@ -822,7 +848,7 @@ class DAPLinkManager(QMainWindow):
         self.lbl_checksum = QLabel("Checksum(SUM32): --------")
         self.lbl_checksum.setFont(QFont("Consolas", 10))
         self.lbl_checksum.setAlignment(Qt.AlignVCenter | Qt.AlignRight)
-        self.lbl_checksum.setToolTip("最近成功导入主BIN的全部字节相加，取低32位；HEX填洞计入，OPT和算法不计。")
+        self.lbl_checksum.setToolTip("烧录器最近确认的主程序 SUM32。HEX 填洞计入，OPT 和算法不计。")
         status_layout.addWidget(self.lbl_checksum)
         banner_layout.addLayout(status_layout)
         layout.addWidget(self.banner)
@@ -860,7 +886,7 @@ class DAPLinkManager(QMainWindow):
         for control in (self.cmb_chip, self.btn_opt_toggle):
             control.setFixedHeight(self.control_height)
         self.btn_opt_toggle.setFixedWidth(button_width)
-        self.chk_opt = QCheckBox("上传 OPT")
+        self.chk_opt = QCheckBox("包含 OPT")
         self.chk_opt.setChecked(True)
         self.chk_opt.setEnabled(False)
         self.chk_opt.setMinimumHeight(self.control_height)
@@ -878,7 +904,7 @@ class DAPLinkManager(QMainWindow):
         self.spin_quota.setRange(0, BURN_QUOTA_MAX)
         self.spin_quota.setValue(100)
         self.spin_quota.setSuffix(" 次")
-        self.spin_quota.setToolTip("随程序导入；0 次表示额度已用尽，不勾选表示不限。")
+        self.spin_quota.setToolTip("设备烧录次数随注入或发布的程序保存。0 次表示额度已用尽，不勾选表示不限。")
         self.spin_quota.setMinimumWidth(100)
         self.chk_quota.toggled.connect(self._update_toolbar_state)
         quota_row.addWidget(self.chk_quota)
@@ -892,10 +918,10 @@ class DAPLinkManager(QMainWindow):
         self.cmb_image = ScrollSafeCombo()
         self.cmb_image.setView(QListView())
         self.cmb_image.setAccessibleName("镜像号")
-        self.cmb_image.addItem("不指定（普通导入）", None)
+        self.cmb_image.addItem("不指定（普通注入）", None)
         for slot in range(IMAGE_SLOTS):
             self.cmb_image.addItem(f"{slot:03d}", slot)
-        self.cmb_image.setToolTip("指定后，导入程序将覆盖此镜像号并切换到该镜像；其他镜像不变。")
+        self.cmb_image.setToolTip("选择镜像号后，注入和拉取将覆盖烧录器内的该槽并切换到该镜像。")
         self.cmb_image.currentIndexChanged.connect(self._update_toolbar_state)
         image_row.addWidget(self.cmb_image)
         self.btn_remote_image = QPushButton("镜像推取")
@@ -1063,7 +1089,7 @@ class DAPLinkManager(QMainWindow):
                 padding: 5px;
             }
             QToolBar QToolButton {
-                padding: 6px 14px;
+                padding: 6px 8px;
                 border: 1px solid #c3cede;
                 border-radius: 6px;
                 background: #ffffff;
@@ -1157,9 +1183,10 @@ class DAPLinkManager(QMainWindow):
         ready = self._can_use_usb()
         self.btn_connect.setEnabled(not self._watch_connection and self._connection_job is None and idle)
         self.btn_disconnect.setEnabled(self._watch_connection and idle)
-        for action in (self.btn_upload, self.btn_download, self.btn_mkdir, self.btn_delete,
-                       self.btn_refresh, self.btn_import):
+        for action in (self.btn_upload, self.btn_download, self.btn_mkdir, self.btn_delete, self.btn_refresh):
             action.setEnabled(ready)
+        self.btn_load_program.setEnabled(idle)
+        self.btn_inject_program.setEnabled(ready and self.loaded_program is not None and self.current_chip is not None)
         self.remote_tree.setEnabled(ready)
         self.remote_path_input.setEnabled(ready)
         self.cmb_chip.setEnabled(idle)
@@ -1171,10 +1198,10 @@ class DAPLinkManager(QMainWindow):
         self.spin_quota.setEnabled(idle and self.chk_quota.isChecked())
         self.cmb_image.setEnabled(idle)
         slot = self.cmb_image.currentData()
-        self.btn_remote_image.setEnabled(idle and slot is not None and self._connection_job is None)
+        self.btn_remote_image.setEnabled(idle and slot is not None)
         self.edit_image_desc.setEnabled(idle and slot is not None)
-        self.btn_import.setToolTip("普通导入，不写镜像槽。" if slot is None else
-                                   f"导入到镜像 {slot:03d}，覆盖该槽的原有内容。")
+        self.btn_inject_program.setToolTip("将已载入的程序和当前配置写入烧录器。" if slot is None else
+                                           f"将已载入的程序和当前配置写入镜像 {slot:03d}，覆盖该槽。")
 
     def _set_import_state(self, active):
         self.import_in_progress = active
@@ -1188,31 +1215,43 @@ class DAPLinkManager(QMainWindow):
         from remote_image_dialog import RemoteImageDialog
 
         slot = self.cmb_image.currentData()
-        if slot is None or self._connection_job is not None or self.import_in_progress or self._usb_busy:
+        if slot is None or self.import_in_progress or self._usb_busy:
             return
         was_connected = self.device.is_connected()
-        dialog = RemoteImageDialog(slot, self.device, self)
+        job = self._connection_job
+        opening_connection = job is not None and not job.probe
+        build_image = None
+        if self.loaded_program is not None and self.current_chip is not None:
+            build_image = lambda: self._build_remote_image(slot)
+        device_quota = None
+        if was_connected and (self.loaded_program is None or build_image is not None):
+            device_quota = (self.chk_quota.isChecked(), self.spin_quota.value())
+        dialog = RemoteImageDialog(slot, self.device, parent=self, build_image=build_image,
+                                   device_publish_quota=device_quota)
+        if job is not None:
+            dialog.set_pull_available(False)
+        self._remote_dialog = dialog
         self._usb_busy = True
         self._update_toolbar_state()
         try:
             dialog.exec_()
         finally:
             self._usb_busy = False
-            if not self._watch_connection:
-                if self.device.is_connected():
+            self._remote_dialog = None
+            if dialog.last_pull is not None:
+                if not self._watch_connection:
                     self.device.disconnect()
-                self.device.identity = None
-            elif not self.device.is_connected():
-                self._show_offline("等待烧录器重新连接…")
-            elif not was_connected:
-                self._show_connected()
+                    self.device.identity = None
+                elif not self.device.is_connected():
+                    self._show_offline("等待烧录器重新连接…")
+                else:
+                    self._show_connected()
+                    self._navigate_remote(self.current_remote_path if was_connected else "/")
+                    checksum = dialog.last_pull.get("checksum")
+                    value = "--------" if checksum is None else f"{checksum:08X}"
+                    self.lbl_checksum.setText(f"Checksum(SUM32): {value}")
+            elif opening_connection and self._connection_job is None and self._can_use_usb():
                 self._navigate_remote("/")
-            elif dialog.last_pull is not None:
-                self._navigate_remote(self.current_remote_path)
-            if dialog.last_pull is not None and self.device.is_connected():
-                checksum = dialog.last_pull.get("checksum")
-                value = "--------" if checksum is None else f"{checksum:08X}"
-                self.lbl_checksum.setText(f"Checksum(SUM32): {value}")
             dialog.deleteLater()
             self._update_toolbar_state()
 
@@ -1222,14 +1261,23 @@ class DAPLinkManager(QMainWindow):
         self._worker_callback = callback
         worker.finished.connect(self._worker_done, Qt.QueuedConnection)
         self._update_toolbar_state()
-        worker.start()
+        try:
+            worker.start()
+        except Exception:
+            self._usb_busy = False
+            self.worker = self._worker_callback = None
+            worker.deleteLater()
+            self._update_toolbar_state()
+            raise
 
     def _worker_done(self, *result):
         worker = self.worker
+        callback = self._worker_callback
+        self._worker_callback = None
         worker.wait()  # The result signal is emitted just before run() returns.
         self._usb_busy = False
         self._update_toolbar_state()
-        self._worker_callback(*result)
+        callback(*result)
         if self.worker is worker:
             self.worker = None
         worker.deleteLater()
@@ -1263,8 +1311,9 @@ class DAPLinkManager(QMainWindow):
             self.device.identity = None
         elif job.error:
             # A click can start an operation after its idle probe has been sent.
-            if job.probe and ((self.device.is_connected() and self.device.dev is not job.probed_handle)
-                              or self._usb_busy or self.import_in_progress or QApplication.activeModalWidget() is not None):
+            if (self._remote_dialog is None and job.probe
+                    and ((self.device.is_connected() and self.device.dev is not job.probed_handle)
+                         or self._usb_busy or self.import_in_progress or QApplication.activeModalWidget() is not None)):
                 self._update_toolbar_state()
                 return
             self.device.disconnect()
@@ -1273,6 +1322,8 @@ class DAPLinkManager(QMainWindow):
         elif not job.probe:
             self._show_connected()
             self._navigate_remote("/")
+        if self._remote_dialog is not None:
+            self._remote_dialog.set_pull_available(True)
         self._update_toolbar_state()
 
     def _show_connected(self):
@@ -1710,97 +1761,81 @@ class DAPLinkManager(QMainWindow):
             return 1 if widget.isChecked() else 0
         return None
 
-    @staticmethod
-    def _safe_filename(path):
-        """Return path with ASCII-only basename; copy file if renamed.
-        Returns (safe_path, original_was_unsafe).
-        """
-        dir_name = os.path.dirname(path)
-        base = os.path.basename(path)
-        name, ext = os.path.splitext(base)
-        safe = re.sub(r'[^\x00-\x7F]', '', name).strip(' _-')
-        if not safe:
-            safe = 'firmware'
-        if safe + ext == base:
-            return path, False
-        safe_path = os.path.join(dir_name, safe + ext)
-        if os.path.exists(safe_path):
-            os.remove(safe_path)
-        os.rename(path, safe_path)
-        return safe_path, True
-
-    # ── Import Program ──
-
-    def _on_import_program(self):
-        if not self._can_use_usb():
+    def _on_load_program(self):
+        if self._usb_busy or self.import_in_progress:
             return
-        if not self.current_model:
-            QMessageBox.warning(self, "Warning", "请先选择芯片型号。")
-            return
-        algorithm_name = self.opt_config.get_algorithm(self.current_model)
-        if not self._valid_name(algorithm_name, require_bin=True):
-            QMessageBox.warning(self, "芯片配置", "所选芯片的配置无效。")
-            return
-        slot = self.cmb_image.currentData()
-        image_target = None
-        if slot is not None:
-            image_target = ImageTarget(slot, self.current_model, self.edit_image_desc.text())
-            try:
-                image_target.stage_request(algorithm_name)
-            except ValueError as exc:
-                QMessageBox.warning(self, "镜像设置", str(exc))
-                return
         file_path, _ = QFileDialog.getOpenFileName(
-            self, "选择程序文件", "",
-            "Binary/Hex Files (*.bin *.hex);;Binary Files (*.bin);;Hex Files (*.hex);;All Files (*)")
+            self, "从文件载入程序", "", "程序文件 (*.bin *.hex);;BIN (*.bin);;HEX (*.hex)")
         if not file_path:
             return
+        try:
+            loaded = LoadedProgram.from_file(file_path)
+        except Exception as exc:
+            QMessageBox.warning(self, "载入失败", str(exc))
+            return
+        self.loaded_program = loaded
+        source = Path(file_path).name
+        short_name = self.lbl_loaded_program.fontMetrics().elidedText(source, Qt.ElideMiddle, 250)
+        self.lbl_loaded_program.setText(f"已载入 {short_name}  ·  {len(loaded.data):,} 字节")
+        self.lbl_loaded_program.setToolTip(f"源文件：{file_path}\n程序名：{loaded.name}\n程序大小：{len(loaded.data):,} 字节")
+        self._update_toolbar_state()
 
-        self.lbl_checksum.setText("Checksum(SUM32): --------")  # 已选定新文件；HEX转换或文件检查失败也不能沿用旧值。
+    def _build_remote_image(self, slot):
+        return self.loaded_program.as_remote_image(
+            slot, self.current_model, self.edit_image_desc.text(), self.chk_channel_b.isChecked(),
+            self.chk_quota.isChecked(), self.spin_quota.value(),
+            bytes(self._build_opt_bytes()) if self.chk_opt.isChecked() else None)
 
+    def _on_inject_program(self):
+        loaded = self.loaded_program
+        if not self._can_use_usb() or loaded is None or self.current_chip is None:
+            return
+        algorithm_name = self.opt_config.get_algorithm(self.current_model)
+        slot = self.cmb_image.currentData()
+        image_target = None
         scratch = None
         try:
-            if image_target is not None:
-                scratch = tempfile.TemporaryDirectory(prefix="nx-writer-")
-            if file_path.lower().endswith('.hex'):
-                ih = IntelHex(file_path)
-                if image_target is not None and (not len(ih) or ih.maxaddr() - ih.minaddr() + 1 > IMAGE_FW_MAX):
-                    raise ValueError(f"镜像固件不能为空，HEX 展开后不能超过 {IMAGE_FW_MAX // 1024} KB。")
-                stem = os.path.splitext(os.path.basename(file_path))[0]
-                safe = re.sub(r'[^\x00-\x7F]', '', stem).strip(' _-') or 'firmware'
-                bin_path = os.path.join(scratch.name if scratch else os.path.dirname(file_path), safe + '.bin')
-                ih.tobinfile(bin_path)
-                file_path = bin_path
-            if image_target is None:
-                file_path, _ = self._safe_filename(file_path)
-                if not self._valid_name(os.path.basename(file_path), require_bin=True):
-                    raise ValueError("程序文件名需为 1–31 个 ASCII 字符的 .bin。")
-                opt_base = file_path
-            else:
-                if not file_path.lower().endswith('.bin') or not 0 < os.path.getsize(file_path) <= IMAGE_FW_MAX:
-                    raise ValueError(f"镜像固件需为非空 BIN 或 HEX，最大 {IMAGE_FW_MAX // 1024} KB。")
-                opt_base = os.path.join(scratch.name, 'options.bin')
-            opt_path = self._generate_opt_bin(opt_base) if self.chk_opt.isChecked() else None
+            if not self._valid_name(algorithm_name, require_bin=True):
+                raise ValueError("所选芯片的算法配置无效。")
+            if slot is not None:
+                image_target = ImageTarget(slot, self.current_model, self.edit_image_desc.text())
+                image_target.stage_request(algorithm_name)
+                if not 0 < len(loaded.data) <= IMAGE_FW_MAX:
+                    raise ValueError(f"镜像程序应为 1–{IMAGE_FW_MAX} 字节。")
+            scratch = tempfile.TemporaryDirectory(prefix="nx-writer-", ignore_cleanup_errors=True)
+            # The device filename is independent of the private temporary path.
+            program_path = Path(scratch.name) / "program.bin"
+            program_path.write_bytes(loaded.data)
+            opt_path = None
+            if self.chk_opt.isChecked():
+                opt_path = Path(scratch.name) / "options.bin"
+                opt_path.write_bytes(self._build_opt_bytes())
+            worker = ImportWorker(self.device, program_path, algorithm_name, opt_path,
+                                  quota_setting=(self.chk_quota.isChecked(), self.spin_quota.value()),
+                                  channel_b=self.chk_channel_b.isChecked(), image_target=image_target,
+                                  program_name=loaded.name)
+            if image_target is None and not self._valid_name(worker.program_name, require_bin=True):
+                raise ValueError("普通注入的程序名需为 1–31 个 ASCII 字符的 .bin。")
         except Exception as exc:
             if scratch is not None:
                 scratch.cleanup()
-            QMessageBox.warning(self, "无法导入程序", str(exc))
+            QMessageBox.warning(self, "无法注入程序", str(exc))
             return
 
-        # 主线程一次性获取导入设置；后续控件锁定，后台线程仅使用此次数快照。
-        quota_setting = (self.chk_quota.isChecked(), self.spin_quota.value())
+        def finished(ok, message):
+            scratch.cleanup()  # _worker_done 已等待本次线程退出。
+            self._import_done(ok, message)
+
         self.progress.setVisible(True)
         self.progress.setValue(0)
-        self.statusBar().showMessage("正在导入...")
+        self.statusBar().showMessage("正在注入烧录器…")
         self._set_import_state(True)
-
-        worker = ImportWorker(self.device, file_path, algorithm_name, opt_path, quota_setting=quota_setting,
-                              channel_b=self.chk_channel_b.isChecked(), image_target=image_target)
-        if scratch is not None:
-            worker.finished.connect(lambda *_: scratch.cleanup())
         worker.progress.connect(lambda step, cur, total: self._transfer_progress(cur, total))
         worker.log.connect(lambda msg: self.statusBar().showMessage(msg))
-        self._start_worker(worker, self._import_done)
+        try:
+            self._start_worker(worker, finished)
+        except Exception as exc:
+            finished(False, str(exc))
 
     def _build_opt_bytes(self):
         """按当前 UI 值构造 OPT 二进制（长度 = 配置里定义的 word 范围）。"""
@@ -1848,16 +1883,6 @@ class DAPLinkManager(QMainWindow):
 
         return buf
 
-    def _generate_opt_bin(self, program_path):
-        buf = self._build_opt_bytes()
-
-        base_name = os.path.splitext(program_path)[0]
-        opt_path = base_name + '_opt.bin'
-        with open(opt_path, 'wb') as f:
-            f.write(buf)
-
-        return opt_path
-
     def _import_done(self, ok, msg):
         self.progress.setVisible(False)
         quota_result = getattr(self.worker, 'quota_result', None)
@@ -1868,15 +1893,17 @@ class DAPLinkManager(QMainWindow):
                 self.lbl_checksum.setText(f"Checksum(SUM32): {checksum:08X}")
             target = getattr(self.worker, 'image_target', None)
             ready = (f"镜像 {target.slot:03d} 已写入并设为当前镜像。" if target is not None
-                     else "程序已导入，设备已进入烧录界面。")
+                     else "程序已注入，设备已进入烧录界面。")
+            if target is None and self.loaded_program is not None and self.worker.program_name != self.loaded_program.name:
+                ready += f" 设备文件名：{self.worker.program_name}"
             self.statusBar().showMessage(ready + ("烧录次数已重新加载。" if quota_result is not None else ""))
-            QMessageBox.information(self, "导入完成", ready + "\n"
+            QMessageBox.information(self, "注入完成", ready + "\n"
                                     "自动模式检测到芯片后开始烧录；手动模式按中键开始。\n"
-                                    "本次次数设置已随程序导入。")
+                                    "本次烧录次数设置已写入烧录器。")
         else:
             self.lbl_checksum.setText("Checksum(SUM32): --------")  # 导入失败不得保留此前成功值。
-            self.statusBar().showMessage(f"导入失败: {msg}")
-            QMessageBox.warning(self, "导入错误", f"导入失败:\n{msg}")
+            self.statusBar().showMessage(f"注入失败: {msg}")
+            QMessageBox.warning(self, "注入失败", msg)
         self._set_import_state(False)
 
     # ── Close ──

@@ -101,8 +101,8 @@ def _saved_quota(device, name, current):
     return _read_quota(device, name, restore=True)
 
 
-def export_image(device, slot):
-    """Read an indexed slot, irrespective of which image is on the OLED."""
+def export_image(device, slot, *, quota_setting=None):
+    """Read an indexed slot with its saved balance or a publisher-supplied burn limit."""
     device.ensure_connection()
     info = _image_info(device, slot)
     if not info["flags"] & 1:
@@ -119,7 +119,12 @@ def export_image(device, slot):
     algo = _read(device, ALGO + rec["algo"], 2048)
     opt = (_read(device, BIN + _opt_name(rec["bin"]), 128)
            if rec["flags"] & IMAGE_REC_OPT else None)
-    enabled, remaining = _saved_quota(device, rec["bin"], info["current"])
+    if quota_setting is None:
+        enabled, remaining = _saved_quota(device, rec["bin"], info["current"])
+    else:
+        enabled, remaining = quota_setting
+        if not enabled:
+            remaining = 0
     if _image_info(device, slot) != info or _record(device, slot) != raw:
         raise RuntimeError("读取期间镜像表已更改，请重试")
     channel = bool(rec["flags"] & CHANNEL_B) if rec["flags"] & CHANNEL_SET else None

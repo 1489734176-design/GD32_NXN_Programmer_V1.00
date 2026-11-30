@@ -42,6 +42,10 @@ def settle():
 
 
 def check_layout(window):
+    load = window.toolbar.widgetForAction(window.btn_load_program)
+    inject = window.toolbar.widgetForAction(window.btn_inject_program)
+    assert load.isVisibleTo(window.toolbar) and inject.isVisibleTo(window.toolbar)
+    assert load.geometry().right() < inject.x()
     controls = (window.cmb_chip, window.btn_opt_toggle, window.chk_opt)
     assert window.cmb_chip.height() == window.btn_opt_toggle.height() == window.control_height
     assert window.cmb_chip.y() == window.btn_opt_toggle.y()

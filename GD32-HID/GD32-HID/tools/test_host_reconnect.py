@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 import daplink_manager as host
+from intelhex import IntelHex
 from image_tool import CMD_STAGE_IMAGE
 from PyQt5.QtTest import QSignalSpy, QTest
 from PyQt5.QtWidgets import QApplication, QFileDialog
@@ -78,6 +79,13 @@ class SimulatedUSB:
                         return bytes([host.STATUS_ERR])
                     self.images[self.pending_image[1]] = (self.pending_image, packet)
                     self.pending_image = None
+                elif packet[1] & 1:
+                    # Ordinary PREPARE derives OPT from the *first* dot and opens it through FatFs.
+                    program = packet[6 if packet[1] & 2 else 2:].lower()
+                    options = program.partition(b'.')[0] + b'_opt.bin'
+                    uploaded = {p[5:].rsplit(b'/', 1)[-1].lower() for p in self.requests(host.CMD_OPEN_WRITE)}
+                    if len(options) > 32 or not {program, options} <= uploaded:
+                        return bytes([host.STATUS_ERR])
                 return b'\x00' + packet[2:6]
             return bytes([host.STATUS_OK])
 
@@ -198,7 +206,7 @@ class HostReconnectTests(unittest.TestCase):
         window = host.DAPLinkManager()
         try:
             window.btn_connect.trigger()
-            self.until(lambda: window.btn_import.isEnabled() and window.remote_tree.topLevelItemCount())
+            self.until(lambda: window.btn_upload.isEnabled() and window.remote_tree.topLevelItemCount())
             window.cmb_chip.setCurrentText('NX32F002TS')
             window.cmb_image.setCurrentText('006')
             note = ' Board/rev.B (003) #19 '  # 23 printable bytes, including surrounding spaces.
@@ -209,16 +217,19 @@ class HostReconnectTests(unittest.TestCase):
             rpo = window._opt_widgets['RPO']
             rpo.setCurrentIndex((rpo.currentIndex() + 1) % rpo.count())
             opt = window._build_opt_bytes()
-            ih = host.IntelHex()
+            ih = IntelHex()
             ih[0x8000000], ih[0x8000002] = 0x12, 0x34
             hex_file = self.bin.with_suffix('.hex')
             ih.write_hex_file(str(hex_file))
             original_bin = self.bin.read_bytes()
-            with patch.object(QFileDialog, 'getOpenFileName', return_value=(str(hex_file), '')), \
+            with patch.object(QFileDialog, 'getOpenFileName', return_value=(str(hex_file), '')) as picker, \
                     patch.object(host.QMessageBox, 'information') as done, \
                     patch.object(host.QMessageBox, 'warning') as warning:
-                window.btn_import.trigger()
+                window.btn_load_program.trigger()
+                hex_file.unlink()
+                window.btn_inject_program.trigger()
                 self.until(lambda: not window._usb_busy)
+                picker.assert_called_once()
                 self.assertFalse(warning.called, warning.call_args)
                 self.assertIn('006', done.call_args.args[2])
             expected_stage = bytes([CMD_STAGE_IMAGE, 6]) + b'MM32SPIN0230-OPT_ext.bin\0MM32SPIN0230\0' + note.encode('ascii')
@@ -253,14 +264,18 @@ class HostReconnectTests(unittest.TestCase):
         window = host.DAPLinkManager()
         window._connection_timer.setInterval(40)
         try:
+            with patch.object(QFileDialog, 'getOpenFileName', return_value=(str(self.bin), '')):
+                window.btn_load_program.trigger()
+            window.cmb_chip.setCurrentIndex(1)
             window.btn_connect.trigger()
-            self.until(lambda: window.btn_import.isEnabled() and window.remote_tree.topLevelItemCount() == 1)
+            self.until(lambda: window.btn_inject_program.isEnabled() and window.remote_tree.topLevelItemCount() == 1)
             window.chk_quota.setChecked(True)
             window.spin_quota.setValue(63)
             window.cmb_image.setCurrentIndex(window.cmb_image.findData(0))
             window.edit_image_desc.setText('REV-A')
             self.usb.powered = False
-            self.until(lambda: not window.device.is_connected() and not window.btn_import.isEnabled())
+            self.until(lambda: not window.device.is_connected() and not window.btn_inject_program.isEnabled())
+            self.assertTrue(window.btn_load_program.isEnabled())
             self.assertEqual(window.remote_tree.topLevelItemCount(), 0)
             self.usb.generation += 1
             self.usb.powered = True
@@ -280,7 +295,7 @@ class HostReconnectTests(unittest.TestCase):
             ticks = QSignalSpy(window._connection_timer.timeout)
             self.until(lambda: len(ticks) >= 2)
             self.assertEqual(len(self.usb.requests(host.CMD_GET_STATUS)), probes)
-            self.assertFalse(window.btn_import.isEnabled())
+            self.assertFalse(window.btn_inject_program.isEnabled())
             self.usb.release.set()
             self.until(lambda: window.btn_disconnect.isEnabled() and window.btn_upload.isEnabled())
             window.btn_disconnect.trigger()

@@ -1,10 +1,5 @@
 """Operations exposed by the remote image dialog. A claim is never replayed."""
-from remote_image_device import CommittedImageError, export_image, install_image, preflight
-
-
-def publish_image(client, device, slot, code, limit):
-    image = export_image(device, slot)
-    return client.publish(image, code, limit)
+from remote_image_device import CommittedImageError, install_image, preflight
 
 
 def pull_image(client, device, slot, code):
