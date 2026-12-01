@@ -25,6 +25,7 @@ class MemoryProbe:
         self.import_program = None
         self.import_consumed = False
         self.connected = True
+        self.sealed_image_supported = True
         self.supports_display_name = True
         self.valid = True
         self.saved = self.current = 1
@@ -45,6 +46,11 @@ class MemoryProbe:
 
     def is_connected(self):
         return self.connected
+
+    def check_sealed_image_support(self):
+        self.ensure_connection()
+        if not self.sealed_image_supported:
+            raise RuntimeError("烧录器未启用当前密封镜像，请联系发布方检查固件或配置")
 
     def image_info(self):
         return dict(version=1, slots=100, current=self.current, seq=self.seq,

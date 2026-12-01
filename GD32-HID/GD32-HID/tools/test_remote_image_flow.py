@@ -1,33 +1,78 @@
 """Publish a local package over HTTP/SQLite and install it on a USB protocol model."""
 import os
+import json
+import sqlite3
 import sys
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
 import remote_image_flow
 from remote_image import RemoteImage
 from image_reader import ImageReader
+from image_tool import IMAGE_REC_SEALED, IMAGE_REC_SUM, unpack_record
 from remote_image_client import RemoteImageClient, RemoteImageRejected
 from remote_image_device import CommittedImageError, export_image
 from remote_image_server import create_server
-from test_remote_image_device import ALGORITHM, MemoryProbe, OPT, PROGRAM
+from sealed_image import SEALED_MAGIC
+from test_remote_image_device import ALG, ALGORITHM, BIN, MemoryProbe, OPT, PROGRAM
 from test_remote_image_server import running
+
 
 
 class TransferTests(unittest.TestCase):
     def setUp(self):
         self.flow = remote_image_flow
         folder = self.enterContext(tempfile.TemporaryDirectory())
-        url = self.enterContext(running(create_server('127.0.0.1', 0, Path(folder) / 'db', 'publisher')))
-        self.publisher = RemoteImageClient(url, 'publisher')
+        self.db = Path(folder) / 'images.sqlite3'
+        url = self.enterContext(running(create_server('127.0.0.1', 0, self.db, 'publisher')))
+        self.publisher = RemoteImageClient(url, 'publisher', sealing_key=bytes(range(32)))
         self.customer = RemoteImageClient(url)
         self.image = RemoteImage(12, 'MM32G0001A', 'local task', '012_demo.bin',
                                  'loader.bin', True, True, 42, PROGRAM, ALGORITHM, OPT)
         self.target = MemoryProbe()
         self.target.add_image(1, program='other.bin')
+
+    def test_incompatible_programmer_is_rejected_before_claim(self):
+        self.publisher.publish(self.image, 'unsupported', 1)
+        self.target.sealed_image_supported = False
+        with self.assertRaisesRegex(RuntimeError, '固件或配置'):
+            self.flow.pull_image(self.customer, self.target, 12, 'unsupported')
+        self.assertEqual(self.customer.query(12, 'unsupported')['remaining'], 1)
+        self.assertEqual(self.target.written, [])
+
+    def test_two_programmers_receive_identical_ciphertext_for_one_release(self):
+        self.publisher.publish(self.image, 'shared', 2)
+        packages = []
+        for programmer in (MemoryProbe(), MemoryProbe()):
+            info = self.flow.pull_image(self.customer, programmer, 12, 'shared')
+            self.assertNotIn('device_id', info)
+            record = unpack_record(programmer.records[12])
+            packages.append((programmer.files[(BIN + record['bin']).lower()],
+                             programmer.files[(ALG + record['algo']).lower()],
+                             programmer.files[(BIN + record['bin'][:-4] + '_opt.bin').lower()]))
+        self.assertEqual(packages[0], packages[1])
+        self.assertTrue(all(asset.startswith(b'NXS4') for asset in packages[0]))
+        self.assertEqual(self.customer.query(12, 'shared')['remaining'], 0)
+
+    def test_legacy_bound_publication_is_rejected_before_usb_or_claim(self):
+        self.publisher.publish(self.image, 'legacy', 1)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            summary = json.loads(db.execute('SELECT summary FROM images WHERE slot = 12').fetchone()[0])
+            summary['sealed_suite'] = 'NXS3'
+            summary['device_id'] = '0123456789abcdef01234567'
+            db.execute('UPDATE images SET summary = ? WHERE slot = 12', (json.dumps(summary),))
+
+        class NoUsb:
+            def __getattr__(self, name):
+                raise AssertionError(f'USB accessed before rejecting legacy image: {name}')
+
+        with self.assertRaisesRegex(RuntimeError, '重新'):
+            self.flow.pull_image(self.customer, NoUsb(), 12, 'legacy')
+        self.assertEqual(self.customer.query(12, 'legacy')['used'], 0)
 
     def test_redeem_local_package_once_then_replace_code(self):
         self.publisher.publish(self.image, '001', 1)
@@ -39,8 +84,19 @@ class TransferTests(unittest.TestCase):
         self.assertEqual((info['remaining'], self.target.current, self.target.records[1]), (0, 12, old_record))
         self.assertEqual((info['program_name'], info['device_display_name']), ('012_demo.bin', 'demo.bin'))
         self.assertNotIn('device_display_name', self.customer.query(12, '001'))
-        installed = export_image(self.target, 12)
-        self.assertEqual((installed.program, installed.opt, installed.quota_remaining), (PROGRAM, OPT, 42))
+        record = unpack_record(self.target.records[12])
+        self.assertTrue(record['flags'] & IMAGE_REC_SEALED)
+        self.assertFalse(record['flags'] & IMAGE_REC_SUM)
+        program = self.target.files[(BIN + record['bin']).lower()]
+        algorithm = self.target.files[(ALG + record['algo']).lower()]
+        opt = self.target.files[(BIN + record['bin'][:-4] + '_opt.bin').lower()]
+        for asset, plain in ((program, PROGRAM), (algorithm, ALGORITHM), (opt, OPT)):
+            self.assertTrue(asset.startswith(SEALED_MAGIC))
+            self.assertEqual(asset[4:20], bytes.fromhex(info["revision"]))
+            self.assertNotEqual(asset[26:26 + len(plain)], plain)
+        self.assertEqual(self.target.balances[record['bin'].lower()], (True, 42))
+        with self.assertRaisesRegex(RuntimeError, '无法导出'):
+            export_image(self.target, 12)
         with self.assertRaisesRegex(RuntimeError, '用尽'):
             self.flow.pull_image(self.customer, self.target, 12, '001')
         self.publisher.publish(self.image, '002', 2)
@@ -80,7 +136,8 @@ class TransferTests(unittest.TestCase):
         try:
             self.assertEqual(reader.query(12, 'ram')['used'], 0)
             self.assertEqual(self.flow.pull_image(reader, self.target, 12, 'ram')['used'], 1)
-            self.assertEqual(export_image(self.target, 12), self.image)
+            record = unpack_record(self.target.records[12])
+            self.assertTrue(self.target.files[(BIN + record['bin']).lower()].startswith(SEALED_MAGIC))
             self.target.fail_push = 'stg.dat'
             with self.assertRaisesRegex(RuntimeError, '已扣'):
                 self.flow.pull_image(reader, self.target, 12, 'ram')

@@ -80,14 +80,14 @@
             <nStopB2X>0</nStopB2X>
           </BeforeMake>
           <AfterMake>
-            <RunUserProg1>0</RunUserProg1>
-            <RunUserProg2>0</RunUserProg2>
-            <UserProg1Name></UserProg1Name>
-            <UserProg2Name></UserProg2Name>
+            <RunUserProg1>1</RunUserProg1>
+            <RunUserProg2>1</RunUserProg2>
+            <UserProg1Name>fromelf.exe --bin -o @L.template.bin #L</UserProg1Name>
+            <UserProg2Name>..\..\..\..\GD32-HID\GD32-HID\tools\.venv\Scripts\python.exe -B ..\..\..\..\GD32-HID\GD32-HID\tools\keil_bootloader.py @L.template.bin @L.bin</UserProg2Name>
             <UserProg1Dos16Mode>0</UserProg1Dos16Mode>
             <UserProg2Dos16Mode>0</UserProg2Dos16Mode>
-            <nStopA1X>0</nStopA1X>
-            <nStopA2X>0</nStopA2X>
+            <nStopA1X>2</nStopA1X>
+            <nStopA2X>2</nStopA2X>
           </AfterMake>
           <SelectedForBatchBuild>0</SelectedForBatchBuild>
           <SVCSIdString></SVCSIdString>
@@ -277,7 +277,7 @@
               <OCR_RVCT4>
                 <Type>1</Type>
                 <StartAddress>0x8000000</StartAddress>
-                <Size>0xc000</Size>
+                <Size>0xbf40</Size>
               </OCR_RVCT4>
               <OCR_RVCT5>
                 <Type>1</Type>
@@ -338,9 +338,9 @@
             <v6Rtti>0</v6Rtti>
             <VariousControls>
               <MiscControls>--c99</MiscControls>
-              <Define>USE_STDPERIPH_DRIVER,GD32F10X_HD,LCD_BAREMETAL</Define>
+              <Define>USE_STDPERIPH_DRIVER,GD32F10X_HD,LCD_BAREMETAL,QUOTA_AUTH_HMAC_ONLY</Define>
               <Undefine></Undefine>
-              <IncludePath>..\inc;..\..\GD32F10x_Firmware_Library\CMSIS\GD\GD32F10x\Include;..\..\GD32F10x_Firmware_Library\GD32F10x_standard_peripheral\Include;..\..\GD32F10x_Firmware_Library\GD32F10x_usbd_library\class\device\hid\Include;..\..\GD32F10x_Firmware_Library\GD32F10x_usbd_library\class\device\msc\Include;..\..\GD32F10x_Firmware_Library\GD32F10x_usbd_library\class\device\cdc\Include;..\..\GD32F10x_Firmware_Library\GD32F10x_usbd_library\class\device\hidmsccdc;..\..\GD32F10x_Firmware_Library\GD32F10x_usbd_library\device\Include;..\..\GD32F10x_Firmware_Library\GD32F10x_usbd_library\usbd\Include;..\..\GD32F10x_Firmware_Library\CMSIS;..\..\USER\BSP;..\..\USER\APP;..\..\USER\FATFS;..\..\USER\IAP;..\..\..\..\GD32-HID\GD32-HID\USER\BSP</IncludePath>
+              <IncludePath>..\inc;..\..\GD32F10x_Firmware_Library\CMSIS\GD\GD32F10x\Include;..\..\GD32F10x_Firmware_Library\GD32F10x_standard_peripheral\Include;..\..\GD32F10x_Firmware_Library\GD32F10x_usbd_library\class\device\hid\Include;..\..\GD32F10x_Firmware_Library\GD32F10x_usbd_library\class\device\msc\Include;..\..\GD32F10x_Firmware_Library\GD32F10x_usbd_library\class\device\cdc\Include;..\..\GD32F10x_Firmware_Library\GD32F10x_usbd_library\class\device\hidmsccdc;..\..\GD32F10x_Firmware_Library\GD32F10x_usbd_library\device\Include;..\..\GD32F10x_Firmware_Library\GD32F10x_usbd_library\usbd\Include;..\..\GD32F10x_Firmware_Library\CMSIS;..\..\USER\BSP;..\..\USER\APP;..\..\USER\FATFS;..\..\USER\IAP;..\..\..\..\GD32-HID\GD32-HID\USER\BSP;..\..\..\..\GD32-HID\GD32-HID\USER\APP</IncludePath>
             </VariousControls>
           </Cads>
           <Aads>
@@ -648,6 +648,16 @@
               <FileName>run.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\..\USER\APP\run.c</FilePath>
+            </File>
+            <File>
+              <FileName>secure_update.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\USER\APP\secure_update.c</FilePath>
+            </File>
+            <File>
+              <FileName>quota_auth.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\..\..\GD32-HID\GD32-HID\USER\APP\quota_auth.c</FilePath>
             </File>
           </Files>
         </Group>

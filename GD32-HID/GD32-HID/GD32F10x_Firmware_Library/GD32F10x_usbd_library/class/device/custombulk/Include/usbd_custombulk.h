@@ -37,6 +37,7 @@
 #define CMD_GET_FREE              0x14U
 #define CMD_IMAGE_GET_RECORD      0x15U
 #define CMD_STAGE_IMAGE           0x16U
+#define CMD_SEALED_IMAGE_READY    0x1AU
 
 /* Response status codes */
 #define STATUS_OK                   0x00U

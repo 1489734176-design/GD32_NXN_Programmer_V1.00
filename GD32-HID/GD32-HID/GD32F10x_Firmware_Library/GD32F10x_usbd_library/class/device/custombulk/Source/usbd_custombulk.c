@@ -6,6 +6,7 @@
 #include <string.h>
 #include "burn_quota.h"
 #include "image_task.h"
+#include "secure_device.h"
 
 extern uint8_t image_apply(uint8_t id);
 
@@ -460,6 +461,7 @@ static void cmd_close_file(usb_dev *udev)
     send_response(udev, (res == FR_OK) ? STATUS_OK : STATUS_ERR, NULL, 0);
 }
 
+/* Read the literal stored file, including ciphertext for sealed images. */
 /* OPEN_READ: [CMD][path] -> [STATUS][4-byte size] */
 static void cmd_open_read(usb_dev *udev, uint8_t *path, uint16_t path_len)
 {
@@ -1249,6 +1251,9 @@ static void process_command(usb_dev *udev, uint8_t *buf, uint16_t len)
         break;
     case CMD_IMAGE_GET_RECORD:
         cmd_image_get_record(udev, buf, len);
+        break;
+    case CMD_SEALED_IMAGE_READY:
+        send_response(udev, len == 1U && secure_image_ready() ? STATUS_OK : STATUS_ERR, NULL, 0);
         break;
     default:
         send_response(udev, STATUS_ERR, NULL, 0);

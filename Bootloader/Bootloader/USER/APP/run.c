@@ -3,6 +3,9 @@
 #include "stdio.h"
 #include "string.h"
 #include "ff.h"
+#if defined(NX_USB_AUTH_UPDATE)
+#include "secure_update.h"
+#endif
 
 FATFS fs;
 FIL fd;
@@ -13,11 +16,103 @@ uint32_t 	update_size;
 uint8_t 	data[128];
 uint8_t 	iap_buff[4*1024]; 
 
+#if defined(NX_USB_AUTH_UPDATE)
+/* Factory records are below the application and outside the linker region. */
+#define LEGACY_RECORD_BASE 0x0803D000UL
+#define LEGACY_RECORD_END  0x0803E000UL
+#define UPDATE_LOCKED_NO_APP 3U
+
+static uint8_t flash_words_programmed(uint32_t base, uint32_t end)
+{
+	const volatile uint32_t *word = (const volatile uint32_t *)base;
+	for (; word < (const volatile uint32_t *)end; ++word)
+	{
+		if (*word != 0xFFFFFFFFUL)
+			return 1;
+	}
+	return 0;
+}
+
+static uint8_t installed_app_valid(void)
+{
+	uint32_t sp = *(vu32 *)FLASH_APP_ADDR;
+	uint32_t reset = *(vu32 *)(FLASH_APP_ADDR + 4);
+	return sp > 0x20000000U && sp <= 0x2000C000U && (sp & 7U) == 0U &&
+	       (reset & 1U) != 0U && reset >= FLASH_APP_ADDR && reset < 0x0803C000U;
+}
+
+static void show_usb_update(uint8_t recovery)
+{
+    OLED_Init();
+    OLED_ShowString(0, 0, (uint8_t *)(recovery ? "USB RECOVERY" : "USB UPDATE"), 8, 1);
+    OLED_ShowString(16, 0, "NXBL-USB-UPD1", 8, 1);
+    OLED_Refresh();
+    update_flag = 2U;
+}
+
+static void start_protected_app(void)
+{
+    secure_update_result_t result = SECURE_UPDATE_IO_ERROR;
+
+    if (!secure_update_available())
+    {
+        update_flag = !secure_update_pending() && installed_app_valid() ? 0U : UPDATE_LOCKED_NO_APP;
+        if (update_flag == UPDATE_LOCKED_NO_APP)
+        {
+            OLED_Init();
+            OLED_ShowString(0, 0, "LOCKED: NO APP", 8, 1);
+            OLED_ShowString(16, 0, "NXBL-FLEET-v1", 8, 1);
+            OLED_Refresh();
+            led_init();
+            key_init();
+        }
+        return;
+    }
+
+    GD25QXX_Init();
+    led_init();
+    key_init();
+    if (read_key_left)
+    {
+        show_usb_update(0U);
+        return;
+    }
+
+    if (f_mount(&fs, "0:", 1) == FR_OK)
+        result = secure_update_apply();
+    f_mount(NULL, "0:", 0); /* USB recovery and the app take over external Flash. */
+    if (secure_update_pending() || !installed_app_valid())
+    {
+        show_usb_update(1U);
+        return;
+    }
+
+    update_flag = 0U;
+    if (result != SECURE_UPDATE_OK && result != SECURE_UPDATE_MISSING)
+    {
+        OLED_Init();
+        OLED_ShowString(0, 0, "UPDATE REJECTED", 8, 1);
+        OLED_Refresh();
+        delay_ms(600);
+    }
+}
+
+#endif
 void start_up(void)
 {
 	uint8_t ret;
 	uint32_t ulReadNum;
 	pwr_init();
+#if defined(NX_USB_AUTH_UPDATE)
+
+	if (flash_words_programmed(SECURE_UPDATE_KEY_ADDRESS, FLASH_APP_ADDR) ||
+	    flash_words_programmed(LEGACY_RECORD_BASE, LEGACY_RECORD_END))
+	{
+		start_protected_app();
+		return;
+	}
+
+#endif
 	GD25QXX_Init();
 	OLED_Init();
 	led_init();
@@ -139,6 +234,10 @@ void run(void)
 	uint8_t d;
 	uint32_t i;
 	uint32_t ulReadNum;
+#if defined(NX_USB_AUTH_UPDATE)
+	if (update_flag == UPDATE_LOCKED_NO_APP)
+		return;
+#endif
 	while(1)
 	{
 		if(update_flag == 1)

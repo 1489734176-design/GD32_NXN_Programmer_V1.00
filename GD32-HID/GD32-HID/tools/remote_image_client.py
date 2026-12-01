@@ -1,8 +1,12 @@
 """Publishing extends the query/claim client; never included in the customer EXE."""
 import base64
+import ipaddress
 import os
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
+from uuid import uuid4
+
 from image_reader import (ClaimOutcomeUnknown, DEFAULT_URL, ImageReader, MAX_JSON_BYTES,
                           RemoteImageError, RemoteImageRejected)
 
@@ -16,15 +20,39 @@ def validate_publisher_key(key):
         raise ValueError("发布密钥必须为非空的可打印 ASCII 字符")
 
 
+def _is_loopback(host):
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class RemoteImageClient(ImageReader):
-    def __init__(self, url=DEFAULT_URL, publisher_key=''):
+    def __init__(self, url=DEFAULT_URL, publisher_key='', *, sealing_key=None):
         super().__init__(url)
         if publisher_key != '':
             validate_publisher_key(publisher_key)
         self.publisher_key = publisher_key
+        self._sealing_key = sealing_key
 
     def publish(self, image, code, limit):
-        package = base64.b64encode(image.encode()).decode("ascii")
+        address = urlsplit(self.url)
+        if address.scheme != "https" and not _is_loopback(address.hostname):
+            raise ValueError("向远程服务发送发布密钥和提取码必须使用 HTTPS")
+        from publisher_seal import seal_image
+
+        sealing_key = self._sealing_key
+        if sealing_key is None:
+            from publisher_secret import load_sealing_key
+
+            sealing_key = load_sealing_key()
+        package, summary = seal_image(image, sealing_key, uuid4())
         headers = {'Authorization': 'Bearer ' + self.publisher_key} if self.publisher_key else {}
-        payload = {'slot': image.slot, 'code': code, 'limit': limit, 'package': package}
-        return self._request('publish', payload, headers)['info']
+        payload = {'slot': image.slot, 'code': code, 'limit': limit, 'summary': summary,
+                   'package': base64.b64encode(package).decode('ascii')}
+        info = self._request('publish', payload, headers)['info']
+        if any(info.get(name) != value for name, value in summary.items()) or info['limit'] != limit:
+            raise RemoteImageError("服务返回的镜像信息与发布请求不一致")
+        return info

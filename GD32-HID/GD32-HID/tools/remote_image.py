@@ -47,7 +47,7 @@ def _validate_settings(slot, chip, desc, program_name, algorithm_name, channel_b
     _integer(quota_remaining, 0, 100000 if quota_enabled else 0, '离线烧录余量')
 
 
-def validate_summary(info):
+def validate_summary(info, *, require_digests=True):
     """Accept publication fields alongside device metadata (e.g. the service revision)."""
     if not isinstance(info, dict):
         raise ValueError('镜像信息格式无效')
@@ -59,7 +59,7 @@ def validate_summary(info):
             size = info[name + '_size']
             _integer(size, low, high, name + '_size')
             digest = info[name + '_sha256']
-            if size == 0 and digest is None:
+            if digest is None and (size == 0 or not require_digests):
                 continue
             if not size or not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
                 raise ValueError(f'镜像 {name} 的 SHA-256 无效')

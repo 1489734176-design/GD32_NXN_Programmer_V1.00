@@ -18,6 +18,7 @@ CMD_QUOTA_PEEK = 0x13
 CMD_GET_FREE = 0x14
 CMD_IMAGE_GET_RECORD = 0x15
 CMD_STAGE_IMAGE = 0x16
+CMD_SEALED_IMAGE_READY = 0x1A
 
 IMAGE_TIMEOUT = 60000
 
@@ -34,6 +35,7 @@ IMAGE_REC_VALID = 0x01
 IMAGE_REC_OPT = 0x02
 IMAGE_REC_SUM = 0x04
 IMAGE_REC_DISPLAY_NAME = 0x20
+IMAGE_REC_SEALED = 0x40
 IMAGE_CAP_DISPLAY_NAME = 0x01
 IMAGE_FW_MAX = 102400
 IMAGE_ID_NONE = 0xFF
@@ -261,6 +263,7 @@ def commit_detail_text(detail) -> str:
         4: "写入镜像 bank 后校验失败",
         5: "设备忙",
         6: "暂存表文件不存在或无法打开（/download/stg.dat）",
+        7: "烧录器未通过加密镜像认证，暂存表未提交",
     }
     return reasons.get(detail, f"提交失败（detail={detail}）")
 

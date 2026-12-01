@@ -32,6 +32,17 @@ Bootloader/Bootloader/git.png
 .claude/
 .planning/
 **/.remote_image_service/
+fleet.key
+NX-Bootloader-Fleet.bin
+NX-Bootloader.bin
+/Bootloader/Bootloader/DAPlink/MDK-ARM/DAPlink.bin
+/Bootloader/Bootloader/DAPlink/MDK-ARM/DAPlink.template.bin
+/Bootloader/Bootloader/DAPlink/MDK-ARM/.DAPlink.bin.*
+_nx_release_seal.py
+/output/nx-push-encrypted-image-release/
+/output/nx-unbound-image-release/
+/output/nx-usb-upgrade-release/
+/output/nx-raw-usb-dev-release/
 
 # ===== 资料目录下的 Keil 编译中间产物 =====
 资料/**/Objects/

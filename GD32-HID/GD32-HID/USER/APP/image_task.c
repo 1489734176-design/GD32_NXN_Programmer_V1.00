@@ -177,7 +177,7 @@ uint8_t image_store_read_record(uint8_t id, image_record_t *out)
     GD25QXX_Read(g_io, g_active_addr + IMAGE_BANK_HEADER_SIZE +
                  (uint32_t)id * IMAGE_RECORD_SIZE, IMAGE_RECORD_SIZE);
     memcpy(out, g_io, IMAGE_RECORD_SIZE);
-    return 1;
+    return !(out->flags & IMAGE_REC_FLAG_SEALED) || out->id == id;
 }
 
 uint8_t image_store_find_match(const uint8_t *algo, const uint8_t *bin, uint8_t opt,
@@ -389,6 +389,22 @@ uint8_t image_store_commit_from_file(FIL *fil, uint32_t expected_seq,
              ((uint32_t)tail[2] << 16) | ((uint32_t)tail[3] << 24);
     if(crc != stored || crc != expected_crc)
     { if(detail) *detail = 1; return 0; }
+
+    if(hdr.current != IMAGE_ID_NONE)
+    {
+        image_record_t rec;
+        uint8_t result;
+        off = IMAGE_BANK_HEADER_SIZE + (uint32_t)hdr.current * IMAGE_RECORD_SIZE;
+        if(f_lseek(fil, off) != FR_OK ||
+           f_read(fil, &rec, sizeof(rec), &br) != FR_OK || br != sizeof(rec))
+        { if(detail) *detail = 2; return 0; }
+        if(rec.flags & IMAGE_REC_FLAG_SEALED)
+        {
+            result = rec.id == hdr.current ? image_validate_record(&rec, NULL) : IMG_ERR_FMT;
+            if(result != IMG_OK)
+            { if(detail) *detail = 7U; return 0; }
+        }
+    }
 
     target = (g_valid && g_active_addr == IMAGE_BANK_A_ADDR) ? IMAGE_BANK_B_ADDR : IMAGE_BANK_A_ADDR;
     if(f_lseek(fil, 0) != FR_OK) { if(detail) *detail = 2; return 0; }

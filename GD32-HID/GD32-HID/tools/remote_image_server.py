@@ -17,14 +17,21 @@ from datetime import datetime, timezone
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from uuid import uuid4
 
-from remote_image import MAX_PACKAGE_BYTES, RemoteImage
-from remote_image_client import DEFAULT_KEY_PATH, MAX_JSON_BYTES, validate_publisher_key
+from image_reader import MAX_JSON_BYTES, MAX_SEALED_BYTES, PROTOCOL_VERSION
+from remote_image import validate_summary
+from remote_image_client import DEFAULT_KEY_PATH, validate_publisher_key
+from sealed_image import ASSET_ROLES, SEALED_SUITE, SealedImage, revision_bytes
 
 
 LOOPBACK = "127.0.0.1"
 SERVICE_PORT = 8765
+
+_PUBLIC_SUMMARY_FIELDS = {
+    "slot", "chip", "desc", "program_name", "algorithm_name", "channel_b",
+    "quota_enabled", "quota_remaining", "checksum", "revision", "sealed_suite",
+    *(f"{name}_{suffix}" for name in ASSET_ROLES for suffix in ("size", "sha256")),
+}
 
 
 class Rejected(Exception):
@@ -78,17 +85,25 @@ class ImageStore:
         limit = request.get("limit")
         if type(limit) is not int or not 1 <= limit <= 2147483647:
             raise Rejected(400, "领取次数必须是 1 至 2147483647 的整数")
-        encoded = request.get("package")
-        if not isinstance(encoded, str):
-            raise Rejected(400, "缺少镜像包")
-        package = base64.b64decode(encoded, validate=True)
-        if len(package) > MAX_PACKAGE_BYTES:
-            raise Rejected(413, "镜像包超过长度上限")
-        image = RemoteImage.decode(package)
-        if image.slot != slot:
+        if set(request) != {"slot", "code", "limit", "summary", "package"}:
+            raise Rejected(400, "缺少密封镜像包或公开清单")
+        summary = request["summary"]
+        if not isinstance(summary, dict) or summary.keys() != _PUBLIC_SUMMARY_FIELDS:
+            raise Rejected(400, "密封镜像公开清单字段不完整或含有多余字段")
+        if summary["sealed_suite"] != SEALED_SUITE:
+            raise Rejected(400, "密封镜像版本不受支持，请更新 NX Writer 后重新发布")
+        validate_summary(summary)
+        if summary["slot"] != slot:
             raise Rejected(400, "上传的镜像号与镜像包不一致")
-        summary = image.summary()
-        revision = uuid4().hex
+        revision = summary["revision"]
+        revision_bytes(revision)
+        encoded = request["package"]
+        if not isinstance(encoded, str):
+            raise Rejected(400, "缺少密封镜像包")
+        package = base64.b64decode(encoded, validate=True)
+        if len(package) > MAX_SEALED_BYTES:
+            raise Rejected(413, "密封镜像包超过长度上限")
+        SealedImage.decode(package, summary)
         published_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         digest = _code_hash(code, revision)
         with closing(self.connect()) as db, db:
@@ -108,19 +123,34 @@ class ImageStore:
                                 FROM images WHERE slot = ?""", (slot,)).fetchone()
             if row is None or not hmac.compare_digest(row["code_hash"], _code_hash(code, row["revision"])):
                 raise Rejected(404, f"镜像号 {slot:03d} 与提取码不匹配，或该槽尚未发布")
-            used = row["used"]
-            response = {}
+            summary = json.loads(row["summary"])
+            stored_suite = summary.get("sealed_suite")
+            sealed = stored_suite == SEALED_SUITE and summary.keys() == _PUBLIC_SUMMARY_FIELDS
+            validate_summary(summary, require_digests=sealed)
+            summary = {name: value for name, value in summary.items() if name in _PUBLIC_SUMMARY_FIELDS}
+            if not sealed:
+                if claim:
+                    raise Rejected(409, "旧版镜像需要由发布者重新发布")
+                for name in ASSET_ROLES:
+                    summary[name + "_sha256"] = None
+                summary["checksum"] = 0
+                summary["sealed_suite"] = stored_suite if stored_suite in ("NXS1", "NXS2", "NXS3") else None
+            info = _info(summary, row["revision"], row["published_at"], row["allowance"], row["used"])
+            response = {"info": info}
             if claim:
                 if row["revision"] != expected_revision:
                     raise Rejected(409, "发布版本已更新，请重新查询镜像")
-                if used >= row["allowance"]:
+                if info["remaining"] == 0:
                     raise Rejected(409, "镜像领取次数已用尽")
                 package = db.execute("SELECT package FROM images WHERE slot = ?", (slot,)).fetchone()[0]
-                used += 1
-                db.execute("UPDATE images SET used = ? WHERE slot = ?", (used, slot))
+                try:
+                    SealedImage.decode(package, info)
+                except (TypeError, ValueError):
+                    raise Rejected(503, "服务端密封镜像校验失败，请由发布者重新发布") from None
+                db.execute("UPDATE images SET used = used + 1 WHERE slot = ?", (slot,))
+                info["used"] += 1
+                info["remaining"] -= 1
                 response["package"] = base64.b64encode(package).decode("ascii")
-            response["info"] = _info(json.loads(row["summary"]), row["revision"], row["published_at"],
-                                     row["allowance"], used)
         # SQLite 已提交。即使后续客户端断开，次数也保留。
         return response
 
@@ -255,10 +285,15 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/local/open-folder":
                 self._open_folder()
                 return
-            if self.path not in ("/v1/publish", "/v1/query", "/v1/claim"):
+            version, _, action = self.path.removeprefix("/").partition("/")
+            if version in ("v1", "v2", "v3", "v4") and action in ("publish", "query", "claim"):
+                raise Rejected(409, "镜像接口已升级，请更新 NX Writer 或镜像提取客户端")
+            if version != PROTOCOL_VERSION or action not in ("publish", "query", "claim"):
                 raise Rejected(404, "未知的镜像服务接口")
-            publish = self.path == "/v1/publish"
+            publish = action == "publish"
             if publish:
+                if not ipaddress.ip_address(self.address_string()).is_loopback:
+                    raise Rejected(403, "请通过本机或本机 HTTPS 反向代理发布镜像")
                 bearer = self.headers.get("Authorization", "").encode("latin-1")
                 if not hmac.compare_digest(bearer, self.server.publisher_auth):
                     raise Rejected(403, "发布密钥缺失或错误")
@@ -271,12 +306,15 @@ class Handler(BaseHTTPRequestHandler):
                 if hmac.compare_digest(b"Bearer " + code, self.server.publisher_auth):
                     raise Rejected(400, "提取码和发布密钥必须不同")
                 result = self.server.store.publish(slot, code, request)
-            elif self.path == "/v1/query":
+            elif action == "query":
+                if set(request) != {"slot", "code"}:
+                    raise Rejected(400, "镜像查询字段无效")
                 result = self.server.store.retrieve(slot, code)
             else:
-                revision = request.get("revision")
-                if not isinstance(revision, str) or not revision:
-                    raise Rejected(400, "领取前请先查询发布版本")
+                if set(request) != {"slot", "code", "revision"}:
+                    raise Rejected(400, "镜像领取字段无效")
+                revision = request["revision"]
+                revision_bytes(revision)
                 result = self.server.store.retrieve(slot, code, revision)
             status = 200
         except Rejected as exc:

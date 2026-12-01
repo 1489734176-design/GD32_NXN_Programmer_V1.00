@@ -35,6 +35,23 @@ class ProbeMemoryTests(unittest.TestCase):
         packets = [bytes(call.args[0]) for call in self.device.ep_out.write.call_args_list]
         self.assertEqual(packets, list(expected))
 
+    def test_sealed_readiness_returns_only_status(self):
+        self.exchange(OK)
+        self.assertIsNone(self.device.check_sealed_image_support())
+        self.assertPackets(b"\x1a")
+
+    def test_sealed_readiness_rejects_unsupported_or_malformed_replies(self):
+        for reply in (b"", ERROR, OK + bytes(1), OK + bytes(12)):
+            with self.subTest(reply=reply):
+                self.exchange(reply)
+                with self.assertRaisesRegex(RuntimeError, "固件或配置"):
+                    self.device.check_sealed_image_support()
+
+    def test_sealed_readiness_reports_busy(self):
+        self.exchange(BUSY)
+        with self.assertRaisesRegex(RuntimeError, "正在传输或烧录"):
+            self.device.check_sealed_image_support()
+
     def test_pull_uses_actual_chunk_lengths_and_keeps_final_payload(self):
         data = bytes(range(115))
         for final_status in (EOF, OK):

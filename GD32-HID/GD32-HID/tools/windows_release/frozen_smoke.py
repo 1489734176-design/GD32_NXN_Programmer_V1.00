@@ -76,6 +76,9 @@ def launch(start, expected_class):
                     config = root / 'chip_config.json'
                     algorithm_dir = root / 'algorithms'
                     if expected_class == 'FullWriter':
+                        from publisher_secret import load_sealing_key
+                        load_sealing_key()
+                        record['release_seal_loaded'] = True
                         chips = json.loads(config.read_bytes())
                         algos = sorted(algorithm_dir.glob('*.bin'))
                         if not chips or not algos:

@@ -24,6 +24,7 @@ from remote_image_server import create_server
 from test_remote_image import make_image
 
 
+
 class FullWriterTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -95,7 +96,7 @@ class FullWriterTests(unittest.TestCase):
         key = self.key.read_text('ascii').strip()
         self.assertNotIn(key, self.panel.status.text())
         image = make_image()
-        published = client.RemoteImageClient(url, key).publish(image, '012', 3)
+        published = client.RemoteImageClient(url, key, sealing_key=bytes(range(32))).publish(image, '012', 3)
         self.stop()
         self.assertFalse(self.panel.copy_button.isEnabled())
         self.assertTrue(self.panel.lan.isEnabled())
@@ -106,14 +107,15 @@ class FullWriterTests(unittest.TestCase):
         self.assertEqual(self.key.read_text('ascii').strip(), key)
 
     def test_existing_service_survives_start_conflict_and_window_close(self):
-        external = self.enterContext(create_server('127.0.0.1', 0, self.key.parent.parent / 'external.db', 'external-key'))
+        external_dir = self.key.parent.parent
+        external = self.enterContext(create_server('127.0.0.1', 0, external_dir / 'external.db', 'external-key'))
         thread = threading.Thread(target=external.serve_forever, kwargs={'poll_interval': 0.02})
         thread.start()
         self.addCleanup(thread.join)
         self.addCleanup(external.shutdown)
         url = f'http://127.0.0.1:{external.server_port}'
         image = make_image()
-        published = client.RemoteImageClient(url, 'external-key').publish(image, '024', 2)
+        published = client.RemoteImageClient(url, 'external-key', sealing_key=bytes(range(32))).publish(image, '024', 2)
         with patch.object(self.writer, 'SERVICE_PORT', external.server_port):
             self.panel.start_button.click()
             self.until(self.panel.start_button.isEnabled)
@@ -200,7 +202,7 @@ class FullWriterTests(unittest.TestCase):
         finally:
             self.window._usb_busy = False
         with redirect_stderr(io.StringIO()) as errors, socket.create_connection((addr.hostname, addr.port), timeout=2) as partial:
-            partial.sendall(b'POST /v1/query HTTP/1.0\r\n')
+            partial.sendall(b'POST /v5/query HTTP/1.0\r\n')
             self.assertTrue(self.window.close())
         self.assertFalse(self.panel.isVisible())
         self.assertEqual(errors.getvalue(), '')

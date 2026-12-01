@@ -1,6 +1,7 @@
 from datetime import datetime
 from image_tool import display_program_name
 from opt_config import CHIP_ALGORITHMS, CHIP_DISPLAY_NAMES
+from sealed_image import SEALED_SUITE
 
 
 def _summary_lines(info, device_display_name=None):
@@ -13,9 +14,13 @@ def _summary_lines(info, device_display_name=None):
     channel = {True: "A + B", False: "A", None: "沿用设备设置"}[info["channel_b"]]
     published = datetime.fromisoformat(info["published_at"]).astimezone()
     program = display_program_name(info["slot"], info["program_name"])
-    program_lines = (f"主程序  {program}    SUM32  {info['checksum']:08X}",)
+    current_suite = info.get("sealed_suite") == SEALED_SUITE
+    checksum = f"    密文 SUM32  {info['checksum']:08X}" if current_suite else ""
+    program_lines = (f"主程序  {program}{checksum}",)
     if device_display_name is not None and device_display_name != program:
         program_lines += (f"烧录器显示  {device_display_name}",)
+    if not current_suite:
+        program_lines += ("此镜像需由发布方重新推送后才能领取",)
     return (
         f"镜像 {info['slot']:03d}    烧录说明  {info['desc'] or '（未填写）'}",
         f"芯片  {display_chip}    烧录通道  {channel}",

@@ -8,15 +8,17 @@ import release_policy as policy
 class ArchivePolicyTests(unittest.TestCase):
     def test_customer_rejects_every_publisher_module_in_archive_or_pyz(self):
         for name in ('daplink_manager', 'full_writer', 'remote_image_server',
-                     'remote_image_client', 'remote_image_dialog'):
-            for spelling in (name, name + '.pyc', 'nested/' + name + '.py'):
+                     'remote_image_client', 'remote_image_dialog', 'publisher_seal',
+                     'publisher_secret', '_nx_release_seal'):
+            for spelling in (name, name + '.pyc', 'nested/' + name + '.py', 'nested.' + name):
                 with self.subTest(spelling=spelling), self.assertRaises(ValueError):
                     policy.check_names([spelling], 'customer')
 
     def test_private_files_disallowed_in_both_flavors(self):
         for role in ('full', 'customer'):
             for name in ('sub/.remote_image_service/state', 'Publisher.KEY',
-                         'sub\\images.sqlite3', 'app.db-wal', '.env.local'):
+                         'sub\\images.sqlite3', 'app.db-wal', '.env.local',
+                         'NX-Bootloader.bin', 'nested/NX-Bootloader-Template.BIN'):
                 with self.subTest(name=name, role=role), self.assertRaises(ValueError):
                     policy.check_names([name], role)
 

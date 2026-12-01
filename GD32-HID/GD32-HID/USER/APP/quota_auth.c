@@ -4,12 +4,14 @@
 #include "quota_auth.h"
 #include <string.h>
 
+#ifndef QUOTA_AUTH_HMAC_ONLY
 static const uint8_t firmware_secret[32] = {
     0x98,0x2c,0x54,0xa5,0xe2,0x6b,0x0e,0xf9,
     0x41,0x97,0x8e,0xfd,0xa0,0x65,0x39,0xf0,
     0x29,0x53,0x89,0x8d,0xfd,0x38,0xe5,0xf9,
     0x95,0x77,0xe8,0x90,0x2a,0xcf,0x09,0x27
 };
+#endif
 static const uint32_t round_constant[64] = {
     0x428a2f98U,0x71374491U,0xb5c0fbcfU,0xe9b5dba5U,0x3956c25bU,0x59f111f1U,0x923f82a4U,0xab1c5ed5U,
     0xd807aa98U,0x12835b01U,0x243185beU,0x550c7dc3U,0x72be5d74U,0x80deb1feU,0x9bdc06a7U,0xc19bf174U,
@@ -114,6 +116,7 @@ void quota_hmac_final(quota_auth_ctx_t *ctx, uint8_t out[32])
     memset(digest,0,sizeof(digest));
 }
 
+#ifndef QUOTA_AUTH_HMAC_ONLY
 void quota_auth_init(quota_auth_ctx_t *ctx, uint8_t domain)
 {
     uint8_t prefix[22]={'D','A','P','-','B','Q','T','3',1,0}, derived[32];
@@ -138,6 +141,7 @@ void quota_auth_tag(uint8_t domain, const void *data, uint32_t length, uint8_t o
     quota_auth_ctx_t ctx;
     quota_auth_init(&ctx,domain); quota_auth_update(&ctx,data,length); quota_auth_final(&ctx,out);
 }
+#endif
 
 uint8_t quota_auth_equal(const void *left, const void *right, uint32_t length)
 {

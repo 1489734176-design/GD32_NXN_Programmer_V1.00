@@ -1,5 +1,6 @@
 """Fresh onefile builds, archive audit and offscreen startup before promotion."""
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import importlib.metadata as metadata
 import json
@@ -10,14 +11,18 @@ import sys
 import tempfile
 import traceback
 
-from release_policy import NAMES, REQUIRED
+from release_policy import BOOTLOADER_NAME, NAMES, REQUIRED, SEAL_MODULE, sealing_module_source
 
 HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parent
 ROOT = TOOLS.parents[2]
-RELEASE = ROOT / 'output/nx-writer-windows'
+RELEASE = ROOT / 'output/nx-unbound-image-release'
 EVIDENCE = ROOT / 'output/nx-writer-windows-smoke'
 WORK = ROOT / '.planning/nx-freeze'
+
+sys.path.insert(1, str(TOOLS))
+from publisher_secret import FLEET_RECORD_MAGIC, FLEET_RECORD_OFFSET, KEY_SIZE, pair_bootloader, read_paired_bootloader
+from usb_upgrade import UPGRADE_MARKER, pair_bootloader as pair_usb_bootloader
 
 
 def save(path, obj):
@@ -32,10 +37,10 @@ def run(args, cwd, env, log, timeout):
                        timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW)
 
 
-def verify(role, exe, work, evidence, env):
+def verify(role, exe, work, evidence, env, sealing_key):
     from inspect_archive import inspect_exe
 
-    archive = inspect_exe(exe, TOOLS, role, evidence / f'{role}-inventory.json')
+    archive = inspect_exe(exe, TOOLS, role, evidence / f'{role}-inventory.json', sealing_key)
     save(evidence / f'{role}-archive.json', archive)
     cwd = work / (role + '-空目录')
     cwd.mkdir()
@@ -54,6 +59,7 @@ def verify(role, exe, work, evidence, env):
     run([exe, '--nx-frozen-smoke', receipt], cwd, smoke_env, evidence / f'{role}-startup.log', 90)
     actual = json.loads(receipt.read_bytes())
     if not (actual['ok'] and actual['assets'] == archive['assets'] and Path(actual['cwd']) == cwd
+            and (role != 'full' or actual.get('release_seal_loaded') is True)
             and Path(actual['extraction_directory']).is_relative_to(Path(env['TEMP']))):
         raise RuntimeError(f'{role}: invalid frozen startup receipt')
     return archive['exe_sha256']
@@ -64,10 +70,20 @@ def main():
     opts.add_argument('--role', choices=['both', *NAMES], default='both')
     opts.add_argument('--verify-only', action='store_true')
     opts.add_argument('--stage-only', action='store_true')
+    pair = opts.add_mutually_exclusive_group()
+    pair.add_argument('--bootloader-template', type=Path, help='Create a new publisher and bootloader pair')
+    pair.add_argument('--reuse-bootloader', type=Path, help='Keep the key from a paired private bootloader')
     args = opts.parse_args()
+    roles = list(NAMES) if args.role == 'both' else [args.role]
+    if 'full' in roles:
+        if args.verify_only and args.reuse_bootloader is None:
+            opts.error('Verification of the full writer requires --reuse-bootloader')
+        if args.bootloader_template is None and args.reuse_bootloader is None:
+            opts.error('Building the full writer requires --bootloader-template or --reuse-bootloader')
+    elif args.bootloader_template or args.reuse_bootloader:
+        opts.error('Bootloader pairing requires the full writer role')
     if os.name != 'nt' or sys.version_info[:2] != (3, 12) or Path(sys.prefix).resolve() != TOOLS / '.venv':
         sys.exit('Build requires tools/.venv on Windows, Python 3.12')
-    roles = list(NAMES) if args.role == 'both' else [args.role]
     WORK.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=datetime.now().strftime('%Y%m%d-%H%M%S-'), dir=WORK))
     evidence = EVIDENCE / work.name
@@ -77,6 +93,18 @@ def main():
            'mode': 'verify-only' if args.verify_only else ('stage-only' if args.stage_only else 'build-and-verify'),
            'roles': {}, 'ok': False}
     try:
+        boot, sealing_key = None, None
+        if args.bootloader_template:
+            with args.bootloader_template.expanduser().open('rb') as stream:
+                template = stream.read(FLEET_RECORD_OFFSET + 1)
+            if UPGRADE_MARKER in template:
+                boot = pair_usb_bootloader(template)
+                offset = FLEET_RECORD_OFFSET + len(FLEET_RECORD_MAGIC)
+                sealing_key = boot[offset:offset + KEY_SIZE]
+            else:
+                boot, sealing_key = pair_bootloader(template)
+        elif args.reuse_bootloader:
+            boot, sealing_key = read_paired_bootloader(args.reuse_bootloader)
         log['packages'] = {p: metadata.version(p) for p in ('PyInstaller', 'pyinstaller-hooks-contrib',
                            'PyQt5', 'PyQt5-Qt5', 'PyQt5-sip', 'PyUSB', 'libusb-package', 'intelhex')}
         tmp = work / 'tmp'
@@ -98,10 +126,22 @@ def main():
                     missing = [m + '.py' for m in sorted(REQUIRED[role]) if not (TOOLS / (m + '.py')).is_file()]
                     if missing:
                         raise FileNotFoundError('Waiting for implementation: ' + ', '.join(missing))
-                    run([sys.executable, '-B', '-m', 'PyInstaller', '--noconfirm', '--distpath', exe.parent,
-                         '--workpath', work / role, HERE / 'writer.spec', '--', role],
-                        work, env, evidence / f'{role}-build.log', 600)
-                checksum = verify(role, exe, work, evidence, env)
+                    with ExitStack() as temporary:
+                        build_env = env
+                        freeze_dir = work / role
+                        spec_args = [role]
+                        if role == 'full':
+                            # Full PyInstaller intermediates also contain the key.
+                            private = Path(temporary.enter_context(tempfile.TemporaryDirectory(dir=work)))
+                            (private / (SEAL_MODULE + '.py')).write_text(
+                                sealing_module_source(sealing_key), encoding='ascii')
+                            freeze_dir = private / 'freeze'
+                            build_env = dict(env, PYINSTALLER_CONFIG_DIR=str(private / 'cache'))
+                            spec_args.extend(['--seal-module-dir', private])
+                        run([sys.executable, '-B', '-m', 'PyInstaller', '--noconfirm', '--distpath', exe.parent,
+                             '--workpath', freeze_dir, HERE / 'writer.spec', '--', *spec_args],
+                            work, build_env, evidence / f'{role}-build.log', 600)
+                checksum = verify(role, exe, work, evidence, env, sealing_key)
                 pending[name] = exe
                 log['roles'][role] = {'verified_sha256': checksum}
             except Exception:
@@ -109,8 +149,22 @@ def main():
                 print(f'{role}: {log["roles"][role]["error"]}', file=sys.stderr)
         if len(pending) != len(roles):
             raise RuntimeError('One or more requested builds failed; release directory unchanged')
+        if not args.verify_only and boot is not None:
+            private_boot = work / 'dist' / BOOTLOADER_NAME
+            private_boot.write_bytes(boot)
+            print(f'Private paired bootloader: {private_boot}', flush=True)
+            log['paired_bootloader'] = str(private_boot)
         if not args.verify_only and not args.stage_only:
             RELEASE.mkdir(parents=True, exist_ok=True)
+            if boot is not None:
+                released_boot = RELEASE / BOOTLOADER_NAME
+                released_full = RELEASE / (NAMES['full'] + '.exe')
+                if released_full.exists() and (
+                    not released_boot.is_file() or released_boot.read_bytes() != boot
+                ):
+                    raise RuntimeError('A different pair is already published. Use --stage-only for the new pair.')
+                if not released_full.exists():
+                    private_boot.replace(released_boot)
             for name, exe in pending.items():
                 exe.replace(RELEASE / name)
         log['ok'] = True

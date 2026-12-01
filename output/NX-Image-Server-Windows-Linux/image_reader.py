@@ -7,12 +7,17 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from remote_image import MAX_PACKAGE_BYTES, RemoteImage, validate_summary
+from remote_image import MAX_PACKAGE_BYTES, validate_summary
+from sealed_image import (ASSET_ROLES, SEALED_HEADER, SEALED_SUITE, SEALED_TAG_BYTES,
+                          SealedImage, revision_bytes, sealed_size)
 
 
 DEFAULT_URL = "http://127.0.0.1:8765"
+PROTOCOL_VERSION = "v5"
 
-MAX_JSON_BYTES = 4 * ((MAX_PACKAGE_BYTES + 2) // 3) + 16384
+MAX_SEALED_BYTES = sealed_size(MAX_PACKAGE_BYTES) + (len(ASSET_ROLES) - 1) * (
+    SEALED_HEADER.size + SEALED_TAG_BYTES)
+MAX_JSON_BYTES = 4 * ((MAX_SEALED_BYTES + 2) // 3) + 16384
 
 
 class RemoteImageError(RuntimeError):
@@ -43,11 +48,15 @@ def _response_error(action, detail):
     return RemoteImageError(detail)
 
 
-def _check_info(info, slot):
+def _check_info(info, slot, action):
     if not isinstance(info, dict) or type(info.get("slot")) is not int or info["slot"] != slot:
         raise ValueError("服务返回的镜像号不匹配")
-    validate_summary(info)
-    if not all(isinstance(info.get(key), str) and info[key] for key in ("revision", "published_at")):
+    sealed = info.get("sealed_suite") == SEALED_SUITE
+    if not sealed and action != "query":
+        raise ValueError("服务返回的密封镜像版本不受支持")
+    validate_summary(info, require_digests=sealed)
+    revision_bytes(info.get("revision"))
+    if not isinstance(info.get("published_at"), str) or not info["published_at"]:
         raise ValueError("服务未返回发布版本或时间")
     if not all(type(info.get(key)) is int for key in ("limit", "used", "remaining")):
         raise ValueError("领取次数格式错误")
@@ -76,7 +85,7 @@ class ImageReader:
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if extra_headers:
             headers.update(extra_headers)
-        request = Request(self.url + "/v1/" + action, method="POST", headers=headers,
+        request = Request(f"{self.url}/{PROTOCOL_VERSION}/{action}", method="POST", headers=headers,
                           data=json.dumps(payload, ensure_ascii=True).encode("ascii"))
         try:
             with self._opener.open(request, timeout=15) as response:
@@ -86,7 +95,7 @@ class ImageReader:
                 message = json.loads(raw)
                 if not isinstance(message, dict):
                     raise ValueError("服务响应格式错误")
-                _check_info(message.get("info"), payload["slot"])
+                _check_info(message.get("info"), payload["slot"], action)
                 return message
         except HTTPError as exc:
             with exc:
@@ -107,12 +116,13 @@ class ImageReader:
         return self._request("query", {"slot": slot, "code": code})["info"]
 
     def claim(self, slot, code, revision):
+        revision_bytes(revision)
         message = self._request("claim", {"slot": slot, "code": code, "revision": revision})
         info = message["info"]
         try:
-            image = RemoteImage.decode(base64.b64decode(message["package"], validate=True))
-            if info["revision"] != revision or any(info.get(k) != v for k, v in image.summary().items()):
-                raise ValueError("收到的镜像或版本与领取信息不一致")
+            if info["revision"] != revision:
+                raise ValueError("收到的版本与领取信息不一致")
+            image = SealedImage.decode(base64.b64decode(message["package"], validate=True), info)
         except (KeyError, TypeError, ValueError) as exc:
             raise _response_error("claim", f"镜像包校验失败（{exc}）") from exc
         return image, info

@@ -1,4 +1,7 @@
 """Exercise the main-window publisher and a separate receiving programmer."""
+import base64
+import http.client
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -10,17 +13,21 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import daplink_manager as host
 from intelhex import IntelHex
-from image_tool import unpack_record
+from image_tool import IMAGE_REC_SEALED, IMAGE_REC_SUM, unpack_record
 from local_program import LoadedProgram
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QFileDialog
 import remote_image_dialog as remote_ui
 from remote_image_client import RemoteImageClient
-from remote_image_device import export_image
+from remote_image_device import CHANNEL_B, CHANNEL_SET, _opt_name, export_image
 from remote_image_flow import pull_image
+from publisher_seal import _seal_asset
 from remote_image_server import create_server
-from test_remote_image_device import BIN, MemoryProbe
+from test_remote_image_device import ALG, BIN, MemoryProbe
 from test_remote_image_server import running
+
+
+FLEET_KEY = bytes(range(32))
 
 
 class ImageInfoTest(unittest.TestCase):
@@ -40,6 +47,7 @@ class OfflinePublicationTest(unittest.TestCase):
 
     def setUp(self):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch("publisher_secret.load_sealing_key", return_value=FLEET_KEY))
         self.url = self.enterContext(running(create_server("127.0.0.1", 0, self.folder / "db", "publisher")))
         self.enterContext(patch.object(remote_ui, "DEFAULT_URL", self.url))
         self.enterContext(patch.object(remote_ui, "DEFAULT_KEY_PATH", self.folder / "unused-key"))
@@ -68,6 +76,12 @@ class OfflinePublicationTest(unittest.TestCase):
         self.assertIn("查询成功", logs[0])
         return logs[0]
 
+    def assert_sealed_contents(self, data, actual, receipt, role):
+        expected_role = role | 0x80 if receipt["opt_size"] else role
+        expected = _seal_asset(data, FLEET_KEY,
+                               bytes.fromhex(receipt["revision"]), receipt["slot"], expected_role)
+        self.assertEqual(actual, expected)
+
     def test_loaded_hex_and_publisher_settings_reach_another_programmer(self):
         find = self.enterContext(patch.object(host.usb.core, "find", side_effect=AssertionError("unexpected USB")))
         window = self.window
@@ -91,8 +105,22 @@ class OfflinePublicationTest(unittest.TestCase):
         window.spin_quota.setValue(561)
         window.chk_opt.setChecked(True)
         expected_opt = window._build_opt_bytes()
-        log = self.publish_and_query()
-        for label in ("NX32F001T", "561", "00000134"):
+        publication = []
+        original_send = http.client.HTTPConnection.send
+
+        def capture_publish(connection, data):
+            if isinstance(data, bytes) and data.startswith(b"{"):
+                request = json.loads(data)
+                if "package" in request:
+                    publication.append(request)
+            return original_send(connection, data)
+
+        with patch.object(http.client.HTTPConnection, "send", capture_publish):
+            log = self.publish_and_query()
+        request, = publication
+        self.assertNotIn("device_id", request["summary"])
+        self.assertEqual(base64.b64decode(request["package"], validate=True)[:4], b"NXS4")
+        for label in ("NX32F001T", "561", "密文 SUM32"):
             self.assertIn(label, log)
         for old_label in ("MM32G", "算法", "设备烧录次数"):
             self.assertNotIn(old_label, log)
@@ -101,10 +129,17 @@ class OfflinePublicationTest(unittest.TestCase):
         receiver = MemoryProbe()
         receipt = pull_image(RemoteImageClient(self.url), receiver, 70, "020927")
         self.assertEqual((receipt["limit"], receipt["remaining"]), (1, 0))
-        saved = export_image(receiver, 70)
-        self.assertEqual((saved.program, saved.opt, saved.desc), (b"\x01\xff\x34", expected_opt, "LOT-70"))
-        self.assertEqual((saved.chip, saved.channel_b, saved.quota_enabled, saved.quota_remaining),
-                         ("MM32G0001A", True, True, 561))
+        saved = unpack_record(receiver.records[70])
+        program = saved["bin"].lower()
+        self.assertEqual((saved["chip"], saved["desc"]), ("MM32G0001A", "LOT-70"))
+        self.assertEqual(receiver.balances[program], (True, 561))
+        expected_flags = IMAGE_REC_SEALED | CHANNEL_SET | CHANNEL_B
+        self.assertEqual(saved["flags"] & (expected_flags | IMAGE_REC_SUM), expected_flags)
+        self.assert_sealed_contents(b"\x01\xff\x34", receiver.files[BIN + program], receipt, 1)
+        self.assert_sealed_contents(expected_opt, receiver.files[BIN + _opt_name(program)], receipt, 3)
+        self.assertTrue(receiver.files[ALG + saved["algo"].lower()].startswith(b"NXS4"))
+        with self.assertRaisesRegex(RuntimeError, "无法导出"):
+            export_image(receiver, 70)
         self.assertEqual(receiver.current, 70)
 
     def test_saved_slot_can_still_be_published_with_the_selected_burn_limit(self):
@@ -121,8 +156,9 @@ class OfflinePublicationTest(unittest.TestCase):
         self.assertIn("612 次", log)
         client = RemoteImageClient(self.url)
         info = client.query(70, "020927")
-        image, _ = client.claim(70, "020927", info["revision"])
-        self.assertEqual((image.program, image.desc, image.quota_remaining), (b"saved slot", "ON-DEVICE", 612))
+        image, receipt = client.claim(70, "020927", info["revision"])
+        self.assertEqual((receipt["desc"], receipt["quota_remaining"]), ("ON-DEVICE", 612))
+        self.assert_sealed_contents(b"saved slot", image.assets["program"], receipt, 1)
 
     def test_pull_keeps_original_name_and_initializes_new_batch_despite_device_collision(self):
         image = LoadedProgram("BLDC-6Step.bin", b"\x03\x12").as_remote_image(
@@ -143,7 +179,9 @@ class OfflinePublicationTest(unittest.TestCase):
         self.assertNotEqual(actual, original)
         self.assertEqual(receipt["device_display_name"], "BLDC-6Step.bin")
         self.assertEqual((receipt["used"], receipt["remaining"]), (1, 0))
-        self.assertEqual(export_image(target, 9).program_name, image.program_name)
+        with self.assertRaisesRegex(RuntimeError, "无法导出"):
+            export_image(target, 9)
+        self.assert_sealed_contents(image.program, target.files[BIN + actual], receipt, 1)
         self.assertEqual(target.batch_stats[actual], (100, 0))
         self.assertEqual(target.balances[actual], (True, 100))
         self.assertTrue(target.burn_current())

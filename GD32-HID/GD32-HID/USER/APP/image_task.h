@@ -25,6 +25,7 @@
 #define IMAGE_REC_FLAG_SUM        0x04U
 #define IMAGE_REC_FLAG_CHANNEL_SET 0x08U  /* no bit on legacy records */
 #define IMAGE_REC_FLAG_CHANNEL_B   0x10U
+#define IMAGE_REC_FLAG_SEALED      0x40U
 #define IMAGE_REC_FLAG_DISPLAY_NAME 0x20U /* physical basename + ".nam" */
 #define IMAGE_CAP_DISPLAY_NAME      0x01U
 #define IMAGE_FW_MAX              102400UL  /* 每槽固件上限 100KB */

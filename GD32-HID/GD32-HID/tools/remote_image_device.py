@@ -5,10 +5,11 @@ import re
 
 from image_tool import (
     IMAGE_BANK_SIZE, IMAGE_BANK_VERSION, IMAGE_FW_MAX, IMAGE_ID_NONE, IMAGE_RECORD_SIZE,
-    IMAGE_REC_DISPLAY_NAME, IMAGE_REC_OPT, IMAGE_REC_SUM, IMAGE_REC_VALID, IMAGE_SLOTS,
+    IMAGE_REC_DISPLAY_NAME, IMAGE_REC_OPT, IMAGE_REC_SEALED, IMAGE_REC_SUM, IMAGE_REC_VALID, IMAGE_SLOTS,
     bank_crc, build_bank, commit_detail_text, display_program_name, empty_record, pack_record,
     sum32, unpack_record,
 )
+from sealed_image import SEALED_SUITE, sealed_size
 from remote_image import RemoteImage, validate_filename, validate_summary
 
 
@@ -131,6 +132,8 @@ def export_image(device, slot, *, quota_setting=None):
     rec = unpack_record(raw)
     if not rec["valid"]:
         raise RuntimeError(f"镜像 {slot:03d} 为空")
+    if rec["flags"] & IMAGE_REC_SEALED:
+        raise RuntimeError("加密镜像无法导出，请用原始固件重新发布")
     for name in (rec["algo"], rec["bin"]):
         validate_filename(name)  # Check the basename before any USB file access.
     program_name = _saved_program_name(device, rec)
@@ -167,7 +170,7 @@ def _file(device, summary, kind, path, in_use):
     old = device.file_size(path)
     if old is None:
         return None if path.lower() in in_use else _File(kind, path, size, True)
-    if kind == "program":
+    if kind == "program" or summary.get("sealed_suite") == SEALED_SUITE:
         # Every claim starts a batch. Its named SET must never reset statistics
         # for an existing slot or a manually selected file before the commit.
         return None
@@ -188,7 +191,8 @@ def _paths(rec):
 
 
 def _names(preferred, prefix, fingerprint, alternate=None):
-    yield preferred
+    if preferred:
+        yield preferred
     if alternate and alternate != preferred:
         try:
             validate_filename(alternate)  # Stripping a prefix can expose a reserved FAT name.
@@ -205,7 +209,9 @@ def _names(preferred, prefix, fingerprint, alternate=None):
 def _plan_files(device, slot, summary, records):
     entries = [unpack_record(raw) for raw in records]
     live = {path for rec in entries for path in _paths(rec).values()}
-    for algo in _names(summary["algorithm_name"], "rimg-a-", summary["algorithm_sha256"]):
+    sealed = summary.get("sealed_suite") == SEALED_SUITE
+    preferred_algo = None if sealed else summary["algorithm_name"]
+    for algo in _names(preferred_algo, "rimg-a-", summary["algorithm_sha256"]):
         algorithm = _file(device, summary, "algorithm", ALGO + algo, live)
         if algorithm:
             break
@@ -217,7 +223,8 @@ def _plan_files(device, slot, summary, records):
     digest = sha256(key.encode("ascii")).hexdigest()
     original = summary["program_name"]
     visible = display_program_name(slot, original)
-    for name in _names(original, f"{slot:03d}_r", digest, visible):
+    preferred, alternate = (None, None) if sealed else (original, visible)
+    for name in _names(preferred, f"{slot:03d}_r", digest, alternate):
         main = BIN + name
         program = _file(device, summary, "program", main, live)
         if not program:
@@ -244,6 +251,12 @@ def _prepare(device, slot, summary):
     validate_summary(summary)
     if summary["slot"] != slot:
         raise ValueError("远程镜像号与所选目标槽号不符")
+    if summary.get("sealed_suite") == SEALED_SUITE:
+        device.check_sealed_image_support()
+        summary = dict(summary)
+        for kind in ("program", "algorithm", "opt"):
+            field = kind + "_size"
+            summary[field] = sealed_size(summary[field])
     info = _image_info(device, slot)
     records = ([_record(device, i) for i in range(IMAGE_SLOTS)] if info["flags"] & 1
                else [empty_record(i) for i in range(IMAGE_SLOTS)])
@@ -373,19 +386,27 @@ def _confirm(device, slot, seq, record, name, balance, program_name):
         raise CommittedImageError(f"镜像已写入，无法确认最终状态。请在烧录器核对当前选择：{exc}") from exc
 
 
-def install_image(device, slot, image):
+def install_image(device, slot, image, *, sealed_info=None):
     """Apply a claimed package. Never reconnect or retry a lost USB write."""
-    summary = image.summary()
+    summary = sealed_info if sealed_info is not None else image.summary()
     info, old, algo, name, files = _prepare(device, slot, summary)
     flags = IMAGE_REC_VALID | IMAGE_REC_SUM
-    if image.opt is not None:
+    if sealed_info is not None:
+        flags = IMAGE_REC_VALID | IMAGE_REC_SEALED
+    if summary["opt_size"]:
         flags |= IMAGE_REC_OPT
-    if name != image.program_name:
+    program_name = summary["program_name"]
+    if name != program_name:
         flags |= IMAGE_REC_DISPLAY_NAME
-    if image.channel_b is not None:
-        flags |= CHANNEL_SET | (CHANNEL_B if image.channel_b else 0)
+    channel_b = summary["channel_b"]
+    if channel_b is not None:
+        flags |= CHANNEL_SET | (CHANNEL_B if channel_b else 0)
+    balance = (summary["quota_enabled"], summary["quota_remaining"])
     records = old.copy()
-    records[slot] = pack_record(slot, flags, summary["checksum"], algo, name, image.chip, image.desc)
+    records[slot] = pack_record(
+        slot, flags, summary["checksum"] if flags & IMAGE_REC_SUM else 0,
+        algo, name, summary["chip"], summary["desc"]
+    )
     previous_owned = _owned_paths(old[slot])
     owned = sum(_OWNER_BITS[f.kind] for f in files if f.upload or f.path.lower() in previous_owned)
     if owned:
@@ -407,12 +428,16 @@ def install_image(device, slot, image):
                     # the one named SET that initializes total and used.
                     device.stage_algorithm(algo)
                 created.append(file.path)
-                data = (image.program_name.encode("ascii") if file.kind == "display_name"
-                        else getattr(image, file.kind))
+                if file.kind == "display_name":
+                    data = program_name.encode("ascii")
+                elif sealed_info is not None:
+                    data = image.assets[file.kind]
+                else:
+                    data = getattr(image, file.kind)
                 _push(device, file.path, data)
                 if _read(device, file.path, file.size) != data:
                     raise RuntimeError(f"设备文件回读校验失败：{file.path}")
-        device.set_burn_quota(image.quota_enabled, image.quota_remaining, name)
+        device.set_burn_quota(*balance, name)
         seq = _commit(device, info["seq"], slot, records)
     except Exception as error:
         if not started:
@@ -427,8 +452,7 @@ def install_image(device, slot, image):
             raise RuntimeError(f"{error}{manual_hint}") from error
         raise
 
-    balance = (image.quota_enabled, image.quota_remaining)
-    _confirm(device, slot, seq, records[slot], name, balance, image.program_name)
+    _confirm(device, slot, seq, records[slot], name, balance, program_name)
     obsolete = list(_obsolete_paths(old[slot], records))
     warning = None
     if obsolete:
@@ -449,6 +473,6 @@ def install_image(device, slot, image):
                 raise RuntimeError("恢复当前选择失败")
         except Exception as exc:
             raise CommittedImageError(f"镜像已写入，请在烧录器核对当前选择：{exc}") from exc
-        _confirm(device, slot, seq, records[slot], name, balance, image.program_name)
-    screen_name = image.program_name if info.get("display_name", False) else name
+        _confirm(device, slot, seq, records[slot], name, balance, program_name)
+    screen_name = program_name if info.get("display_name", False) else name
     return InstalledImage(display_program_name(slot, screen_name), warning)

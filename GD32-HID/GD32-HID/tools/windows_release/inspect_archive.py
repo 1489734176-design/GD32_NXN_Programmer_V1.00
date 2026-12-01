@@ -7,14 +7,14 @@ from zipfile import ZipFile
 import pefile
 from PyInstaller.archive.readers import CArchiveReader
 
-from release_policy import DLL, REQUIRED, check_names, project_assets
+from release_policy import DLL, REQUIRED, SEAL_MODULE, check_names, project_assets, sealing_module_source
 
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def inspect_exe(exe, tools, role, inventory):
+def inspect_exe(exe, tools, role, inventory, sealing_key=None):
     with pefile.PE(str(exe), fast_load=True) as pe:
         if pe.OPTIONAL_HEADER.Subsystem != 2:
             raise ValueError('Expected a windowed Windows GUI subsystem executable')
@@ -22,13 +22,16 @@ def inspect_exe(exe, tools, role, inventory):
     archive_names, modules, zip_names = set(), set(), set()
     assets = {p: digest((tools / p).read_bytes()) for p in project_assets(tools, role)}
     found, sources = {}, {}
-    # Detect accidental inclusion even if the local publisher key was renamed or
-    # embedded in compiled Python. Never emit the key, its digest, or DB contents.
+    # Catch renamed and compiled-in private data without recording any key bytes.
     key_file = tools / '.remote_image_service' / 'publisher.key'
-    key = key_file.read_bytes().strip() if key_file.is_file() else None
+    auth_key = key_file.read_bytes().strip() if key_file.is_file() else None
+    if role == 'full' and sealing_key is None:
+        raise ValueError('Full archive verification requires the paired bootloader')
+    seal_matches = False
 
     def inspect_bytes(name, data):
-        if (data.startswith(b'SQLite format 3\0') or (key and key in data)):
+        if (data.startswith(b'SQLite format 3\0') or (auth_key and auth_key in data)
+                or (sealing_key and sealing_key in data)):
             raise ValueError(f'Private payload in entry: {name}')
 
     for raw, (*_, kind) in pkg.toc.items():
@@ -38,6 +41,14 @@ def inspect_exe(exe, tools, role, inventory):
             pyz = pkg.open_embedded_archive(raw)
             for module in pyz.toc:
                 modules.add(module)
+                if module == SEAL_MODULE and role == 'full':
+                    archived = pyz.extract(module)
+                    expected = compile(sealing_module_source(sealing_key), archived.co_filename,
+                                       'exec', dont_inherit=True)
+                    if archived != expected or seal_matches:
+                        raise ValueError('Frozen NX-Writer does not match its paired bootloader')
+                    seal_matches = True
+                    continue
                 inspect_bytes(module, pyz.extract(module, raw=True) or b'')
                 source = tools / (module + '.py')
                 if not source.exists():
@@ -67,10 +78,13 @@ def inspect_exe(exe, tools, role, inventory):
     required = REQUIRED[role] | {'usb.backend.libusb1', 'libusb_package'}
     if not required <= modules:
         raise ValueError(f'Missing required Python modules: {sorted(required - modules)}')
+    if role == 'full' and not seal_matches:
+        raise ValueError('Missing sealing key in frozen NX-Writer')
     for plugin in ('qwindows.dll', 'qoffscreen.dll'):
         if not any(p.lower().endswith('/platforms/' + plugin) for p in archive_names):
             raise ValueError(f'Missing bundled Qt platform plugin: {plugin}')
     return {'exe_sha256': digest(exe.read_bytes()), 'bytes': exe.stat().st_size,
             'pe_subsystem': 'WINDOWS_GUI', 'carchive_entries': len(archive_names),
             'pyz_modules': len(modules), 'zip_members': len(zip_names), 'assets': assets,
-            'usb_dll_sha256': found[DLL], 'compared_live_key': bool(key), 'project_sources': sources}
+            'usb_dll_sha256': found[DLL], 'compared_live_key': bool(auth_key),
+            'paired_bootloader_verified': seal_matches, 'project_sources': sources}

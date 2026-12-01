@@ -6,11 +6,20 @@ import sys
 here = Path(SPECPATH)
 tools = here.parent
 sys.path.insert(0, str(here))
-from release_policy import CUSTOMER_EXCLUDES, NAMES, check_names, project_assets
+from release_policy import CUSTOMER_EXCLUDES, NAMES, SEAL_MODULE, check_names, project_assets
 
 parser = argparse.ArgumentParser()
 parser.add_argument('role', choices=NAMES)
-role = parser.parse_args().role
+parser.add_argument('--seal-module-dir', type=Path)
+args = parser.parse_args()
+role = args.role
+search_paths = [str(tools), str(here)]
+if role == 'full':
+    if args.seal_module_dir is None or not (args.seal_module_dir / (SEAL_MODULE + '.py')).is_file():
+        parser.error('The full build requires its generated sealing module')
+    search_paths.insert(0, str(args.seal_module_dir))
+elif args.seal_module_dir is not None:
+    parser.error('The customer build must not receive a sealing module')
 assets = project_assets(tools, role)
 # Qt 5.15.2's QLibraryInfo can replace non-Latin characters in the prefix
 # with '?'. Rebase its wheel-relative locations before the Qt module hooks run.
@@ -25,7 +34,7 @@ if not prefix.is_dir() and '?' in str(prefix) and (correct / 'plugins/platforms/
     qt.qt_inside_package = True
     qt.qt_lib_dir = correct / 'bin'
 analysis = Analysis(
-    [str(here / (role + '_entry.py'))], pathex=[str(tools), str(here)],
+    [str(here / (role + '_entry.py'))], pathex=search_paths,
     datas=[(str(tools / name), str(Path(name).parent)) for name in assets],
     hookspath=[str(here / 'hooks')],
     excludes=list(CUSTOMER_EXCLUDES) if role == 'customer' else [],

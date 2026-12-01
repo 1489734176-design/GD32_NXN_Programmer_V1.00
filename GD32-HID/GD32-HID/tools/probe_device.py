@@ -12,7 +12,7 @@ import libusb_package
 
 from image_tool import (
     CMD_IMAGE_INFO, CMD_IMAGE_COMMIT, CMD_IMAGE_ABORT, CMD_QUOTA_PEEK,
-    CMD_GET_FREE, CMD_IMAGE_GET_RECORD, IMAGE_TIMEOUT, IMAGE_RECORD_SIZE,
+    CMD_GET_FREE, CMD_IMAGE_GET_RECORD, CMD_SEALED_IMAGE_READY, IMAGE_TIMEOUT, IMAGE_RECORD_SIZE,
     IMAGE_SLOTS, IMAGE_FW_MAX, IMAGE_ID_NONE, IMAGE_CAP_DISPLAY_NAME, ImageCommitError, ImageTarget,
     unique_firmware_name, opt_name_for,
 )
@@ -418,7 +418,14 @@ class DAPLinkDevice:
         if resp[0] != STATUS_OK:
             raise RuntimeError(f"Delete failed: {path}")
 
-    # ── Image task protocol (0x0F-0x15) ─────────────────────────────────
+    # ── Image task protocol ──────────────────────────────────────────────
+
+    def check_sealed_image_support(self):
+        response = self._send_cmd(bytes([CMD_SEALED_IMAGE_READY]))
+        if response == bytes([STATUS_BUSY]):
+            raise RuntimeError("设备正在传输或烧录")
+        if response != bytes([STATUS_OK]):
+            raise RuntimeError("烧录器未启用当前密封镜像，请联系发布方检查固件或配置")
 
     def image_info(self):
         resp = self._send_cmd(bytes([CMD_IMAGE_INFO]))

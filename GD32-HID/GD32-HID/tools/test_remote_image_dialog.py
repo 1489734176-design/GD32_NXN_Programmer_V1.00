@@ -23,7 +23,8 @@ KEY = "private-publisher-credential"
 INFO = dict(slot=7, chip="MM32G0001A", desc="Blue board", program_name="007_blue.bin",
             algorithm_name="mm32.bin", channel_b=True, quota_enabled=True, quota_remaining=17,
             checksum=0xA1B2C3D4, program_size=1024, algorithm_size=128, opt_size=16,
-            algorithm_sha256="a" * 64, revision="revision-2", published_at="2026-11-27T10:05:12Z",
+            algorithm_sha256="a" * 64, sealed_suite="NXS4",
+            revision="0123456789abcdef0123456789abcdef", published_at="2026-11-27T10:05:12Z",
             limit=5, used=2, remaining=3)
 
 
@@ -137,7 +138,8 @@ class RemoteImageDialogTests(unittest.TestCase):
                       "允许 5", "已提取 2", "剩余 3"):
             self.assertIn(field, log)
         self.assertRegex(log, r"程序烧录次数限制\s+17 次")
-        self.assertRegex(log, r"主程序\s+blue\.bin\s+SUM32")
+        self.assertRegex(log, r"主程序\s+blue\.bin\s+密文 SUM32")
+        self.assertNotIn("绑定烧录器", log)
         for hidden in ("MM32G0001A", "算法", INFO["algorithm_name"], "OPT", "烧录器显示", "unverified.bin"):
             self.assertNotIn(hidden, log)
         self.assertNotIn(CODE, log)
@@ -159,6 +161,7 @@ class RemoteImageDialogTests(unittest.TestCase):
         local_key = temp / "local.key"
         local_key.write_text("local-only-key", encoding="ascii")
         database = temp / "linux-service.sqlite3"
+        self.enterContext(patch("publisher_secret.load_sealing_key", return_value=bytes(range(32))))
         server = create_server("0.0.0.0", 0, database, KEY)
         url = self.enterContext(running(server))
         url = f"http://localhost:{urlsplit(url).port}"
@@ -172,6 +175,7 @@ class RemoteImageDialogTests(unittest.TestCase):
             self.assertEqual(dialog.edit_key.text(), "")
             self.assertFalse(dialog.btn_publish.isEnabled())
             dialog.edit_key.setText(KEY)
+            self.assertTrue(dialog.btn_publish.isEnabled())
             dialog.btn_publish.click()
             self.until(lambda: dialog.worker is None)
             self.assertIn("推送成功", dialog.log.toPlainText())
@@ -179,7 +183,8 @@ class RemoteImageDialogTests(unittest.TestCase):
             info = reader.query(7, CODE)
             self.assertEqual(info["used"], 0)
             received, info = reader.claim(7, CODE, info["revision"])
-            self.assertEqual(received, image)
+            self.assertEqual(received.assets["program"][:4], b"NXS4")
+            self.assertNotIn("device_id", info)
             self.assertEqual(info["used"], 1)
             dialog.edit_server.setText(remote.DEFAULT_URL)
             self.assertEqual(dialog.edit_key.text(), "local-only-key")
@@ -222,7 +227,7 @@ class RemoteImageDialogTests(unittest.TestCase):
         for visible in ("拉取成功", "NX32F002TS", "提取次数", "已提取 2"):
             self.assertIn(visible, log)
         self.assertRegex(log, r"程序烧录次数限制\s+不限次数")
-        self.assertRegex(log, r"主程序\s+blue\.bin\s+SUM32")
+        self.assertRegex(log, r"主程序\s+blue\.bin\s+密文 SUM32")
         for hidden in ("MM32SPIN0230", "算法", "OPT", "烧录器显示"):
             self.assertNotIn(hidden, log)
         self.assertTrue(dialog.close())
@@ -235,7 +240,7 @@ class RemoteImageDialogTests(unittest.TestCase):
             dialog.btn_pull.click()
             self.until(lambda: dialog.btn_query.isEnabled())
         log = dialog.log.toPlainText()
-        self.assertRegex(log, r"主程序\s+blue\.bin\s+SUM32  A1B2C3D4")
+        self.assertRegex(log, r"主程序\s+blue\.bin\s+密文 SUM32  A1B2C3D4")
         self.assertRegex(log, r"烧录器显示\s+r010203040506\.bin")
 
     def test_publish_snapshots_local_image_on_gui_thread_and_sends_it_off_thread(self):
@@ -263,7 +268,7 @@ class RemoteImageDialogTests(unittest.TestCase):
         for visible in ("推送成功", "NX32F001T", "允许 13 次", "已提取 0 次", "剩余 13 次"):
             self.assertIn(visible, log)
         self.assertRegex(log, r"程序烧录次数限制\s+0 次")
-        self.assertRegex(log, r"主程序\s+blue\.bin\s+SUM32")
+        self.assertRegex(log, r"主程序\s+blue\.bin\s+密文 SUM32")
         self.assertNotIn("烧录器显示", log)
         for hidden in ("MM32G0001A", "算法", "mm32.bin", "OPT"):
             self.assertNotIn(hidden, log)
