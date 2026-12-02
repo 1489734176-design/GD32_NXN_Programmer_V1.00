@@ -7,7 +7,6 @@
 #include "DAP_config.h"
 #include "DAP.h"
 #include "debug_cm.h"
-#include "burn_time.h"
 
 extern uint32_t Flash_Page_Size;
 
@@ -33,7 +32,8 @@ uint32_t g_diag_step = 0xFFFF;
 #define REGWnR (1 << 16)
 
 #define MAX_SWD_RETRY 10            // SWD传输返回WAIT时的最大重试次数
-#define MAX_TIMEOUT 1000000         // 目标端系统调用的超时轮询次数
+#define SYSCALL_TIMEOUT_MS 15000U
+#define SYSCALL_LINK_LOSS_MS 100U
 
 /* DAP缓存状态：记住当前SELECT和CSW的值，相同则跳过重复写入 */
 typedef struct
@@ -828,30 +828,40 @@ static uint8_t swd_write_core_register(uint32_t n, uint32_t val)
 	return 0;
 }
 
-/* 轮询DHCSR，等待目标内核进入暂停状态。
- * 返回 - 1=已暂停，0=超时未暂停 */
+/* DWT keeps counting even during the single-channel programming critical section.
+ * Allow SWD WAIT while flash is busy, and tolerate brief link interruptions. */
 static uint8_t swd_wait_until_halted(void)
 {
-	// 等待目标停机
-	uint32_t val, i, timeout = MAX_TIMEOUT;
+	const uint32_t cycles_per_ms = SystemCoreClock / 1000U;
+	const uint32_t start = DWT->CYCCNT;
+	uint32_t link_loss_start = 0;
+	uint8_t link_lost = 0;
 
-	for (i = 0; i < timeout; i++)
+	while ((uint32_t)(DWT->CYCCNT - start) < cycles_per_ms * SYSCALL_TIMEOUT_MS)
 	{
-		/* A long poll can outlast a DWT wrap with the scheduler masked. */
-		if ((i & 255U) == 255U) burn_time_sample();
-		#if 1
-		if (!swd_read_word(DBG_HCSR, &val))
+		uint32_t val;
+		if (swd_read_word(DBG_HCSR, &val))
 		{
-			#if 0
-			return 0;
-			#endif
+			if (val & S_HALT) return 1;
+			link_lost = 0;
 		}
-
-		 else if (val & S_HALT)
+		else if (swd_last_ack() == DAP_TRANSFER_WAIT)
 		{
-			return 1;
+			link_lost = 0;
 		}
-			#endif
+		else
+		{
+			uint32_t now = DWT->CYCCNT;
+			if (!link_lost)
+			{
+				link_loss_start = now;
+				link_lost = 1;
+			}
+			else if ((uint32_t)(now - link_loss_start) >= cycles_per_ms * SYSCALL_LINK_LOSS_MS)
+			{
+				return 0;
+			}
+		}
 	}
 
 	return 0;
@@ -901,45 +911,11 @@ static void swd_diag_capture(void)
  * 返回         - 1=算法返回0（成功），0=失败（原因记录在g_last_syscall_r0） */
 uint8_t swd_flash_syscall_exec(const program_syscall_t *sysCallParam, uint32_t entry, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4)
 {
-	DEBUG_STATE state = {{0}, 0};
-	// 在目标上调用Flash算法函数并等待结果
-	state.r[0] = arg1;						   // R0：参数1
-	state.r[1] = arg2;						   // R1：参数2
-	state.r[2] = arg3;						   // R2：参数3
-	state.r[3] = arg4;						   // R3：参数4
-	state.r[9] = sysCallParam->static_base;	   // SB：静态基址
-	state.r[13] = sysCallParam->stack_pointer; // SP：栈指针
-	state.r[14] = sysCallParam->breakpoint;	   // LR：返回断点（算法执行完回到这里）
-	state.r[15] = entry;					   // PC：入口地址
-	state.xpsr = 0x01000000;				   // xPSR：T=1（Thumb态），ISR=0
-
-	if (!swd_write_debug_state(&state))
-	{
-		swd_diag_capture();
-		g_last_syscall_r0 = 0xDEE1;
-		return 0;
-	}
-#if 1
-	if (!swd_wait_until_halted())
-	{
-		g_last_syscall_r0 = 0xDEE2;
-	//	return 0;
-	}
-#endif
-	if (!swd_read_core_register(0, &state.r[0]))
-	{
-		g_last_syscall_r0 = 0xDEE3;
-	//	return 0;
-	}
-
-	// Flash算法约定：返回0表示成功
-	if (state.r[0] != 0)
-	{
-		g_last_syscall_r0 = state.r[0];
-		return 0;
-	}
-
-	return 1;
+    if (!swd_flash_syscall_start(sysCallParam, entry, arg1, arg2, arg3, arg4))
+    {
+        return 0;
+    }
+    return swd_flash_syscall_wait(NULL);
 }
 /* Start a flash algorithm syscall without waiting for completion. */
 uint8_t swd_flash_syscall_start(const program_syscall_t *sysCallParam, uint32_t entry,

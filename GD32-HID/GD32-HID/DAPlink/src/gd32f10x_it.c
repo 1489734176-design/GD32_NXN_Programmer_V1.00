@@ -38,7 +38,7 @@ OF SUCH DAMAGE.
 #include "FreeRTOS.h"
 #include "task.h"
 #include "bsp_lcd.h"
-#include <stdio.h>
+#include "fault_diag.h"
 
 /*!
     \brief      NMI异常处理函数
@@ -56,42 +56,84 @@ void NMI_Handler(void)
     \param[out] 无
     \retval     无
 */
-/* 故障现场：把异常压栈的 R0~R3/PC/LR 和 SCB 故障寄存器显示到 LCD，
- * 然后保持 LED3(PC5) 快闪。frame 由下面的汇编入口按 EXC_RETURN 选择
- * MSP/PSP 后传入；所有值先拷贝到局部变量，避免后续绘图覆盖故障栈。 */
-void fault_report(uint32_t *frame)
+extern const uint8_t Image$$ER_IROM1$$Base[];
+extern const uint8_t Image$$ER_IROM1$$Limit[];
+static volatile uint32_t app_ro_crc;
+static volatile uint8_t app_ro_ready;
+
+/* Take the CRC once at startup, never scan flash while servicing a fault. */
+void fault_diag_prepare(void)
 {
-    uint32_t r0, r1, r2, r3, lr, pc, cfsr, hfsr, mmfar, bfar;
-    char line[32];
+    static const uint32_t half[16] = {
+        0x00000000U,0x1DB71064U,0x3B6E20C8U,0x26D930ACU,
+        0x76DC4190U,0x6B6B51F4U,0x4DB26158U,0x5005713CU,
+        0xEDB88320U,0xF00F9344U,0xD6D6A3E8U,0xCB61B38CU,
+        0x9B64C2B0U,0x86D3D2D4U,0xA00AE278U,0xBDBDF21CU
+    };
+    const uint8_t *p = Image$$ER_IROM1$$Base;
+    uint32_t crc = 0xFFFFFFFFU;
+    while (p != Image$$ER_IROM1$$Limit) {
+        crc ^= *p++;
+        crc = (crc >> 4) ^ half[crc & 15U];
+        crc = (crc >> 4) ^ half[crc & 15U];
+    }
+    app_ro_crc = ~crc;
+    app_ro_ready = 1U;
+}
+
+static void fault_word(uint16_t y, const char *label, uint32_t n, uint8_t valid, uint16_t color)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    char line[24], *p = line;
+    unsigned i;
+    while (*label) *p++ = *label++;
+    *p++ = ' ';
+    for (i = 0; i < 8U; ++i, n <<= 4) *p++ = valid ? hex[n >> 28] : '-';
+    *p = '\0';
+    LCD_ShowString(8, y, line, color, LCD_BLACK, 1);
+}
+
+/* Independent MSP for reporting even if the faulting MSP was exhausted. */
+#define FAULT_STACK_BYTES 768
+__align(8) uint8_t fault_emergency_stack[FAULT_STACK_BYTES];
+
+void fault_report(const volatile uint32_t *frame, uint32_t exc, uint32_t msp, uint32_t psp)
+{
+    const uint32_t cfsr = SCB->CFSR, hfsr = SCB->HFSR;
+    const uint32_t stacking = SCB_CFSR_MSTKERR_Msk | SCB_CFSR_MUNSTKERR_Msk |
+                              SCB_CFSR_STKERR_Msk | SCB_CFSR_UNSTKERR_Msk;
+    const uint32_t addr = (uint32_t)frame;
+    const uint8_t valid = (exc == 0xFFFFFFF1U || exc == 0xFFFFFFF9U || exc == 0xFFFFFFFDU) &&
+                          !(cfsr & stacking) && !(addr & 3U) && addr >= SRAM_BASE &&
+                          addr <= SRAM_BASE + 0xC000U - 32U; /* RCT6 project: 48 KiB SRAM */
+    const uint32_t mmfar = (cfsr & SCB_CFSR_MMARVALID_Msk) ? SCB->MMFAR : 0U;
+    const uint32_t bfar = (cfsr & SCB_CFSR_BFARVALID_Msk) ? SCB->BFAR : 0U;
+    uint32_t regs[8] = {0};
+    const char *task = exc == 0xFFFFFFFDU ? app_fault_task() :
+                       exc == 0xFFFFFFF1U ? "IN HANDLER" : "THREAD/UNKNOWN";
     volatile uint32_t i;
 
-    r0 = frame[0]; r1 = frame[1]; r2 = frame[2]; r3 = frame[3];
-    lr = frame[5]; pc = frame[6];
-    cfsr = SCB->CFSR; hfsr = SCB->HFSR;
-    mmfar = SCB->MMFAR; bfar = SCB->BFAR;
+    if (valid) for (i = 0; i < 8U; ++i) regs[i] = frame[i];
 
     LCD_Clear(LCD_BLACK);
-    LCD_ShowString(8, 8,   "*** FAULT ***", LCD_RED, LCD_BLACK, 1);
-    sprintf(line, "PC %08lX", (unsigned long)pc);
-    LCD_ShowString(8, 24, line, LCD_WHITE, LCD_BLACK, 1);
-    sprintf(line, "LR %08lX", (unsigned long)lr);
-    LCD_ShowString(8, 40, line, LCD_WHITE, LCD_BLACK, 1);
-    sprintf(line, "CFSR %08lX", (unsigned long)cfsr);
-    LCD_ShowString(8, 56, line, LCD_YELLOW, LCD_BLACK, 1);
-    sprintf(line, "HFSR %08lX", (unsigned long)hfsr);
-    LCD_ShowString(8, 72, line, LCD_YELLOW, LCD_BLACK, 1);
-    sprintf(line, "R0 %08lX", (unsigned long)r0);
-    LCD_ShowString(8, 88, line, LCD_WHITE, LCD_BLACK, 1);
-    sprintf(line, "R1 %08lX", (unsigned long)r1);
-    LCD_ShowString(8, 104, line, LCD_WHITE, LCD_BLACK, 1);
-    sprintf(line, "R2 %08lX", (unsigned long)r2);
-    LCD_ShowString(8, 120, line, LCD_WHITE, LCD_BLACK, 1);
-    sprintf(line, "R3 %08lX", (unsigned long)r3);
-    LCD_ShowString(8, 136, line, LCD_WHITE, LCD_BLACK, 1);
-    sprintf(line, "MMF %08lX", (unsigned long)mmfar);
-    LCD_ShowString(8, 152, line, LCD_GRAY, LCD_BLACK, 1);
-    sprintf(line, "BFA %08lX", (unsigned long)bfar);
-    LCD_ShowString(8, 168, line, LCD_GRAY, LCD_BLACK, 1);
+    LCD_ShowString(8, 8, "FAULT " FAULT_BUILD_ID, LCD_RED, LCD_BLACK, 1);
+    fault_word(24, "PC", regs[6], valid, LCD_WHITE);
+    fault_word(40, "LR", regs[5], valid, LCD_WHITE);
+    fault_word(56, "CFSR", cfsr, 1, LCD_YELLOW);
+    fault_word(72, "HFSR", hfsr, 1, LCD_YELLOW);
+    fault_word(88, "R0", regs[0], valid, LCD_WHITE);
+    fault_word(104, "R1", regs[1], valid, LCD_WHITE);
+    fault_word(120, "R2", regs[2], valid, LCD_WHITE);
+    fault_word(136, "R3", regs[3], valid, LCD_WHITE);
+    fault_word(152, "MMF", mmfar, (cfsr & SCB_CFSR_MMARVALID_Msk) != 0, LCD_GRAY);
+    fault_word(168, "BFA", bfar, (cfsr & SCB_CFSR_BFARVALID_Msk) != 0, LCD_GRAY);
+    fault_word(184, "EXC", exc, 1, LCD_WHITE);
+    fault_word(200, "MSP", msp, 1, LCD_WHITE);
+    fault_word(216, "PSP", psp, 1, LCD_WHITE);
+    fault_word(232, "XPSR", regs[7], valid, LCD_WHITE);
+    LCD_ShowString(8, 248, task, LCD_WHITE, LCD_BLACK, 1);
+    fault_word(264, "RO-CRC", app_ro_crc, app_ro_ready, LCD_WHITE);
+    if (!valid) LCD_ShowString(8, 280, "FRAME INVALID", LCD_RED, LCD_BLACK, 1);
 
     rcu_periph_clock_enable(RCU_GPIOC);
     gpio_init(GPIOC, GPIO_MODE_OUT_PP, GPIO_OSPEED_50MHZ, GPIO_PIN_5);
@@ -109,10 +151,17 @@ void fault_report(uint32_t *frame)
 __asm void HardFault_Handler(void)
 {
     IMPORT fault_report
+    IMPORT fault_emergency_stack
+    MRS     R2, MSP
+    MRS     R3, PSP
+    MOV     R1, LR
     TST     LR, #4
     ITE     EQ
-    MRSEQ   R0, MSP
-    MRSNE   R0, PSP
+    MOVEQ   R0, R2
+    MOVNE   R0, R3
+    LDR     R12, =fault_emergency_stack
+    ADD     R12, R12, #FAULT_STACK_BYTES
+    MSR     MSP, R12
     B       fault_report
 }
 

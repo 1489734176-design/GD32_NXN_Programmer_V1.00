@@ -371,7 +371,7 @@ def test_mode_per_burn(f):
         assert version == revision and a.valid and a.dual == dual, a
 
 
-PROBE_NO_REPLY, PROBE_PRESENT, PROBE_DEFERRED = range(3)
+PROBE_NO_REPLY, PROBE_PRESENT, PROBE_DEFERRED, PROBE_PEER_STARTING = range(4)
 
 
 class BoundaryScript(Firmware):
@@ -432,6 +432,16 @@ class ProbeScript(BoundaryScript):
         self.write("app_data", b"\x02\0" + b"firmware.bin".ljust(32, b"\0") + b"algo.bin\0")
         for name in self.BOUNDARIES:
             self.hook(name, observe=name in self.TIMING_OBSERVERS)
+        self.timed_start = 'g_start_tick' in self.symbols
+        if self.timed_start:
+            for name in ('ulTaskNotifyTake', 'vTaskDelayUntil', 'xTaskGenericNotify'):
+                self.hook(name)
+
+    def idle_wait(self, **kwargs):
+        if self.timed_start:
+            self.expect('ulTaskNotifyTake', 1, 200, **kwargs)
+        else:
+            self.expect('vTaskDelay', 200, **kwargs)
 
     def scan(self, tries, *, reply_at=None, waiter=None, request_at=1):
         def check_waiting_clear():
@@ -461,7 +471,7 @@ class ProbeScript(BoundaryScript):
                     action=lambda: self.write("g_swd_burn_waiting", b"\0\0"))
 
     def idle_scan(self, tries, **kwargs):
-        self.expect("vTaskDelay", 200)
+        self.idle_wait(reply=0)
         self.expect("custombulk_is_busy", reply=0)
         self.scan(tries, **kwargs)
 
@@ -470,15 +480,21 @@ class ProbeScript(BoundaryScript):
         self.expect("channel_burn", self.ch,
                     action=lambda: self.write(state, b"\x03"))  # UI_PROGRESS_SUCCESS
 
-    def run_probe(self, may_yield):
-        result = self.call_symbol("channel_probe", self.ch, may_yield)
+    def run_probe(self, may_yield, claim_start=0):
+        result = self.call_symbol("channel_probe", self.ch, may_yield, claim_start, self.SNAPSHOT)
         assert not self.steps, f"probe returned before {self.steps[0][0]}"
         return result
 
     def run_worker(self, final_delay=200):
         # Stop at a scheduled delay; do not add a test exit to firmware.
-        self.expect("vTaskDelay", final_delay, action=self.STOP_WORKER)
-        self.call_symbol("channel_worker", self.ch, stop=self.symbols["vTaskDelay"] & ~1,
+        stop = 'vTaskDelay'
+        if final_delay == 200:
+            self.idle_wait(action=self.STOP_WORKER)
+            if self.timed_start:
+                stop = 'ulTaskNotifyTake'
+        else:
+            self.expect(stop, final_delay, action=self.STOP_WORKER)
+        self.call_symbol("channel_worker", self.ch, stop=self.symbols[stop] & ~1,
                          budget=250_000)
         assert not self.steps, f"worker stopped before {self.steps[0][0]}"
 
@@ -498,6 +514,101 @@ def test_probe_policy(image, ch):
         f = ProbeScript(image, ch)
         f.scan(tries, **kwargs)
         assert f.run_probe(may_yield) == expected, (ch, label)
+
+
+def test_two_ready_sockets(image, first):
+    f = ProbeScript(image, first)
+    f.scan(1, reply_at=1)
+    assert f.run_probe(0, 1) == PROBE_PRESENT
+    # SWD is free. The peer must not start a power pulse during startup,
+    # even if the request comes from a post-burn removal scan.
+    f.ch ^= 1
+    for claim in (1, 0):
+        f.expect("xQueueGenericReceive", f.MUTEX, 0, U32_MASK, 0, reply=1)
+        f.expect("DAP_SelectChannel", f.ch)
+        f.expect("xQueueGenericSend", f.MUTEX, 0, 0, 0, reply=1)
+        assert f.run_probe(0, claim) == PROBE_PEER_STARTING
+
+
+def test_start_failure(image, ch):
+    for validate in (False, True):
+        f = ProbeScript(image, ch)
+        owner = f.symbols['g_start_owner']
+        f.idle_scan(1, reply_at=1)
+        f.scan(1 if validate else 50, reply_at=1 if validate else None)
+        if validate:
+            def early_failure():
+                assert bytes(f.uc.mem_read(owner, 1)) == bytes([ch + 1])
+                f.write('g_ui_state_b' if ch else 'g_ui_state', b'\x02')
+            f.expect('channel_burn', ch, action=early_failure)
+        f.run_worker(final_delay=1000 if validate else 200)
+        f.ch ^= 1
+        if f.timed_start:  # Neither a failed validation nor an early burn exit cancels the gap.
+            f.expect('xQueueGenericReceive', f.MUTEX, 0, U32_MASK, 0, reply=1)
+            f.expect('DAP_SelectChannel', f.ch)
+            f.expect('xQueueGenericSend', f.MUTEX, 0, 0, 0, reply=1)
+            assert f.run_probe(0, 1) == PROBE_PEER_STARTING
+            f.write('xTickCount', struct.pack('<I', 100))
+        f.scan(1, reply_at=1)
+        assert f.run_probe(0, 1) == PROBE_PRESENT
+
+
+def test_stagger_deadline(image, first):
+    f = ProbeScript(image, first)
+    # Wrap halfway through the window. Do not burn or complete a page.
+    start = U32_MASK - 48
+    def at(delta):
+        f.write('xTickCount', struct.pack('<I', (start + delta) & U32_MASK))
+    at(0)
+    f.scan(1, reply_at=1)
+    assert f.run_probe(0, 1) == PROBE_PRESENT
+    at(99)
+    f.ch ^= 1
+    for purpose in (1, 0):  # admission and removal, neither may pulse power
+        f.expect('xQueueGenericReceive', f.MUTEX, 0, U32_MASK, 0, reply=1)
+        f.expect('DAP_SelectChannel', f.ch)
+        f.expect('xQueueGenericSend', f.MUTEX, 0, 0, 0, reply=1)
+        assert f.run_probe(0, purpose) == PROBE_PEER_STARTING
+    at(100)
+    f.scan(1, reply_at=1)
+    assert f.run_probe(0, 1) == PROBE_PRESENT
+    # A delayed confirmation belongs to the already admitted first target.
+    f.ch ^= 1
+    f.scan(1, reply_at=1)
+    assert f.run_probe(0, 2) == PROBE_PRESENT
+
+
+def test_peer_wakeup(image, first, usb_busy=False):
+    f = ProbeScript(image, first)
+    peer = first ^ 1
+    handle = f.SNAPSHOT + 128
+    f.uc.mem_write(f.symbols['channel_task'] + 4 * peer, struct.pack('<I', handle))
+    start = U32_MASK - 48
+    def at(delta):
+        f.write('xTickCount', struct.pack('<I', (start + delta) & U32_MASK))
+    at(0)
+    f.scan(1, reply_at=1)
+    f.expect('xTaskGenericNotify', handle, 0, 2, 0, reply=1)  # unlock before waking peer
+    assert f.run_probe(0, 1) == PROBE_PRESENT
+    f.ch = peer
+    f.idle_wait(reply=1, action=lambda: at(37))
+    f.expect('custombulk_is_busy', reply=0)
+    f.expect('xQueueGenericReceive', f.MUTEX, 0, U32_MASK, 0, reply=1)
+    f.expect('DAP_SelectChannel', peer)
+    f.expect('xQueueGenericSend', f.MUTEX, 0, 0, 0, reply=1)
+    def wait_to_deadline():
+        addr, increment = (f.uc.reg_read(r) for r in f.arg_regs[:2])
+        assert struct.unpack('<I', f.uc.mem_read(addr, 4))[0] == start and increment == 100
+        at(100)
+    f.expect('vTaskDelayUntil', action=wait_to_deadline)
+    f.expect('custombulk_is_busy', reply=int(usb_busy))  # no second 200 ms sleep
+    if usb_busy:
+        f.run_worker()
+    else:
+        f.scan(1, reply_at=1)
+        f.scan(1, reply_at=1)
+        f.burn_succeeds()
+        f.run_worker(final_delay=500)
 
 
 def test_worker_deferral_limit(image, ch):
@@ -710,11 +821,18 @@ def main():
             print(f"PASS compiled {args.page_cadence} page cadence, lock exclusions and deadline checks on both channels")
     if not args.timing_only:
         for ch in (0, 1):
+            test_two_ready_sockets(image, ch)
+            test_start_failure(image, ch)
+            if 'g_start_tick' in image[1]:
+                test_stagger_deadline(image, ch)
+                test_peer_wakeup(image, ch)
+                test_peer_wakeup(image, ch, usb_busy=True)
             test_probe_policy(image, ch)
             test_worker_deferral_limit(image, ch)
             test_worker_validates_early_reply(image, ch)
             test_worker_insert_and_remove(image, ch)
         print("PASS compiled probe budget, peer-only deferral and unlock cleanup on both channels")
+        print("PASS simultaneous ready sockets exclude peer startup and removal power pulses, A or B first")
         print("PASS compiled worker deferral cap, validation, insertion and two-miss re-arm")
 
 

@@ -12,6 +12,7 @@
 #include "image_task.h"
 #include "sealed_asset.h"
 #include "bsp_lcd.h"
+#include "fault_diag.h"
 #include "semphr.h"
 
 
@@ -39,6 +40,21 @@ void led_task(void *pvParameters);
 #define KEY_TASK_PRIO		4	
 #define KEY_STK_SIZE 		64  
 TaskHandle_t KeyTask_Handler;
+static TaskHandle_t channel_task[2];
+
+/* Compare handles only: a damaged TCB must not be dereferenced in HardFault. */
+const char *app_fault_task(void)
+{
+    extern TaskHandle_t RunTask_Handler;
+    TaskHandle_t t = xTaskGetCurrentTaskHandle();
+    if(!t) return "TASK ?";
+    if(t == channel_task[0]) return "TASK chA";
+    if(t == channel_task[1]) return "TASK chB";
+    if(t == RunTask_Handler) return "TASK main";
+    if(t == KeyTask_Handler) return "TASK key";
+    if(t == LedTask_Handler) return "TASK LED";
+    return "TASK other";
+}
 /* 按固定周期扫描按键；上一事件尚未消费时保留它，避免长按事件被下一次扫描覆盖。 */
 void key_task(void *pvParameters);
 
@@ -964,6 +980,7 @@ static void show_boot_logo(void)
     }
     if(res != FR_OK || row < logo_h)
         UI_TextColor((LCD_WIDTH - 24U) / 2U, (LCD_HEIGHT - 16U) / 2U, "NXN", 16, 1, LCD_RED);
+    LCD_ShowString(8, LCD_HEIGHT - 20U, FAULT_BUILD_ID, LCD_WHITE, LCD_BLACK, 1);
     vTaskDelay(pdMS_TO_TICKS(1000));
 }
 
@@ -2608,20 +2625,42 @@ static void burn_active(uint8_t on)
     taskEXIT_CRITICAL();
 }
 
-enum { PROBE_TRIES = 50, PROBE_MAX_DEFERRALS = 3 };
-typedef enum { PROBE_NO_REPLY, PROBE_PRESENT, PROBE_DEFERRED } probe_result_t;
+enum { PROBE_TRIES = 50, PROBE_MAX_DEFERRALS = 3, START_GAP_MS = 100 };
+typedef enum { PROBE_NO_REPLY, PROBE_PRESENT, PROBE_DEFERRED, PROBE_PEER_STARTING } probe_result_t;
+typedef enum { PROBE_REMOVAL, PROBE_ADMISSION, PROBE_CONFIRM } probe_purpose_t;
+/* SWD mutex protects both fields. Even a failed confirmation keeps the minimum gap. */
+static uint8_t g_start_owner; /* 0 = free, 1 = A, 2 = B */
+static TickType_t g_start_tick;
 
-static probe_result_t channel_probe(uint8_t ch, uint8_t may_yield)
+static probe_result_t channel_probe(uint8_t ch, uint8_t may_yield, probe_purpose_t purpose,
+                                    TickType_t *peer_start)
 {
     probe_result_t result = PROBE_NO_REPLY;
     int i;
     swd_acquire(ch);
+    if(g_start_owner && (TickType_t)(xTaskGetTickCount() - g_start_tick) >= pdMS_TO_TICKS(START_GAP_MS))
+        g_start_owner = 0;
+    if(purpose != PROBE_CONFIRM && g_start_owner && g_start_owner != ch + 1U)
+    {
+        if(peer_start) *peer_start = g_start_tick;
+        swd_unlock();
+        return PROBE_PEER_STARTING;
+    }
     burn_time_probe_begin();
     swd_off();
     target_power(ch, 1);
     for(i = 0; i < PROBE_TRIES; i++)
     {
-        if(swd_init_debug()) { result = PROBE_PRESENT; break; }
+        if(swd_init_debug())
+        {
+            result = PROBE_PRESENT;
+            if(purpose == PROBE_ADMISSION)
+            {
+                g_start_tick = xTaskGetTickCount();
+                g_start_owner = ch + 1U;
+            }
+            break;
+        }
         if(may_yield && g_swd_burn_waiting[ch ^ 1U] && i + 1 < PROBE_TRIES)
         {
             result = PROBE_DEFERRED;
@@ -2633,6 +2672,8 @@ static probe_result_t channel_probe(uint8_t ch, uint8_t may_yield)
     target_power(ch, 0);
     burn_time_probe_end(ch, result == PROBE_PRESENT);
     swd_unlock();
+    if(purpose == PROBE_ADMISSION && result == PROBE_PRESENT && channel_task[ch ^ 1U])
+        xTaskNotifyGive(channel_task[ch ^ 1U]);
     return result;
 }
 
@@ -2922,11 +2963,14 @@ static void channel_worker(void *arg)
 {
     uint8_t ch = (uint8_t)(uintptr_t)arg;
     uint8_t yields_left = 0;
+    uint8_t retry_at_deadline = 0;
     for(;;)
     {
         uint8_t absent = 0;
         probe_result_t first;
-        vTaskDelay(pdMS_TO_TICKS(200));
+        TickType_t peer_start;
+        if(!retry_at_deadline && ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200))) yields_left = 0;
+        retry_at_deadline = 0;
         if(!g_channel_b_enable || app_data.mode != 2) { yields_left = 0; continue; }
         if(g_selection_dirty || g_selection_save_failed ||
            !app_data.bin_name[0] || !app_data.firmware_name[0])
@@ -2936,7 +2980,15 @@ static void channel_worker(void *arg)
             continue;
         }
         if(custombulk_is_busy()) continue;
-        first = channel_probe(ch, yields_left != 0U);
+        first = channel_probe(ch, yields_left != 0U, PROBE_ADMISSION, &peer_start);
+        if(first == PROBE_PEER_STARTING)
+        {
+            w_status(ch, UI_PROGRESS_IDLE, 0, "\xB5\xC8\xB4\xFD\xC6\xF4\xB6\xAF"); /* waiting to start */
+            vTaskDelayUntil(&peer_start, pdMS_TO_TICKS(START_GAP_MS));
+            retry_at_deadline = 1U;
+            yields_left = 0;
+            continue;
+        }
         if(first != PROBE_PRESENT)
         {
             /* A full miss allows brief deferrals, but slow targets still get a full power-on window. */
@@ -2946,7 +2998,8 @@ static void channel_worker(void *arg)
             continue;
         }
         yields_left = 0;
-        if(channel_probe(ch, 0) != PROBE_PRESENT)
+        w_status(ch, UI_PROGRESS_RUNNING, 0, "\xD5\xFD\xD4\xDA\xC1\xAC\xBD\xD3\xD0\xBE\xC6\xAC");
+        if(channel_probe(ch, 0, PROBE_CONFIRM, NULL) != PROBE_PRESENT)
         {
             w_status(ch, UI_PROGRESS_IDLE, 0,
                      "\xB5\xC8\xB4\xFD\xD0\xBE\xC6\xAC");
@@ -2957,7 +3010,7 @@ static void channel_worker(void *arg)
         vTaskDelay(pdMS_TO_TICKS((ch ? g_ui_state_b : g_ui_state) == UI_PROGRESS_SUCCESS ? AUTO_OK_MS : AUTO_FAIL_MS));
         while(g_channel_b_enable && absent < AUTO_ABSENT_CNT)
         {
-            absent = channel_probe(ch, 0) == PROBE_NO_REPLY ? (uint8_t)(absent + 1U) : 0U;
+            absent = channel_probe(ch, 0, PROBE_REMOVAL, NULL) == PROBE_NO_REPLY ? (uint8_t)(absent + 1U) : 0U;
             vTaskDelay(pdMS_TO_TICKS(200));
         }
         if(!g_channel_b_enable) continue;
@@ -2975,6 +3028,7 @@ void run_task(void *pvParameters)
 		uint8_t prepare_channel_b, prepare_image_id;
         uint32_t prepare_irq_mask; /* 短临界区保护导入确认与界面提交，禁止复位插入二者之间。 */
 
+		fault_diag_prepare();
 		pwr_init();
 		led_init();
 		buzzer_init();
@@ -3031,8 +3085,8 @@ void run_task(void *pvParameters)
 		g_swd_mutex = xSemaphoreCreateMutex();
 		g_quota_mutex = xSemaphoreCreateMutex();
 		g_fs_mutex = xSemaphoreCreateMutex();
-		xTaskCreate((TaskFunction_t)channel_worker, "chA", 768, (void*)(uintptr_t)0, 1, NULL);
-		xTaskCreate((TaskFunction_t)channel_worker, "chB", 768, (void*)(uintptr_t)1, 1, NULL);
+		xTaskCreate((TaskFunction_t)channel_worker, "chA", 768, (void*)(uintptr_t)0, 1, &channel_task[0]);
+		xTaskCreate((TaskFunction_t)channel_worker, "chB", 768, (void*)(uintptr_t)1, 1, &channel_task[1]);
 
 		while(1)
 		{
