@@ -2684,6 +2684,7 @@ static void channel_burn(uint8_t ch)
     uint8_t is_ext = 0, ok = 1;
     uint32_t opt_prog = 0, opt_addr = 0, opt_size = 0;
     uint32_t fw_size, bin_size = 0, i, j;
+    uint8_t conn;
     UINT n = 0;
     FRESULT fr;
     char failure[24] = "Burn failed";
@@ -2786,8 +2787,20 @@ static void channel_burn(uint8_t ch)
     vTaskDelay(pdMS_TO_TICKS(200));
     swd_lock(ch);
     target_power(ch, 1);
-    if(target_connect_halt() != 1U) { strcpy(failure, "CONNECT"); ok = 0U; }
-    else if(target_flash_init(algo, algo->flash_addr) != ERROR_SUCCESS) { strcpy(failure, "INIT"); ok = 0U; }
+    conn = swd_grab_halt_fast();
+    /* conn==2: the debug port answers but the core refuses to halt (the app may
+     * be in a low-power mode).  target_flash_init sets VC_CORERESET and issues a
+     * software reset through AIRCR, which still works with only SWDIO/SWCLK. */
+    if(conn == 0U) { strcpy(failure, "CONNECT"); ok = 0U; }
+    else if(target_flash_init(algo, algo->flash_addr) != ERROR_SUCCESS)
+    {
+        /* Keep the failing step and DHCSR snapshot on screen for diagnosis:
+         * step 0x20 = DAP re-init failed, 0x21/0x22 = AP write rejected,
+         * 0x23/0x25 = reset issued but the core did not halt. */
+        sprintf(failure, "I%u %02lX %08lX", (unsigned)conn,
+                (unsigned long)(g_diag_step & 0xFFU), (unsigned long)g_diag_hcsr);
+        ok = 0U;
+    }
     else
     {
         error_t err;

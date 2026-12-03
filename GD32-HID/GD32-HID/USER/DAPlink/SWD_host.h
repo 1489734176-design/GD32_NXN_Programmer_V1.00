@@ -65,6 +65,8 @@ uint8_t swd_can_retry_ram_write(uint8_t ack);
 void delaymS(uint32_t ms);
 /* 控制nRESET：asserted=1拉低（保持复位），0释放并补发软复位 */
 void swd_set_target_reset(uint8_t asserted);
+/* Fast power-up connect: no pacing, hammers C_HALT. */
+uint8_t swd_grab_halt_fast(void);
 /* 用硬件复位把目标切到state指定的状态。返回1=成功 */
 uint8_t swd_set_target_state_hw(TARGET_RESET_STATE state);
 /* 用软件复位（AIRCR.SYSRESETREQ）把目标切到state指定的状态。返回1=成功 */

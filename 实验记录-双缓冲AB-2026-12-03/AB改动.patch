@@ -1,0 +1,171 @@
+diff --git a/GD32-HID/GD32-HID/USER/APP/run.c b/GD32-HID/GD32-HID/USER/APP/run.c
+index 4484306..37c99b8 100644
+--- a/GD32-HID/GD32-HID/USER/APP/run.c
++++ b/GD32-HID/GD32-HID/USER/APP/run.c
+@@ -2661,7 +2661,11 @@ static probe_result_t channel_probe(uint8_t ch, uint8_t may_yield, probe_purpose
+             }
+             break;
+         }
+-        if(may_yield && g_swd_burn_waiting[ch ^ 1U] && i + 1 < PROBE_TRIES)
++        /* Defer whenever the other socket waits for SWD: it is burning, and
++         * holding the bus for the full 50-try window starves it.  The confirm
++         * probe stays on the fast path because it gates starting a burn. */
++        if((may_yield || (g_active_burns && purpose != PROBE_CONFIRM)) &&
++           g_swd_burn_waiting[ch ^ 1U] && i + 1 < PROBE_TRIES)
+         {
+             result = PROBE_DEFERRED;
+             break;
+@@ -2829,37 +2833,82 @@ static void channel_burn(uint8_t ch)
+         else
+         {
+             uint32_t page = algo->program_buffer_size;
++            uint32_t tbuf[2];
++            uint8_t db = 0U, pending = 0U, page_idx = 0U;
++            uint32_t pend_addr = 0;
+             if(page > 2048U) page = 2048U;
++            tbuf[0] = tbuf[1] = algo->program_buffer;
++            /* The 0230 has 4 KB SRAM and a 1 KB page: use the next 1 KB as a
++             * second buffer so the next page is staged over SWD while the
++             * target still programs the previous page. */
++            if(page == 1024U &&
++               !strcmp((const char *)app_data.firmware_name, "MM32SPIN0230-OPT_ext.bin"))
++            {
++                tbuf[1] = algo->program_buffer + page;
++                db = 1U;
++            }
+             bin_size = size_image_asset(&fd);
+             if(!bin_size || bin_size > algo->flash_size) { strcpy(failure, "BIN SIZE"); ok = 0U; }
+             w_status(ch, UI_PROGRESS_RUNNING, 15, "\xD5\xFD\xD4\xDA\xC9\xD5\xC2\xBC\xB9\xCC\xBC\xFE");
+             for(i = 0; i < bin_size && ok; )
+             {
+                 uint32_t addr = algo->flash_addr + i;
++                uint8_t bi = (uint8_t)(db ? (page_idx & 1U) : 0U);
+                 UINT want = (UINT)(bin_size - i > page ? page : bin_size - i);
+                 fr = wf_read(ch, BT_IO, &fd, buf + 2048, want, &n);
+                 if(fr != FR_OK || n != want) { sprintf(failure, "READ %u @%08lX", (unsigned)fr, (unsigned long)i); ok = 0U; break; }
+                 swd_lock(ch);
+                 burn_time_stage(ch, BT_LOAD);
+-                if(target_flash_program_prepare(algo, addr, buf + 2048, n) != n)
++                if(target_flash_program_prepare_at(algo, tbuf[bi], addr, buf + 2048, n) != n)
+                 {
+                     uint8_t ack = swd_last_ack();
+-                    if(!swd_can_retry_ram_write(ack) || target_flash_program_prepare(algo, addr, buf + 2048, n) != n)
++                    if(!swd_can_retry_ram_write(ack) ||
++                       target_flash_program_prepare_at(algo, tbuf[bi], addr, buf + 2048, n) != n)
+                     { sprintf(failure, "SRAM %02X @%08lX", (unsigned)ack, (unsigned long)addr); ok = 0U; }
+                 }
+-                burn_time_stage(ch, ok ? BT_PAGE : BT_OTHER);
+-                if(ok && !target_flash_program_start(algo, addr, n))
++                burn_time_stage(ch, BT_OTHER);
++                swd_unlock();
++                /* Double buffer: the page started last time kept programming
++                 * while this page's data was written into the other buffer. */
++                if(ok && pending)
++                {
++                    burn_time_stage(ch, BT_PAGE);
++                    if(!channel_wait_page(ch, pend_addr, failure)) ok = 0U;
++                    burn_time_stage(ch, BT_OTHER);
++                    pending = 0U;
++                }
++                if(!ok) break;
++                swd_lock(ch);
++                burn_time_stage(ch, BT_PAGE);
++                if(!target_flash_program_start_at(algo, tbuf[bi], addr, n))
+                 {
+                     burn_time_stage(ch, BT_OTHER);
+                     sprintf(failure, "START %02lX @%08lX", (unsigned long)g_diag_step, (unsigned long)addr); ok = 0U;
+                 }
+-                swd_unlock();
+-                if(ok && !channel_wait_page(ch, addr, failure)) ok = 0U;
++                else if(db)
++                {
++                    pending = 1U; pend_addr = addr;
++                }
+                 burn_time_stage(ch, BT_OTHER);
++                swd_unlock();
+                 if(!ok) break;
++                if(!db)
++                {
++                    burn_time_stage(ch, BT_PAGE);
++                    if(!channel_wait_page(ch, addr, failure)) { ok = 0U; break; }
++                    burn_time_stage(ch, BT_OTHER);
++                }
+                 i += n;
++                page_idx++;
+                 w_progress(ch, (uint8_t)(i * 100U / bin_size));
+             }
++            if(ok && pending)
++            {
++                burn_time_stage(ch, BT_PAGE);
++                if(!channel_wait_page(ch, pend_addr, failure)) ok = 0U;
++                burn_time_stage(ch, BT_OTHER);
++                if(ok) w_progress(ch, 100U);
++            }
+             wf_close(ch, BT_IO, &fd);
+         }
+     }
+@@ -2995,6 +3044,8 @@ static void channel_worker(void *arg)
+             yields_left = first == PROBE_DEFERRED ? (uint8_t)(yields_left - 1U) : PROBE_MAX_DEFERRALS;
+             w_status(ch, UI_PROGRESS_IDLE, 0,
+                      "\xB5\xC8\xB4\xFD\xD0\xBE\xC6\xAC");
++            /* Do not spin while the peer is burning: one bail-out per 200 ms. */
++            if(first == PROBE_DEFERRED) vTaskDelay(pdMS_TO_TICKS(200));
+             continue;
+         }
+         yields_left = 0;
+diff --git a/GD32-HID/GD32-HID/USER/DAPlink/SWD_flash.c b/GD32-HID/GD32-HID/USER/DAPlink/SWD_flash.c
+index 1d56f6a..efd4e40 100644
+--- a/GD32-HID/GD32-HID/USER/DAPlink/SWD_flash.c
++++ b/GD32-HID/GD32-HID/USER/DAPlink/SWD_flash.c
+@@ -129,17 +129,32 @@ error_t target_flash_program_page(program_target_t *algo, uint32_t addr, const u
+  * 返回 - ERROR_SUCCESS=成功，ERROR_ERASE_SECTOR=算法返回非0 */
+ /* Dual-channel interleaved programming helpers. */
+ uint32_t target_flash_program_prepare(program_target_t *algo, uint32_t addr, const uint8_t *buf, uint32_t size)
++{
++    return target_flash_program_prepare_at(algo, algo->program_buffer, addr, buf, size);
++}
++
++/* Stage one page into an explicit target RAM buffer.  Double buffering uses a
++ * second buffer so the next page can be written while the target still runs
++ * ProgramPage for the previous one. */
++uint32_t target_flash_program_prepare_at(program_target_t *algo, uint32_t buffer,
++                                         uint32_t addr, const uint8_t *buf, uint32_t size)
+ {
+     uint32_t write_size = size > algo->program_buffer_size ? algo->program_buffer_size : size;
+     (void)addr;
+-    if(!swd_write_memory(algo->program_buffer, (uint8_t *)buf, write_size)) return 0;
++    if(!swd_write_memory(buffer, (uint8_t *)buf, write_size)) return 0;
+     return write_size;
+ }
+ 
+ uint8_t target_flash_program_start(program_target_t *algo, uint32_t addr, uint32_t size)
++{
++    return target_flash_program_start_at(algo, algo->program_buffer, addr, size);
++}
++
++uint8_t target_flash_program_start_at(program_target_t *algo, uint32_t buffer,
++                                      uint32_t addr, uint32_t size)
+ {
+     return swd_flash_syscall_start(&algo->sys_call_s, algo->program_page, addr,
+-                                   size, algo->program_buffer, 0);
++                                   size, buffer, 0);
+ }
+ 
+ uint8_t target_flash_program_wait(program_target_t *algo, uint32_t *r0)
+diff --git a/GD32-HID/GD32-HID/USER/DAPlink/SWD_flash.h b/GD32-HID/GD32-HID/USER/DAPlink/SWD_flash.h
+index 6a2a40f..c1e1f9e 100644
+--- a/GD32-HID/GD32-HID/USER/DAPlink/SWD_flash.h
++++ b/GD32-HID/GD32-HID/USER/DAPlink/SWD_flash.h
+@@ -23,6 +23,12 @@ error_t target_flash_uninit(program_target_t *algo);
+ error_t target_flash_program_page(program_target_t *algo, uint32_t addr, const uint8_t *buf, uint32_t size);
+ uint32_t target_flash_program_prepare(program_target_t *algo, uint32_t addr, const uint8_t *buf, uint32_t size);
+ uint8_t target_flash_program_start(program_target_t *algo, uint32_t addr, uint32_t size);
++/* Same as above, but stage/run against an explicit target RAM buffer so the
++ * next page can be filled while the previous page is still programming. */
++uint32_t target_flash_program_prepare_at(program_target_t *algo, uint32_t buffer,
++                                         uint32_t addr, const uint8_t *buf, uint32_t size);
++uint8_t target_flash_program_start_at(program_target_t *algo, uint32_t buffer,
++                                      uint32_t addr, uint32_t size);
+ uint8_t target_flash_program_wait(program_target_t *algo, uint32_t *r0);
+ /* 擦除目标Flash的一个扇区。
+  * algo - Flash算法描述（erase_sector入口）

@@ -1,0 +1,135 @@
+diff --git a/GD32-HID/GD32-HID/USER/APP/run.c b/GD32-HID/GD32-HID/USER/APP/run.c
+index 4484306..3baf639 100644
+--- a/GD32-HID/GD32-HID/USER/APP/run.c
++++ b/GD32-HID/GD32-HID/USER/APP/run.c
+@@ -2781,14 +2781,23 @@ static void channel_burn(uint8_t ch)
+     burn_time_stage(ch, BT_CONNECT);
+     swd_lock(ch);
+     swd_off();
++    swd_hold_target_reset();          /* keep nRESET low across the power cycle */
+     target_power(ch, 0);
+     swd_unlock();
+     vTaskDelay(pdMS_TO_TICKS(200));
+     swd_lock(ch);
+     target_power(ch, 1);
+-    if(target_connect_halt() != 1U) { strcpy(failure, "CONNECT"); ok = 0U; }
+-    else if(target_flash_init(algo, algo->flash_addr) != ERROR_SUCCESS) { strcpy(failure, "INIT"); ok = 0U; }
+-    else
++    delaymS(5);                       /* rail settles while the core is held in reset */
++    if(swd_connect_halt_under_reset() != 1U)
++    {
++        /* Fallback: release reset and use the normal power-on race. */
++        swd_set_target_reset(0);
++        delaymS(2);
++        if(target_connect_halt() != 1U) { strcpy(failure, "CONNECT"); ok = 0U; }
++    }
++    if(ok && target_flash_init(algo, algo->flash_addr) != ERROR_SUCCESS)
++    { strcpy(failure, "INIT"); ok = 0U; }
++    else if(ok)
+     {
+         error_t err;
+         burn_time_stage(ch, BT_OTHER);
+diff --git a/GD32-HID/GD32-HID/USER/DAPlink/DAP_config.h b/GD32-HID/GD32-HID/USER/DAPlink/DAP_config.h
+index 9e0a16a..f400795 100644
+--- a/GD32-HID/GD32-HID/USER/DAPlink/DAP_config.h
++++ b/GD32-HID/GD32-HID/USER/DAPlink/DAP_config.h
+@@ -280,11 +280,15 @@ Configures the DAP Hardware I/O pins for Serial Wire Debug (SWD) mode:
+  - SWCLK, SWDIO, nRESET to output mode and set to default high level.
+  - TDI, TDO, nTRST to HighZ mode (pins are unused in SWD mode).
+ */
++/* 1 = do not drive nRESET high in PORT_SWD_SETUP (connect under reset). */
++extern volatile uint8_t g_swd_hold_reset;
++
+ __STATIC_INLINE void PORT_SWD_SETUP (void) {
+ 
+ 	GPIO_BOP(JTAG_TCK_GPIO_Port) = (uint32_t)JTAG_TCK_Pin;
+ 	GPIO_BOP(JTAG_TMS_GPIO_Port) = (uint32_t)JTAG_TMS_Pin;
+-	GPIO_BOP(JTAG_nRESET_GPIO_Port) = (uint32_t)JTAG_nRESET_Pin;
++	if (!g_swd_hold_reset)
++		GPIO_BOP(JTAG_nRESET_GPIO_Port) = (uint32_t)JTAG_nRESET_Pin;
+ 	
+ 	gpio_init(JTAG_TMS_GPIO_Port, GPIO_MODE_OUT_PP, GPIO_OSPEED_2MHZ, JTAG_TMS_Pin);
+ 	gpio_init(JTAG_TCK_GPIO_Port, GPIO_MODE_OUT_PP, GPIO_OSPEED_2MHZ, JTAG_TCK_Pin);
+diff --git a/GD32-HID/GD32-HID/USER/DAPlink/SWD_host.c b/GD32-HID/GD32-HID/USER/DAPlink/SWD_host.c
+index d53e0f2..98c064e 100644
+--- a/GD32-HID/GD32-HID/USER/DAPlink/SWD_host.c
++++ b/GD32-HID/GD32-HID/USER/DAPlink/SWD_host.c
+@@ -10,6 +10,9 @@
+ 
+ extern uint32_t Flash_Page_Size;
+ 
++/* 1 = keep nRESET asserted while PORT_SWD_SETUP runs (connect under reset). */
++volatile uint8_t g_swd_hold_reset = 0;
++
+ #define NVIC_Addr (0xe000e000)
+ #define DBG_Addr (0xe000edf0)
+ 
+@@ -1200,6 +1203,53 @@ void swd_set_target_reset(uint8_t asserted)
+ 	}
+ }
+ 
++/* Assert nRESET and configure only that pin as an output, leaving SWCLK/SWDIO
++ * floating.  Call before powering the target so it boots held in reset. */
++void swd_hold_target_reset(void)
++{
++	PIN_nRESET_OUT(0);
++	gpio_init(JTAG_nRESET_GPIO_Port, GPIO_MODE_OUT_OD, GPIO_OSPEED_2MHZ, JTAG_nRESET_Pin);
++}
++
++/* Connect to the target while nRESET stays asserted, arm the reset-vector catch
++ * and release nRESET so the core stops before any application code runs.
++ * The caller must have asserted nRESET and powered the target already.
++ * Return - 1 = core halted at the reset vector, 0 = failed */
++uint8_t swd_connect_halt_under_reset(void)
++{
++	uint32_t val = 0;
++	int i;
++
++	g_swd_hold_reset = 1;
++	if (!swd_init_debug())
++	{
++		g_swd_hold_reset = 0;
++		return 0;
++	}
++	if (!swd_write_word(DBG_EMCR, VC_CORERESET))
++	{
++		g_swd_hold_reset = 0;
++		return 0;
++	}
++	if (!swd_write_word(DBG_HCSR, DBGKEY | C_DEBUGEN | C_HALT))
++	{
++		g_swd_hold_reset = 0;
++		return 0;
++	}
++	g_swd_hold_reset = 0;
++	PIN_nRESET_OUT(1);              /* release nRESET: core halts at reset vector */
++
++	for (i = 0; i < 200; i++)
++	{
++		if (swd_read_word(DBG_HCSR, &val) && (val & S_HALT))
++		{
++			return 1;
++		}
++		delaymS(1);
++	}
++	return 0;
++}
++
+ /* 用硬件nRESET引脚把目标切到指定状态（复位保持/复位后运行/复位后编程/调试/暂停/运行）。
+  * 关键点：进入RESET_PROGRAM时先使能调试并立刻暂停内核，否则目标程序会在
+  * 下面的20ms复位延时里重映射PA13/PA14或进入低功耗，把SWD链路切断。
+diff --git a/GD32-HID/GD32-HID/USER/DAPlink/SWD_host.h b/GD32-HID/GD32-HID/USER/DAPlink/SWD_host.h
+index 8bb50e5..882fc72 100644
+--- a/GD32-HID/GD32-HID/USER/DAPlink/SWD_host.h
++++ b/GD32-HID/GD32-HID/USER/DAPlink/SWD_host.h
+@@ -65,6 +65,10 @@ uint8_t swd_can_retry_ram_write(uint8_t ack);
+ void delaymS(uint32_t ms);
+ /* 控制nRESET：asserted=1拉低（保持复位），0释放并补发软复位 */
+ void swd_set_target_reset(uint8_t asserted);
++/* Hold nRESET low before powering the target (SWD pins stay floating). */
++void swd_hold_target_reset(void);
++/* Connect with nRESET held, halt at the reset vector, then release nRESET. */
++uint8_t swd_connect_halt_under_reset(void);
+ /* 用硬件复位把目标切到state指定的状态。返回1=成功 */
+ uint8_t swd_set_target_state_hw(TARGET_RESET_STATE state);
+ /* 用软件复位（AIRCR.SYSRESETREQ）把目标切到state指定的状态。返回1=成功 */

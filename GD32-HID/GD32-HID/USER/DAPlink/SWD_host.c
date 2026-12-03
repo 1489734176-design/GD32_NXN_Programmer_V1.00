@@ -1200,6 +1200,43 @@ void swd_set_target_reset(uint8_t asserted)
 	}
 }
 
+/* Grab the core as fast as possible after power-up.  The application can drop
+ * the SWD port a few hundred microseconds after reset, so retry without the
+ * 1 ms pacing and, once the DAP answers, keep requesting C_HALT and the reset
+ * vector catch without re-initialising the link.
+ * Return - 1 = core halted, 2 = DAP answered but the core refused, 0 = no DAP */
+uint8_t swd_grab_halt_fast(void)
+{
+	const uint32_t limit = (SystemCoreClock / 1000U) * 50U;
+	const uint32_t start = DWT->CYCCNT;
+	uint8_t seen = 0;
+
+	while ((uint32_t)(DWT->CYCCNT - start) < limit)
+	{
+		int k;
+		uint32_t val;
+		if (!swd_init_debug()) continue;
+		seen = 1;
+		swd_write_word(DBG_EMCR, VC_CORERESET);
+		for (k = 0; k < 64; k++)
+		{
+			int n;
+			/* Eight halt requests per status read: the SWD port may be gone
+			 * within microseconds once the application starts. */
+			for (n = 0; n < 8; n++)
+			{
+				if (!swd_write_word(DBG_HCSR, DBGKEY | C_DEBUGEN | C_HALT)) break;
+			}
+			if (swd_last_ack() != DAP_TRANSFER_OK) break;
+			if (swd_read_word(DBG_HCSR, &val) && (val & S_HALT)) return 1;
+			if (swd_last_ack() != DAP_TRANSFER_OK) break;
+		}
+		if (swd_last_ack() != DAP_TRANSFER_OK) continue;
+		return 2;
+	}
+	return seen ? 2 : 0;
+}
+
 /* 用硬件nRESET引脚把目标切到指定状态（复位保持/复位后运行/复位后编程/调试/暂停/运行）。
  * 关键点：进入RESET_PROGRAM时先使能调试并立刻暂停内核，否则目标程序会在
  * 下面的20ms复位延时里重映射PA13/PA14或进入低功耗，把SWD链路切断。
