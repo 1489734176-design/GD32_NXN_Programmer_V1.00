@@ -23,6 +23,7 @@ FILINFO FileInfo;
 DIR DirInfo;
 app_TypeDef app_data;
 volatile uint8_t g_programming_active; /* 只在实际烧录调用期间为1，手动结果页仍可USB通信。 */
+static volatile uint16_t g_manual_burn_seq; /* SW3 short press: one manual burn cycle */
 
 /* 在线仿真专用部分：宏为0时不编译；离线SWD/OPT及WinUSB传输继续保留。 */
 #if DAP_ONLINE_ENABLE
@@ -430,6 +431,42 @@ static void show_counts(void)
     show_quota(228);
 }
 
+static uint8_t g_image_rdp; /* 1 = current image has read protection enabled */
+static volatile uint8_t g_image_rdp_dirty; /* refresh after an import completes */
+
+/* Read the first OPT half-word from the file the burn will use:
+ * 0xA5 means read protection disabled, any other value means enabled. */
+static uint8_t opt_file_rdp_on(const char *bin)
+{
+    char opt[40], full[80];
+    const char *dot;
+    FIL fd;
+    uint8_t head[2];
+    UINT br = 0;
+    if(!bin || !bin[0]) return 0;
+    dot = strrchr(bin, '.');
+    if(dot && (dot - bin) < (int)(sizeof(opt) - 9))
+    {
+        uint32_t prefix = (uint32_t)(dot - bin);
+        memcpy(opt, bin, prefix);
+        opt[prefix] = 0;
+        strcat(opt, "_opt.bin");
+    }
+    else strcpy(opt, "default_opt.bin");
+    sprintf(full, "0:/download/bin/%s", opt);
+    if(f_open(&fd, full, FA_READ) != FR_OK) return 0;
+    if(f_read(&fd, head, 2, &br) != FR_OK || br != 2) { f_close(&fd); return 0; }
+    f_close(&fd);
+    return (uint8_t)(head[0] != 0xA5U);
+}
+
+static void refresh_image_rdp(void)
+{
+    g_image_rdp = app_data.opt_enable ?
+                  opt_file_rdp_on((const char *)app_data.bin_name) : 0U;
+}
+
+
 /* 主界面镜像号：有效时显示 000-099，加密镜像追加 *；无表/无当前显示 ---。 */
 static void show_image_fields(void)
 {
@@ -442,7 +479,7 @@ static void show_image_fields(void)
     if(id < IMAGE_SLOTS && rec)
     {
         memcpy(desc, rec->desc, sizeof(rec->desc));
-        if(rec->flags & IMAGE_REC_FLAG_OPT) sprintf(text, "%03u*", (unsigned)id);
+        if(g_image_rdp) sprintf(text, "%03u*", (unsigned)id);
         else sprintf(text, "%03u", (unsigned)id);
     }
     else strcpy(text, "---");
@@ -602,6 +639,7 @@ static void apply_prepare_download(const uint8_t *algorithm_name,
             sizeof(app_data.bin_name) - 1);
     app_data.bin_name[sizeof(app_data.bin_name) - 1] = '\0';
     /* 仅在设备回读校验并确认导入后提交校验值；算法/OPT不计入SUM32。 */
+    g_image_rdp_dirty = 1U;
     g_program_checksum = custombulk_prepared_checksum();
     g_program_checksum_valid = 1;
     if(image_id == IMAGE_ID_NONE) image_store_clear_current_ram();
@@ -820,6 +858,7 @@ static uint8_t restore_selection_object(const program_selection_t *sel)
     memcpy(app_data.firmware_name, sel->algorithm_name, sizeof(app_data.firmware_name));
     memcpy(app_data.bin_name, sel->program_name, sizeof(app_data.bin_name));
     app_data.opt_enable = sel->opt_enabled;
+    refresh_image_rdp();
     g_program_checksum = sel->checksum;
     g_program_checksum_valid = sel->checksum_valid;
     mark_selection_dirty();
@@ -853,6 +892,7 @@ uint8_t image_apply(uint8_t id)
         app_data.bin_name[0] = 0;
         app_data.firmware_name[0] = 0;
         app_data.opt_enable = 0;
+        g_image_rdp = 0U;
         g_program_checksum = 0;
         g_program_checksum_valid = 0;
         mark_selection_dirty();
@@ -895,6 +935,7 @@ uint8_t image_apply(uint8_t id)
     }
     use_image_channel(&rec);
     load_image_display_name(&rec);
+    refresh_image_rdp();
     reset_feedback(); g_ui_ready = 0; oled.Refresh_flag = 1;
     return IMG_OK;
 }
@@ -1036,6 +1077,7 @@ void start_page(void)
             }
         }
     }
+    refresh_image_rdp();
     app_data.mode = 2; app_data.head = 2; g_ui_ready = 0;
     reset_feedback();
     if(ret != FR_OK) { g_ui_state = UI_PROGRESS_FAILED; strcpy(g_last_status, "\xCE\xC4\xBC\xFE\xCF\xB5\xCD\xB3\xD2\xEC\xB3\xA3"); }
@@ -1185,7 +1227,13 @@ void mode2(void)
                 else
                 {
                     g_burn_done = 0;
-                    if(g_channel_b_enable) { key_val.mesg = 0; return; }
+                    if(g_channel_b_enable)
+                    {
+                        /* SW3 (middle key) short press: run one burn cycle on
+                         * the channel workers; ignored while burning. */
+                        if(!g_programming_active) g_manual_burn_seq++;
+                        key_val.mesg = 0; return;
+                    }
                     if(g_auto_en) auto_start_burn();
                     else
                     {
@@ -2977,6 +3025,7 @@ static void channel_worker(void *arg)
     uint8_t ch = (uint8_t)(uintptr_t)arg;
     uint8_t yields_left = 0;
     uint8_t retry_at_deadline = 0;
+    uint16_t seen_manual = 0;
     for(;;)
     {
         uint8_t absent = 0;
@@ -2993,10 +3042,12 @@ static void channel_worker(void *arg)
             continue;
         }
         if(custombulk_is_busy()) continue;
+        if(g_manual_burn_seq != seen_manual) seen_manual = g_manual_burn_seq;
         first = channel_probe(ch, yields_left != 0U, PROBE_ADMISSION, &peer_start);
         if(first == PROBE_PEER_STARTING)
         {
-            w_status(ch, UI_PROGRESS_IDLE, 0, "\xB5\xC8\xB4\xFD\xC6\xF4\xB6\xAF"); /* waiting to start */
+            /* Keep the current status: the brief "waiting to start" flash
+             * looked like a glitch; this channel keeps "waiting for chip". */
             vTaskDelayUntil(&peer_start, pdMS_TO_TICKS(START_GAP_MS));
             retry_at_deadline = 1U;
             yields_left = 0;
@@ -3023,6 +3074,7 @@ static void channel_worker(void *arg)
         vTaskDelay(pdMS_TO_TICKS((ch ? g_ui_state_b : g_ui_state) == UI_PROGRESS_SUCCESS ? AUTO_OK_MS : AUTO_FAIL_MS));
         while(g_channel_b_enable && absent < AUTO_ABSENT_CNT)
         {
+            if(g_manual_burn_seq != seen_manual) break; /* SW3: one more cycle */
             absent = channel_probe(ch, 0, PROBE_REMOVAL, NULL) == PROBE_NO_REPLY ? (uint8_t)(absent + 1U) : 0U;
             vTaskDelay(pdMS_TO_TICKS(200));
         }
@@ -3134,6 +3186,7 @@ void run_task(void *pvParameters)
 				                       prepare_opt, prepare_channel_b, prepare_image_id);
 			}
             __set_PRIMASK(prepare_irq_mask);
+            if(g_image_rdp_dirty) { g_image_rdp_dirty = 0U; refresh_image_rdp(); }
             save_program_selection(); /* 已恢复中断且USB空闲时才持久化，先于自动烧录。 */
             fs_unlock();
 //			vTaskDelay(1000);
