@@ -132,6 +132,15 @@ class ActionWorker(QThread):
             self.finished.emit(False, str(e))
 
 
+def _note_for_text(text):
+    """Build the 16x16 note bank and the ASCII record description."""
+    if not text:
+        return b"", ""
+    from note_font import ascii_fallback, build_note
+    bank, _, _, _ = build_note(text)
+    return bank, ascii_fallback(text)
+
+
 class ImportWorker(QThread):
     """上传程序与可选OPT，重新加载本次次数设置后提交离线烧录准备。"""
     progress = pyqtSignal(str, int, int)  # step_name, current, total
@@ -139,9 +148,10 @@ class ImportWorker(QThread):
     finished = pyqtSignal(bool, str)
 
     def __init__(self, device, program_path, algorithm_name, opt_path=None, quota_setting=None, channel_b=False,
-                 image_target=None, *, program_name=None):
+                 image_target=None, *, program_name=None, note_data=None):
         super().__init__()
         self.image_target = image_target
+        self.note_data = note_data
         self.device = device
         self.program_path = program_path
         self.program_name = program_name or os.path.basename(program_path)
@@ -169,6 +179,21 @@ class ImportWorker(QThread):
         prefix = stem.replace(".", "_")[:13].strip(" _-") or "fw"
         return f"{prefix}_{digest}.bin"
 
+    def _push_note(self):
+        """Write or remove the slot's note before STAGE_IMAGE locks the paths."""
+        path = f"0:/download/note/{self.image_target.slot:03d}.bin"
+        if self.note_data:
+            try:
+                self.device.mkdir("0:/download/note/")
+            except Exception:
+                pass
+            self.log.emit("Uploading note")
+            written = self.device.push_bytes(path, self.note_data)
+            if written != len(self.note_data):
+                raise RuntimeError("备注上传不完整")
+        elif self.device.file_size(path) is not None:
+            self.device.rm(path)
+
     # 后台导入固件、算法和可选OPT文件，确认准备完成后设备转入离线烧录。
     def run(self):
         self.checksum = None  # 每次导入开始清除此前结果，失败不能沿用旧校验值。
@@ -185,6 +210,8 @@ class ImportWorker(QThread):
             self.device.ensure_connection()
             self.device.get_burn_quota()
             if self.image_target is not None:
+                # The note lives outside 0:/download/bin/, which STAGE_IMAGE locks.
+                self._push_note()
                 # 旧固件拒绝 0x16 时不写文件、不改次数，也不发会清空原选择的取消指令。
                 self._stage()
                 session_started = True
@@ -475,8 +502,10 @@ class DAPLinkManager(QMainWindow):
         image_row.addWidget(QLabel("烧录说明："))
         self.edit_image_desc = QLineEdit()
         self.edit_image_desc.setAccessibleName("烧录说明")
-        self.edit_image_desc.setMaxLength(23)
-        self.edit_image_desc.setPlaceholderText("选填，最多 23 个 ASCII 字符（英文、数字或符号）")
+        self.edit_image_desc.setMaxLength(33)
+        self.edit_image_desc.setPlaceholderText("选填，中文说明（≤16 个汉字或等宽字符）")
+        self.edit_image_desc.setToolTip("写入烧录器主界面的说明行；每条镜像最多 16 个不同汉字，"
+                                        "镜像表里保存 ASCII 简写。")
         image_row.addWidget(self.edit_image_desc, 1)
         chip_bar.addLayout(image_row, 3, 1, 1, 3)
         chip_opt_layout.addLayout(chip_bar)
@@ -1325,10 +1354,12 @@ class DAPLinkManager(QMainWindow):
         self._update_toolbar_state()
 
     def _build_remote_image(self, slot):
+        note, desc = _note_for_text(self.edit_image_desc.text().strip())
         return self.loaded_program.as_remote_image(
-            slot, self.current_model, self.edit_image_desc.text(), self.chk_channel_b.isChecked(),
+            slot, self.current_model, desc, self.chk_channel_b.isChecked(),
             self.chk_quota.isChecked(), self.spin_quota.value(),
-            bytes(self._build_opt_bytes()) if self.chk_opt.isChecked() else None)
+            bytes(self._build_opt_bytes()) if self.chk_opt.isChecked() else None,
+            note=note or None)
 
     def _on_inject_program(self):
         loaded = self.loaded_program
@@ -1337,12 +1368,14 @@ class DAPLinkManager(QMainWindow):
         algorithm_name = self.opt_config.get_algorithm(self.current_model)
         slot = self.cmb_image.currentData()
         image_target = None
+        note_data = b""
         scratch = None
         try:
             if not self._valid_name(algorithm_name, require_bin=True):
                 raise ValueError("所选芯片的算法配置无效。")
             if slot is not None:
-                image_target = ImageTarget(slot, self.current_model, self.edit_image_desc.text())
+                note_data, record_desc = _note_for_text(self.edit_image_desc.text().strip())
+                image_target = ImageTarget(slot, self.current_model, record_desc)
                 image_target.stage_request(algorithm_name)
                 if not 0 < len(loaded.data) <= IMAGE_FW_MAX:
                     raise ValueError(f"镜像程序应为 1–{IMAGE_FW_MAX} 字节。")
@@ -1357,7 +1390,7 @@ class DAPLinkManager(QMainWindow):
             worker = ImportWorker(self.device, program_path, algorithm_name, opt_path,
                                   quota_setting=(self.chk_quota.isChecked(), self.spin_quota.value()),
                                   channel_b=self.chk_channel_b.isChecked(), image_target=image_target,
-                                  program_name=loaded.name)
+                                  program_name=loaded.name, note_data=note_data)
             if image_target is None and not self._valid_name(worker.program_name, require_bin=True):
                 raise ValueError("普通注入的程序名需为 1–31 个 ASCII 字符的 .bin。")
         except Exception as exc:

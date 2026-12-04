@@ -10,7 +10,7 @@ from image_tool import (
     sum32, unpack_record,
 )
 from sealed_image import SEALED_SUITE, sealed_size
-from remote_image import RemoteImage, validate_filename, validate_summary
+from remote_image import NOTE_MAX_BYTES, RemoteImage, note_payload, validate_filename, validate_summary
 
 
 DOWNLOAD = "0:/download/"
@@ -152,8 +152,18 @@ def export_image(device, slot, *, quota_setting=None):
     if _image_info(device, slot) != info or _record(device, slot) != raw:
         raise RuntimeError("读取期间镜像表已更改，请重试")
     channel = bool(rec["flags"] & CHANNEL_B) if rec["flags"] & CHANNEL_SET else None
+    note = None
+    note_path = f"{DOWNLOAD}note/{slot:03d}.bin"
+    try:
+        note_size = device.file_size(note_path)
+        if note_size is not None and 4 <= note_size <= NOTE_MAX_BYTES:
+            data = _read(device, note_path, NOTE_MAX_BYTES)
+            if data[:4] == b"NXNF":
+                note = data
+    except Exception:
+        note = None
     return RemoteImage(slot, rec["chip"], rec["desc"], program_name, rec["algo"], channel,
-                       enabled, remaining, program, algo, opt)
+                       enabled, remaining, program, algo, opt, note=note)
 
 
 @dataclass(frozen=True)
@@ -437,6 +447,19 @@ def install_image(device, slot, image, *, sealed_info=None):
                 _push(device, file.path, data)
                 if _read(device, file.path, file.size) != data:
                     raise RuntimeError(f"设备文件回读校验失败：{file.path}")
+        note = summary.get("note")
+        note_path = f"{DOWNLOAD}note/{slot:03d}.bin"
+        if note:
+            data = note_payload(note)
+            try:
+                device.mkdir(DOWNLOAD + "note/")
+            except Exception:
+                pass
+            _push(device, note_path, data)
+            if _read(device, note_path, len(data)) != data:
+                raise RuntimeError("设备备注回读校验失败")
+        elif device.file_size(note_path) is not None:
+            device.rm(note_path)
         device.set_burn_quota(*balance, name)
         seq = _commit(device, info["seq"], slot, records)
     except Exception as error:

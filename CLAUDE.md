@@ -96,3 +96,22 @@ There is no automated test suite; verification is done by flashing real hardware
 - Chinese-comment source files (`run.c`, `font.h`) are **GBK-encoded** — Keil expects GBK; saving as UTF-8 corrupts existing comments. `tools/gbk_edit.py` does safe GBK find/replace on such files.
 - Target channel A SWD pin mapping (GD32F103RCT6 board) is `SWCLK=PA15 SWDIO=PC10 nRESET=PC12` in `USER/DAPlink/DAP_config.h`; channel B pins (`PB15/PC6/PC8`) are defined but not implemented yet.
 - The flashing flow races to grab SWD before the target firmware can disable the debug port (retry loop in `run.c` `mode2()`), and `EraseChip` writes RDP key `0x5AA5` to *un*-protect before mass-erasing a previously encrypted chip.
+
+
+## Chinese 烧录说明 (per-image note glyphs)
+
+- The main-screen description line shows a per-slot Chinese note from
+  `0:/download/note/<slot>.bin` (594 bytes: `NXNF` header, GBK text up to 33
+  bytes, up to 16 unique 16x16 glyphs, CRC32). Without a valid file the line
+  falls back to the record's ASCII `desc`.
+- Glyphs use the same method as `USER/BSP/ui_chinese_font.h`: SimSun
+  (`C:/Windows/Fonts/simsun.ttc`) 16 px, Pillow 1-bit mode, drawn at (0,0);
+  `im.tobytes()` is row-major, 2 bytes per row, MSB left. Generate with
+  `tools/note_font.py` (requires `pillow`).
+- Device: `run.c` `note_load_current()` loads the current slot's note into RAM
+  and registers it through `UI_SetDynamicGlyphs()`; `bsp_oled.c`
+  `find_chinese()` checks the built-in table first, then the dynamic one.
+- Host: local import/inject generates the note and pushes it before PREPARE
+  (`ImportWorker`); publishing puts the base64 note into the remote-image
+  summary as the optional `note` field; pulling saves it as a plain file.
+  The image record's `desc` stays ASCII (`CN NOTE` when the note has no ASCII).

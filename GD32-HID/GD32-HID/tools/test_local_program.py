@@ -113,7 +113,7 @@ class LocalProgramTests(unittest.TestCase):
                 ("MM32G0001A", "MM32G001-OPT_ext.bin",
                  "e57044eef0df86f37b894929260e94e0b990f1f0ff8e9664b11da109a3201012"),
                 ("MM32SPIN0230", "MM32SPIN0230-OPT_ext.bin",
-                 "d5f480439b4cf26c382ef92fd07fa48fe72317d8ddd84eaccbee4052c2043359")):
+                 "b64983398d8b2be78aef7254c7d9989b6eb810d399b266b3505d4414dd586160")):
             with self.subTest(model=model):
                 image = loaded.as_remote_image(7, model, "line A", True, True, 99, options)
                 self.assertEqual((image.slot, image.chip, image.desc, image.channel_b), (7, model, "line A", True))

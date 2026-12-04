@@ -6,6 +6,18 @@
 #include <string.h>
 #include <stdio.h>
 
+/* Optional note glyph table: GBK codes plus 16x16 row-major bitmaps. */
+static const uint16_t *ui_dyn_codes;
+static const uint8_t *ui_dyn_glyphs;
+static uint8_t ui_dyn_count;
+
+void UI_SetDynamicGlyphs(const uint16_t *codes, const uint8_t *glyphs, uint8_t count)
+{
+    ui_dyn_codes = codes;
+    ui_dyn_glyphs = glyphs;
+    ui_dyn_count = count;
+}
+
 /* 直接使用原生像素坐标，MCU侧不分配帧缓存，显示像素由LCD掌管。
  * 中文使用同一套细宋体16×16点阵，按1倍或整数2倍放大。
  * 字号即像素高度；x为列坐标，y为行坐标。 */
@@ -88,6 +100,12 @@ static const uint8_t *find_chinese(uint16_t code)
         if(ui_glyph16[mid].code == code) return ui_glyph16[mid].data;
         if(ui_glyph16[mid].code < code) lo = mid + 1;
         else hi = mid;
+    }
+    if(ui_dyn_codes)
+    {
+        uint8_t i;
+        for(i = 0; i < ui_dyn_count; i++)
+            if(ui_dyn_codes[i] == code) return ui_dyn_glyphs + (uint16_t)i * 32U;
     }
     return NULL;
 }

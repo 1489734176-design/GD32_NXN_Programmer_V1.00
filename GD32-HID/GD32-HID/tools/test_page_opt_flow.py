@@ -123,7 +123,7 @@ def burn(harness, image, algorithm, payload, option, ch, case, *, failed_channel
         elif name == 'swd_read_dp':
             uc.mem_write(b, b'\0'*4)
             ret = 1
-        elif name in ('swd_write_dp', 'swd_write_ap', 'swd_last_ack', 'target_connect_halt', 'swd_off', 'swd_set_target_state_hw'):
+        elif name in ('swd_write_dp', 'swd_write_ap', 'swd_last_ack', 'target_connect_halt', 'swd_grab_halt_fast', 'swd_off', 'swd_set_target_state_hw'):
             ret = 1
             if name in ('target_connect_halt', 'swd_set_target_state_hw'):
                 trace.append((name, a if name == 'swd_set_target_state_hw' else 0))
@@ -141,7 +141,7 @@ def burn(harness, image, algorithm, payload, option, ch, case, *, failed_channel
 
     boundaries = ('f_open f_read f_lseek f_close swd_write_memory swd_read_memory swd_flash_syscall_exec '
                   'swd_flash_syscall_start swd_page_poll swd_last_ack xTaskGetTickCount vTaskDelay delaymS '
-                  'target_power target_connect_halt swd_off swd_set_target_state_hw swd_set_target_reset '
+                  'target_power target_connect_halt swd_grab_halt_fast swd_off swd_set_target_state_hw swd_set_target_reset '
                   'swd_read_dp swd_write_dp swd_write_ap burn_quota_select burn_quota_fault burn_quota_enabled '
                   'burn_quota_begin burn_quota_finish draw_main show_counts show_download_status '
                   'show_download_error UI_ProgressStatus OLED_Refresh buzzer_beep '

@@ -106,7 +106,8 @@ def main():
         elif args.reuse_bootloader:
             boot, sealing_key = read_paired_bootloader(args.reuse_bootloader)
         log['packages'] = {p: metadata.version(p) for p in ('PyInstaller', 'pyinstaller-hooks-contrib',
-                           'PyQt5', 'PyQt5-Qt5', 'PyQt5-sip', 'PyUSB', 'libusb-package', 'intelhex')}
+                           'PyQt5', 'PyQt5-Qt5', 'PyQt5-sip', 'PyUSB', 'libusb-package', 'intelhex',
+                           'Pillow')}
         tmp = work / 'tmp'
         tmp.mkdir()
         env = os.environ.copy()

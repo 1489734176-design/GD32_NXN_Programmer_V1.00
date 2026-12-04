@@ -78,6 +78,9 @@ void OLED_DisplayTurn(uint8_t normal);
  * size - 字号16或32；汉字占size像素，ASCII占size/2像素
  * 返回 - 文本总宽度（像素）；参数非法时返回0 */
 uint16_t UI_TextWidth(const char *s, uint8_t size);
+/* Register note glyphs: 16x16, 32 bytes each, row-major MSB-left.
+ * codes=NULL or count=0 removes the table. */
+void UI_SetDynamicGlyphs(const uint16_t *codes, const uint8_t *glyphs, uint8_t count);
 /* 在一行限定宽度内显示文本，不自动换行。
  * x     - 起始列坐标（原生像素）
  * y     - 起始行坐标（原生像素）

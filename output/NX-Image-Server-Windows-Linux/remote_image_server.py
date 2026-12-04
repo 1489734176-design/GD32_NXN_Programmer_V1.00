@@ -32,6 +32,8 @@ _PUBLIC_SUMMARY_FIELDS = {
     "quota_enabled", "quota_remaining", "checksum", "revision", "sealed_suite",
     *(f"{name}_{suffix}" for name in ASSET_ROLES for suffix in ("size", "sha256")),
 }
+_OPTIONAL_SUMMARY_FIELDS = {"note"}
+_ACCEPTED_SUMMARY_FIELDS = _PUBLIC_SUMMARY_FIELDS | _OPTIONAL_SUMMARY_FIELDS
 
 
 class Rejected(Exception):
@@ -88,7 +90,8 @@ class ImageStore:
         if set(request) != {"slot", "code", "limit", "summary", "package"}:
             raise Rejected(400, "缺少密封镜像包或公开清单")
         summary = request["summary"]
-        if not isinstance(summary, dict) or summary.keys() != _PUBLIC_SUMMARY_FIELDS:
+        if (not isinstance(summary, dict)
+                or not (_PUBLIC_SUMMARY_FIELDS <= summary.keys() <= _ACCEPTED_SUMMARY_FIELDS)):
             raise Rejected(400, "密封镜像公开清单字段不完整或含有多余字段")
         if summary["sealed_suite"] != SEALED_SUITE:
             raise Rejected(400, "密封镜像版本不受支持，请更新 NX Writer 后重新发布")
@@ -125,9 +128,10 @@ class ImageStore:
                 raise Rejected(404, f"镜像号 {slot:03d} 与提取码不匹配，或该槽尚未发布")
             summary = json.loads(row["summary"])
             stored_suite = summary.get("sealed_suite")
-            sealed = stored_suite == SEALED_SUITE and summary.keys() == _PUBLIC_SUMMARY_FIELDS
+            sealed = (stored_suite == SEALED_SUITE
+                      and _PUBLIC_SUMMARY_FIELDS <= summary.keys() <= _ACCEPTED_SUMMARY_FIELDS)
             validate_summary(summary, require_digests=sealed)
-            summary = {name: value for name, value in summary.items() if name in _PUBLIC_SUMMARY_FIELDS}
+            summary = {name: value for name, value in summary.items() if name in _ACCEPTED_SUMMARY_FIELDS}
             if not sealed:
                 if claim:
                     raise Rejected(409, "旧版镜像需要由发布者重新发布")

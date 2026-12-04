@@ -1,6 +1,7 @@
 """Portable copy of one saved programmer slot, including its referenced files."""
 from dataclasses import dataclass
 from hashlib import sha256
+import base64
 import json
 import re
 import struct
@@ -13,6 +14,22 @@ _PREFIX = struct.Struct('<4sI')
 _MAGIC = b'RIM1'
 _MAX_MANIFEST = 4096
 _ASSETS = ('program', 'algorithm', 'opt')
+
+NOTE_MAX_BYTES = 1024
+_NOTE_MAGIC = b'NXNF'
+
+
+def note_payload(value):
+    """Decode and check the optional base64 note bank carried in a summary."""
+    if not isinstance(value, str) or len(value) > 4 * ((NOTE_MAX_BYTES + 2) // 3):
+        raise ValueError('镜像备注格式无效')
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (ValueError, TypeError) as exc:
+        raise ValueError('镜像备注格式无效') from exc
+    if not 1 <= len(raw) <= NOTE_MAX_BYTES or raw[:4] != _NOTE_MAGIC:
+        raise ValueError('镜像备注内容无效')
+    return raw
 
 
 def _integer(value, low, high, field):
@@ -63,6 +80,8 @@ def validate_summary(info, *, require_digests=True):
                 continue
             if not size or not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
                 raise ValueError(f'镜像 {name} 的 SHA-256 无效')
+        if info.get('note') is not None:
+            note_payload(info['note'])
     except KeyError as exc:
         raise ValueError(f'镜像信息缺少字段 {exc.args[0]}') from exc
 
@@ -80,6 +99,7 @@ class RemoteImage:
     program: bytes
     algorithm: bytes
     opt: bytes | None = None
+    note: bytes | None = None
 
     def __post_init__(self):
         _validate_settings(self.slot, self.chip, self.desc, self.program_name, self.algorithm_name,
@@ -99,6 +119,10 @@ class RemoteImage:
             entry, address, capacity = struct.unpack_from('<III', self.algorithm, 56)
             if not entry or not address or not 1 <= len(self.opt) <= capacity <= 128:
                 raise ValueError('镜像 OPT 与算法中声明的参数不匹配')
+        if self.note is not None:
+            if (not isinstance(self.note, bytes) or not 1 <= len(self.note) <= NOTE_MAX_BYTES
+                    or self.note[:4] != _NOTE_MAGIC):
+                raise ValueError('镜像备注长度无效')
 
     def summary(self):
         info = dict(slot=self.slot, chip=self.chip, desc=self.desc, program_name=self.program_name,
@@ -109,6 +133,8 @@ class RemoteImage:
             data = getattr(self, name)
             info[name + '_size'] = len(data) if data is not None else 0
             info[name + '_sha256'] = sha256(data).hexdigest() if data is not None else None
+        if self.note is not None:
+            info['note'] = base64.b64encode(self.note).decode('ascii')
         return info
 
     def encode(self):
@@ -139,5 +165,6 @@ class RemoteImage:
             offset = end
         if offset != len(data) or sum32(payloads['program']) != info['checksum']:
             raise ValueError('镜像包长度或主程序 SUM32 校验失败')
+        note = note_payload(info['note']) if info.get('note') else None
         return cls(info['slot'], info['chip'], info['desc'], info['program_name'], info['algorithm_name'],
-                   info['channel_b'], info['quota_enabled'], info['quota_remaining'], **payloads)
+                   info['channel_b'], info['quota_enabled'], info['quota_remaining'], **payloads, note=note)

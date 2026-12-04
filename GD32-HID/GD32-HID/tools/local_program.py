@@ -83,7 +83,8 @@ class LoadedProgram:
             name = "firmware.bin"
         return cls(name, data)
 
-    def as_remote_image(self, slot, chip, desc, channel_b, quota_enabled, quota_count, opt):
+    def as_remote_image(self, slot, chip, desc, channel_b, quota_enabled, quota_count, opt,
+                        note=None):
         algorithm_name = CHIP_ALGORITHMS.get(chip)
         if not algorithm_name:
             raise ValueError(f"芯片 {chip!r} 没有配套的本地算法")
@@ -92,4 +93,4 @@ class LoadedProgram:
                            program_name=unique_firmware_name(slot, base_hint=self.name),
                            algorithm_name=algorithm_name, channel_b=channel_b,
                            quota_enabled=quota_enabled, quota_remaining=quota_count if quota_enabled else 0,
-                           program=self.data, algorithm=algorithm, opt=opt)
+                           program=self.data, algorithm=algorithm, opt=opt, note=note)
