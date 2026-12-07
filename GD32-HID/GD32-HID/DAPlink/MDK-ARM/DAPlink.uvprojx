@@ -750,6 +750,11 @@
               <FilePath>..\..\USER\APP\sealed_asset.c</FilePath>
             </File>
             <File>
+              <FileName>maintenance_auth.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\USER\APP\maintenance_auth.c</FilePath>
+            </File>
+            <File>
               <FileName>secure_device.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\..\USER\APP\secure_device.c</FilePath>

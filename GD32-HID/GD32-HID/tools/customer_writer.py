@@ -112,7 +112,7 @@ class CustomerWriter(QMainWindow):
         actions = QHBoxLayout()
         self.upgrade = QPushButton('固件升级')
         self.upgrade.setIcon(self.style().standardIcon(QStyle.SP_BrowserReload))
-        self.upgrade.setToolTip('输入升级固件的提取码，升级烧录器自身的固件。烧录器需在主界面，或在升级界面。')
+        self.upgrade.setToolTip('用 USB 线连接烧录器并返回主界面，再输入提取码升级烧录器固件。')
         actions.addWidget(self.upgrade)
         actions.addStretch()
         self.query = QPushButton('查询')
@@ -197,7 +197,7 @@ class CustomerWriter(QMainWindow):
             return
         url = normalize_url(self.address.text())
         code, accepted = QInputDialog.getText(
-            self, '固件升级', '输入升级固件的提取码。\n升级过程中烧录器会重启，请勿断电或拔线。',
+            self, '固件升级', '请用 USB 线连接烧录器，返回主界面后输入升级固件的提取码。\n升级过程中烧录器会重启，请勿断电或拔线。',
             QLineEdit.Password)
         if not accepted:
             self._record('固件升级已取消')

@@ -106,9 +106,9 @@ There is no automated test suite; verification is done by flashing real hardware
   only by the 提取码. 烧录码 = byte-sum SUM32 of the plain BIN.
 - Customer 「固件升级」 (`firmware_upgrade.py`): main page → WinUSB commands
   `0x1B` STATE / `0x1C` BEGIN / `0x1D` COMMIT write `0:/update/DAPlink.nxu`
-  (not OPEN_WRITE, which clears the burn selection), then the app resets. In
-  Bootloader USB-disk mode (SW2 held) the host copies the file and ejects; the
-  SCSI eject resets the Bootloader.
+  (not OPEN_WRITE, which clears the burn selection), then the app resets.
+  The client reads the result after the same device returns over WinUSB; it never uses MSC.
+- On the production bootloader, SW2, external reset, missing app and failed recovery do not open MSC. Only the full writer's 「U盘」 action authorizes a one-shot maintenance boot on an idle, paired app (`0x1E`/`0x1F`, `NXBL-PRIVATE-MSC1`). Safe eject returns to normal boot.
 - The Bootloader (`USER/APP/sealed_update.c`) authenticates every block with
   the fleet key at `0x0800BF80` (RDP required), installs, and writes
   `0:/update/result.txt`. Pending marker word: `0x0803D800`. Hosts detect it via

@@ -42,6 +42,8 @@
 #define CMD_FW_UPDATE_STATE       0x1BU
 #define CMD_FW_UPDATE_BEGIN       0x1CU
 #define CMD_FW_UPDATE_COMMIT      0x1DU
+#define CMD_DISK_CHALLENGE        0x1EU
+#define CMD_DISK_OPEN             0x1FU
 
 /* Response status codes */
 #define STATUS_OK                   0x00U
@@ -93,7 +95,8 @@ uint32_t custombulk_prepared_checksum(void);
 /* 主任务消费文件变更标记使LCD旧值失效；只读和mkdir不产生标记。 */
 uint8_t custombulk_take_files_changed(void);
 /* 1 after FW_UPDATE_COMMIT accepted a package: the main task must restart into the Bootloader. */
-uint8_t custombulk_fw_update_committed(void);
+uint8_t custombulk_reboot_requested(void);
+uint8_t custombulk_disk_requested(void);
 uint8_t custombulk_fw_update_busy(void);
 /* 1 once the COMMIT reply has been read by the host. */
 uint8_t custombulk_fw_update_reboot_ready(void);

@@ -7,6 +7,7 @@
 #include "burn_quota.h"
 #include "image_task.h"
 #include "secure_device.h"
+#include "maintenance_auth.h"
 
 extern uint8_t image_apply(uint8_t id);
 
@@ -67,7 +68,8 @@ static uint8_t quota_import_consumed;
 #define FW_BOOT_SCAN_END    0xBF40UL /* Bootloader code ends before its key records */
 enum { FW_REJECT_NOT_MAIN = 1, FW_REJECT_BOOTLOADER, FW_REJECT_KEY, FW_REJECT_PACKAGE,
        FW_REJECT_STORAGE, FW_REJECT_SESSION };
-static volatile uint8_t fw_update_committed;
+enum { REBOOT_INSTALL = 1, REBOOT_DISK = 2 };
+static volatile uint8_t reboot_request;
 
 /* Forward declarations */
 static uint8_t custombulk_init(usb_dev *udev, uint8_t config_index);
@@ -230,6 +232,7 @@ static void send_response(usb_dev *udev, uint8_t status, uint8_t *data, uint16_t
  * 复位中断和类初始化都会调用，覆盖重插后不经过deinit的硬件路径。 */
 void custombulk_reset(void)
 {
+    maintenance_invalidate();
     if(cb_handler.file_opened == 2 || staged_algorithm[0])
     {
         app_data.bin_name[0] = 0;
@@ -273,7 +276,7 @@ uint8_t custombulk_is_busy(void)
     return cb_handler.file_opened || cb_handler.transfer_active || file_request_pending ||
            file_cleanup_pending || staged_algorithm[0] || prepare_request_pending ||
            prepare_response_pending || prepare_complete_pending || quota_request_pending ||
-           fw_update_committed;
+           reboot_request;
 }
 
 /* Number of USB endpoint events. The main task compares this counter to detect
@@ -1259,6 +1262,34 @@ static uint8_t fw_import_idle(void)
                      !prepare_complete_pending && !quota_request_pending);
 }
 
+/* File service runs under the same mutex as channel burn admission. */
+static void cmd_maintenance(usb_dev *udev, const uint8_t *buf, uint16_t len)
+{
+    static const char capability[] = "NXBL-PRIVATE-MSC1";
+    static uint8_t supported;
+    uint8_t nonce[32];
+    uint32_t i;
+    const uint8_t *boot = (const uint8_t *)0x08000000UL;
+    if(!fw_import_idle() || !app_fw_update_ready()) {
+        maintenance_invalidate();
+        send_response(udev, STATUS_BUSY, NULL, 0); return;
+    }
+    if(!supported) {
+        for(i = 0; i + sizeof(capability) <= FW_BOOT_SCAN_END; i++) {
+            if(!memcmp(boot + i, capability, sizeof(capability))) { supported = 1; break; }
+        }
+    }
+    if(supported && buf[0] == CMD_DISK_CHALLENGE && len == 1U && maintenance_challenge(nonce)) {
+        send_response(udev, STATUS_OK, nonce, sizeof(nonce)); return;
+    }
+    if(supported && buf[0] == CMD_DISK_OPEN && len == 33U && maintenance_authorize(buf+1)) {
+        reboot_request = REBOOT_DISK;
+        send_response(udev, STATUS_OK, NULL, 0); return;
+    }
+    maintenance_invalidate();
+    send_response(udev, STATUS_ERR, NULL, 0);
+}
+
 static void fw_reject(usb_dev *udev, uint8_t reason)
 {
     send_response(udev, STATUS_ERR, &reason, 1);
@@ -1341,23 +1372,28 @@ static void cmd_fw_update_commit(usb_dev *udev)
         fw_reject(udev, reason);
         return;
     }
-    fw_update_committed = 1;
+    reboot_request = REBOOT_INSTALL;
     send_response(udev, STATUS_OK, NULL, 0);
 }
 
 uint8_t custombulk_fw_update_busy(void)
 {
-    return cb_handler.file_opened == FW_UPDATE_OPEN || fw_update_committed;
+    return cb_handler.file_opened == FW_UPDATE_OPEN || reboot_request;
 }
 
-uint8_t custombulk_fw_update_committed(void)
+uint8_t custombulk_disk_requested(void)
 {
-    return fw_update_committed;
+    return reboot_request == REBOOT_DISK;
+}
+
+uint8_t custombulk_reboot_requested(void)
+{
+    return reboot_request;
 }
 
 uint8_t custombulk_fw_update_reboot_ready(void)
 {
-    return (uint8_t)(fw_update_committed && !cb_handler.transfer_active);
+    return (uint8_t)(reboot_request && !cb_handler.transfer_active);
 }
 
 /* Command dispatcher */
@@ -1366,7 +1402,7 @@ static void process_command(usb_dev *udev, uint8_t *buf, uint16_t len)
     if (len == 0) return;
 
     uint8_t cmd = buf[0];
-    if(fw_update_committed || (cb_handler.file_opened == FW_UPDATE_OPEN &&
+    if(reboot_request || (cb_handler.file_opened == FW_UPDATE_OPEN &&
        cmd != CMD_WRITE_DATA && cmd != CMD_FW_UPDATE_COMMIT && cmd != CMD_CLOSE_FILE && cmd != CMD_GET_STATUS)) {
         send_response(udev, STATUS_BUSY, NULL, 0); return;
     }
@@ -1435,6 +1471,9 @@ static void process_command(usb_dev *udev, uint8_t *buf, uint16_t len)
     case CMD_IMAGE_GET_RECORD:
         cmd_image_get_record(udev, buf, len);
         break;
+    case CMD_DISK_CHALLENGE:
+    case CMD_DISK_OPEN:
+        cmd_maintenance(udev, buf, len); break;
     case CMD_FW_UPDATE_STATE:
         cmd_fw_update_state(udev);
         break;

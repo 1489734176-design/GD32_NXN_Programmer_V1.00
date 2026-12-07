@@ -35,22 +35,20 @@ OF SUCH DAMAGE.
 #include "main.h"
 
 usb_dev usb_hid;
-extern uint8_t 	update_flag;
 extern volatile uint8_t usbd_msc_eject_requested;
 
 int main(void)
 {
+    boot_mode_t mode;
     rcu_config();
-		nvic_config();
-		start_up();
-		if(update_flag == 2)
-		{
-			usbd_init(&usb_hid, &msc_desc, &msc_class);
-			usbd_connect(&usb_hid);
-		}
-			
-		else
-			run();
+    mode = start_up();
+    if (mode == BOOT_MAINTENANCE_DISK) {
+        nvic_config();
+        usbd_init(&usb_hid, &msc_desc, &msc_class);
+        usbd_connect(&usb_hid);
+    } else if (mode == BOOT_APP) {
+        run();
+    }
 
     while (1) 
 		{
@@ -63,10 +61,9 @@ int main(void)
 				POWER_OFF;
 				NVIC_SystemReset();
 			}
-			if(usbd_msc_eject_requested)
+			if(mode == BOOT_MAINTENANCE_DISK && usbd_msc_eject_requested)
 			{
-				/* NX Writer ejects the disk after copying update/DAPlink.nxu:
-				 * restart without SW2 so start_up() installs it. */
+				/* The handoff was consumed. Restart into the normal sealed updater. */
 				delay_ms(200);
 				usbd_disconnect(&usb_hid);
 				delay_ms(100);

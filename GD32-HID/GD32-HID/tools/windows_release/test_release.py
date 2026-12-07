@@ -14,14 +14,14 @@ from build import TOOLS, ROOT, release_pair
 from publisher_seal import seal_firmware
 from publisher_secret import BOOT_MARKER, pair_bootloader
 
-SEALED_CODE = b'NXBL-SEALED-UPD1\0' + b'0:/update/DAPlink.nxu\0' + b'0:/update/result.txt\0'
+SEALED_CODE = b'NXBL-SEALED-UPD1\0NXBL-PRIVATE-MSC1\0' + b'0:/update/DAPlink.nxu\0' + b'0:/update/result.txt\0'
 
 
 class ArchivePolicyTests(unittest.TestCase):
     def test_customer_rejects_every_publisher_module_in_archive_or_pyz(self):
         for name in ('daplink_manager', 'full_writer', 'remote_image_server',
                      'remote_image_client', 'remote_image_dialog', 'publisher_seal',
-                     'publisher_secret', '_nx_release_seal', 'firmware_upload_dialog'):
+                     'publisher_secret', '_nx_release_seal', 'firmware_upload_dialog', 'publisher_disk'):
             for spelling in (name, name + '.pyc', 'nested/' + name + '.py', 'nested.' + name):
                 with self.subTest(spelling=spelling), self.assertRaises(ValueError):
                     policy.check_names([spelling], 'customer')
@@ -106,7 +106,8 @@ with create_server('127.0.0.1', 0, Path(sys.argv[2]), 'test-publisher') as serve
     def test_factory_rejects_missing_or_conflicting_update_paths_before_pair_or_reuse(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         template, paired = root / 'template.bin', root / 'paired.bin'
-        for code in (SEALED_CODE.replace(b'NXBL-SEALED-UPD1', b'old'),
+        for code in (SEALED_CODE.replace(b'NXBL-PRIVATE-MSC1', b'old'),
+                     SEALED_CODE.replace(b'NXBL-SEALED-UPD1', b'old'),
                      SEALED_CODE.replace(b'DAPlink.nxu', b'old'),
                      SEALED_CODE.replace(b'result.txt', b'old'),
                      SEALED_CODE + b'0:/update/DAPlink.bin\0', SEALED_CODE + b'NXBL-USB-UPD1\0'):

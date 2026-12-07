@@ -8,10 +8,10 @@ BOOTLOADER_NAME = 'NX-Bootloader.bin'
 SEAL_MODULE = '_nx_release_seal'
 CUSTOMER_EXCLUDES = ('daplink_manager', 'full_writer', 'remote_image_server',
                      'remote_image_client', 'remote_image_dialog', 'firmware_upload_dialog',
-                     'publisher_seal', 'publisher_secret', SEAL_MODULE)
+                     'publisher_disk', 'publisher_seal', 'publisher_secret', SEAL_MODULE)
 REQUIRED = {'full': {'full_writer', 'remote_image_server', 'remote_image_client', 'daplink_manager',
                      'publisher_seal', 'publisher_secret', 'firmware_upload_dialog',
-                     'firmware_package'},
+                     'firmware_package', 'publisher_disk'},
             'customer': {'customer_writer', 'image_reader', 'probe_device', 'sealed_image',
                          'firmware_upgrade', 'firmware_package'}}
 DLL = 'libusb_package/libusb-1.0.dll'
@@ -32,7 +32,8 @@ def write_server_bundle(tools, destination):
 
 def check_factory_bootloader(code):
     """Inspect the compiled code area, not the key record or project defines."""
-    for marker in (b'NXBL-SEALED-UPD1\0', b'0:/update/DAPlink.nxu\0', b'0:/update/result.txt\0'):
+    for marker in (b'NXBL-PRIVATE-MSC1\0', b'NXBL-SEALED-UPD1\0',
+                   b'0:/update/DAPlink.nxu\0', b'0:/update/result.txt\0'):
         if marker not in code:
             raise ValueError(f'Factory bootloader missing sealed-update support: {marker!r}')
     if b'0:/update/DAPlink.bin\0' in code or b'NXBL-USB-UPD1\0' in code:

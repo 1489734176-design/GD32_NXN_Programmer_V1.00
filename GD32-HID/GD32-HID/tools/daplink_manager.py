@@ -37,6 +37,7 @@ from PyQt5.QtGui import QIcon, QFont, QColor, QPixmap
 
 from opt_config import OptConfig, CHIP_DISPLAY_NAMES
 from local_program import LoadedProgram
+import publisher_disk
 from image_tool import (
     CMD_IMAGE_INFO, CMD_IMAGE_COMMIT, CMD_IMAGE_ABORT, CMD_QUOTA_PEEK,
     CMD_GET_FREE, CMD_IMAGE_GET_RECORD, IMAGE_TIMEOUT, IMAGE_RECORD_SIZE,
@@ -72,6 +73,29 @@ class ConnectionWorker(QThread):
                 self.device.connect()
         except Exception as exc:
             self.error = str(exc) or type(exc).__name__
+
+
+class MaintenanceDiskWorker(QThread):
+    finished = pyqtSignal(object, str)  # verified disk after open, None after eject
+
+    def __init__(self, device, disk):
+        super().__init__()
+        self.device = device
+        self.disk = disk
+
+    def run(self):
+        try:
+            if self.disk is None:
+                result = publisher_disk.open_disk(self.device)
+            else:
+                publisher_disk.eject_disk(self.disk)
+                result = None
+        except publisher_disk.DiskGone as exc:
+            self.finished.emit(None, str(exc))
+        except Exception as exc:
+            self.finished.emit(self.disk, str(exc) or type(exc).__name__)
+        else:
+            self.finished.emit(result, "")
 
 
 class ListDirWorker(QThread):
@@ -308,6 +332,7 @@ class DAPLinkManager(QMainWindow):
         self._watch_connection = False
         self._connection_job = None
         self._remote_dialog = None
+        self._maintenance_disk = None
         self._usb_busy = False
         self._upload_queue = []
         self._opt_widgets = {}
@@ -339,6 +364,10 @@ class DAPLinkManager(QMainWindow):
         self.btn_disconnect = QAction("⏏ 断开", self)
         self.btn_disconnect.triggered.connect(self._on_disconnect)
         self.toolbar.addAction(self.btn_disconnect)
+
+        self.btn_disk = QAction("U盘", self)
+        self.btn_disk.triggered.connect(self._on_disk)
+        self.toolbar.addAction(self.btn_disk)
 
         self.toolbar.addSeparator()
 
@@ -762,7 +791,11 @@ class DAPLinkManager(QMainWindow):
         idle = not self.import_in_progress and not self._usb_busy
         ready = self._can_use_usb()
         self.btn_connect.setEnabled(not self._watch_connection and self._connection_job is None and idle)
-        self.btn_disconnect.setEnabled(self._watch_connection and idle)
+        disk_mode = self._maintenance_disk is not None
+        self.btn_disconnect.setEnabled(self._watch_connection and idle and not disk_mode)
+        self.btn_disk.setText("弹出U盘" if disk_mode else "U盘")
+        self.btn_disk.setToolTip("安全弹出U盘，返回烧录器主界面。" if disk_mode else "打开当前烧录器的维护U盘。")
+        self.btn_disk.setEnabled(idle and self._connection_job is None and (disk_mode or ready))
         for action in (self.btn_upload, self.btn_download, self.btn_mkdir, self.btn_delete, self.btn_refresh):
             action.setEnabled(ready)
         self.btn_load_program.setEnabled(idle)
@@ -778,7 +811,7 @@ class DAPLinkManager(QMainWindow):
         self.spin_quota.setEnabled(idle and self.chk_quota.isChecked())
         self.cmb_image.setEnabled(idle)
         slot = self.cmb_image.currentData()
-        self.btn_remote_image.setEnabled(idle and slot is not None)
+        self.btn_remote_image.setEnabled(idle and not disk_mode and slot is not None)
         self.edit_image_desc.setEnabled(idle and slot is not None)
         self.btn_inject_program.setToolTip("将已载入的程序和当前配置写入烧录器。" if slot is None else
                                            f"将已载入的程序和当前配置写入镜像 {slot:03d}，覆盖该槽。")
@@ -796,6 +829,27 @@ class DAPLinkManager(QMainWindow):
 
         # Upload uses only the network; the programmer connection is not touched.
         FirmwareUploadDialog(self).exec_()
+
+    def _on_disk(self, checked=False, *, close_after=False):
+        if (self._connection_job is not None or self._usb_busy or self.import_in_progress or
+                (self._maintenance_disk is None and not self._can_use_usb())):
+            return
+        self.statusBar().showMessage("正在安全弹出U盘…" if self._maintenance_disk else "正在验证烧录器并等待U盘…")
+
+        def done(disk, error):
+            self._maintenance_disk = disk
+            if not self.device.is_connected():
+                self._show_offline("U盘模式" if disk else "等待烧录器重新连接…")
+            self._update_toolbar_state()
+            if error:
+                self.statusBar().showMessage(error)
+                QMessageBox.warning(self, "烧录器U盘", error)
+            elif disk:
+                self.statusBar().showMessage(f"已打开 {disk.root}。使用完毕后请安全弹出U盘。")
+            if close_after and disk is None:
+                self.close()
+
+        self._start_worker(MaintenanceDiskWorker(self.device, self._maintenance_disk), done)
 
     def _on_remote_image(self):
         from remote_image_dialog import RemoteImageDialog
@@ -878,7 +932,7 @@ class DAPLinkManager(QMainWindow):
         self._connection_job.start()
 
     def _can_use_usb(self):
-        return (self._watch_connection and self.device.is_connected()
+        return (self._watch_connection and self._maintenance_disk is None and self.device.is_connected()
                 and (self._connection_job is None or self._connection_job.probe)
                 and not self._usb_busy and not self.import_in_progress)
 
@@ -903,9 +957,11 @@ class DAPLinkManager(QMainWindow):
                 self._update_toolbar_state()
                 return
             self.device.disconnect()
-            self._show_offline("等待烧录器重新连接…")
-            self.lbl_status_text.setToolTip(job.error)
+            if self._maintenance_disk is None:
+                self._show_offline("等待烧录器重新连接…")
+                self.lbl_status_text.setToolTip(job.error)
         elif not job.probe:
+            self._maintenance_disk = None  # Also handles safe eject from Windows Explorer.
             self._show_connected()
             self._navigate_remote("/")
         if self._remote_dialog is not None:
@@ -1502,6 +1558,13 @@ class DAPLinkManager(QMainWindow):
         if self._usb_busy or self.import_in_progress:
             self.statusBar().showMessage("请等待设备操作完成后关闭窗口。")
             event.ignore()
+            return
+        if self._maintenance_disk is not None:
+            event.ignore()
+            if self._connection_job is not None:
+                QTimer.singleShot(100, self.close)  # finished may already be queued.
+            else:
+                self._on_disk(close_after=True)
             return
         self._connection_timer.stop()
         self._watch_connection = False

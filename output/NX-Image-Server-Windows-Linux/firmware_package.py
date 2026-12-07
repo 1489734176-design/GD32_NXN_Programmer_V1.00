@@ -27,8 +27,7 @@ SUMMARY_FIELDS = frozenset(
     ("name", "size", "checksum", "revision", "sealed_suite", "sealed_size", "sealed_sha256"))
 
 # The log message shown whenever no programmer can accept an upgrade.
-DEVICE_HINT = ("请检查编程器设备是否已经接入且处于主界面，或者是编程器断电时按着SW2键再插上USB线进入的界面"
-               "（长按SW2然后再按复位按键进入的升级界面）")
+DEVICE_HINT = "请用 USB 线连接烧录器，并在烧录器上返回主界面后重试。"
 
 
 def burn_code(checksum):

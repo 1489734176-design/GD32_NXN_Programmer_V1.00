@@ -6,6 +6,7 @@
 #include "ff.h"
 #include "DAP_config.h"
 #include "usbd_custombulk.h"
+#include "maintenance_handoff.h"
 #include "burn_quota.h"
 #include "burn_time.h"
 #include "selection_store.h"
@@ -1108,7 +1109,6 @@ static void show_boot_logo(void)
     }
     if(res != FR_OK || row < logo_h)
         UI_TextColor((LCD_WIDTH - 24U) / 2U, (LCD_HEIGHT - 16U) / 2U, "NXN", 16, 1, LCD_RED);
-    LCD_ShowString(8, LCD_HEIGHT - 20U, FAULT_BUILD_ID, LCD_WHITE, LCD_BLACK, 1);
     vTaskDelay(pdMS_TO_TICKS(1000));
 }
 
@@ -2774,20 +2774,23 @@ static void fw_update_service(void)
 {
     static uint8_t shown;
     static uint32_t since;
-    if(!custombulk_fw_update_committed()) return;
+    uint8_t disk = custombulk_disk_requested();
+    if(!custombulk_reboot_requested()) return;
     if(!shown)
     {
         shown = 1U; since = auto_now_ms();
         UI_EnterPage(14);
         show_top(1);
-        UI_TextColor(40, 120, "\xB9\xCC\xBC\xFE\xC9\xFD\xBC\xB6\xD6\xD0", 32, 1, LCD_YELLOW); /* 固件升级中 */
-        UI_TextColor(56, 176, "\xC7\xEB\xCE\xF0\xB6\xCF\xB5\xE7", 32, 1, LCD_RED); /* 请勿断电 */
+        if(disk) UI_TextColor(40, 120, "USB DISK", 32, 1, LCD_YELLOW);
+        else UI_TextColor(40, 120, "\xB9\xCC\xBC\xFE\xC9\xFD\xBC\xB6\xD6\xD0", 32, 1, LCD_YELLOW); /* 固件升级中 */
+        if(!disk) UI_TextColor(56, 176, "\xC7\xEB\xCE\xF0\xB6\xCF\xB5\xE7", 32, 1, LCD_RED); /* 请勿断电 */
     }
     if(!custombulk_fw_update_reboot_ready() && (uint32_t)(auto_now_ms() - since) < 1500U) return;
     vTaskDelay(pdMS_TO_TICKS(200));
     usbd_disconnect(&usb_hid);
     vTaskDelay(pdMS_TO_TICKS(100));
     __disable_irq();
+    if(disk) (void)maintenance_disk_arm(); /* Failed arm: normal boot, no disk. */
     NVIC_SystemReset();
 }
 
@@ -3313,7 +3316,7 @@ void run_task(void *pvParameters)
             if(g_note_dirty) { g_note_dirty = 0U; note_load_current(); }
             save_program_selection(); /* 已恢复中断且USB空闲时才持久化，先于自动烧录。 */
             fs_unlock();
-            if(custombulk_fw_update_committed())
+            if(custombulk_reboot_requested())
             {
                 /* 已接收升级包：不再刷新界面或开始烧录，等应答送达后复位。 */
                 fw_update_service();
