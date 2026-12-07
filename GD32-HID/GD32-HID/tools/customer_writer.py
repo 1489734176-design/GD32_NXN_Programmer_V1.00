@@ -7,12 +7,13 @@ from pathlib import Path
 from desktop_qt import _fix_qt_plugin_path
 _fix_qt_plugin_path()
 
-from PyQt5.QtCore import Qt, QThread
+from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QIcon, QIntValidator, QPixmap
-from PyQt5.QtWidgets import (QApplication, QComboBox, QFormLayout, QHBoxLayout, QLabel,
-                             QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
-                             QSplitter, QStyle, QVBoxLayout, QWidget)
+from PyQt5.QtWidgets import (QApplication, QComboBox, QFormLayout, QHBoxLayout, QInputDialog,
+                             QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
+                             QPushButton, QSplitter, QStyle, QVBoxLayout, QWidget)
 
+from firmware_upgrade import upgrade_firmware
 from image_details import _summary_lines
 from image_reader import DEFAULT_URL, ImageReader, normalize_url
 from probe_device import DAPLinkDevice
@@ -47,6 +48,31 @@ class CustomerJob(QThread):
                     device.disconnect()
                 except Exception:
                     pass  # A stale USB handle must not overwrite the confirmed server/device result.
+
+
+class FirmwareJob(QThread):
+    """Upgrade the connected programmer's own firmware from the server."""
+    message = pyqtSignal(str)
+
+    def __init__(self, url, code, device_factory):
+        super().__init__()
+        self.url, self.code, self.device_factory = url, code, device_factory
+        self.checksum, self.error = None, ''
+
+    def _log(self, text):
+        # Progress lines are built locally and never contain the code; replacing a
+        # short numeric code here would corrupt the 烧录码 digits instead.
+        self.message.emit(text)
+
+    def run(self):
+        try:
+            self.checksum = upgrade_firmware(ImageReader(self.url), self.code,
+                                             self.device_factory, self._log)
+        except Exception as exc:
+            message = str(exc) or type(exc).__name__
+            self.error = ' '.join(message.replace(self.code, '•••').splitlines())[:1200]
+        finally:
+            self.code = ''
 
 
 class CustomerWriter(QMainWindow):
@@ -84,6 +110,10 @@ class CustomerWriter(QMainWindow):
         form.addRow('镜像号', fields)
         layout.addLayout(form)
         actions = QHBoxLayout()
+        self.upgrade = QPushButton('固件升级')
+        self.upgrade.setIcon(self.style().standardIcon(QStyle.SP_BrowserReload))
+        self.upgrade.setToolTip('输入升级固件的提取码，升级烧录器自身的固件。烧录器需在主界面，或在升级界面。')
+        actions.addWidget(self.upgrade)
         actions.addStretch()
         self.query = QPushButton('查询')
         self.pull = QPushButton('拉取到烧录器')
@@ -108,6 +138,7 @@ class CustomerWriter(QMainWindow):
         layout.addWidget(split, 1)
         self.query.clicked.connect(lambda: self._start('查询'))
         self.pull.clicked.connect(lambda: self._start('拉取'))
+        self.upgrade.clicked.connect(self._start_upgrade)
         self.code.returnPressed.connect(self.query.click)
         for signal in (self.address.textChanged, self.slot.currentTextChanged, self.code.textChanged):
             signal.connect(self._changed)
@@ -131,6 +162,12 @@ class CustomerWriter(QMainWindow):
             w.setEnabled(idle)
         for w in (self.query, self.pull):
             w.setEnabled(idle and valid)
+        try:
+            normalize_url(self.address.text())
+            address_valid = True
+        except ValueError:
+            address_valid = False
+        self.upgrade.setEnabled(idle and address_valid)
 
     def _record(self, text):
         now = datetime.now().astimezone()
@@ -154,6 +191,37 @@ class CustomerWriter(QMainWindow):
         self._controls()
         self.statusBar().showMessage(f'正在{action}镜像 {slot:03d}…')
         self.worker.start()
+
+    def _start_upgrade(self):
+        if self.worker or not self.upgrade.isEnabled():
+            return
+        url = normalize_url(self.address.text())
+        code, accepted = QInputDialog.getText(
+            self, '固件升级', '输入升级固件的提取码。\n升级过程中烧录器会重启，请勿断电或拔线。',
+            QLineEdit.Password)
+        if not accepted:
+            self._record('固件升级已取消')
+            return
+        if not code.strip() or len(code.encode('utf-8')) > 128:
+            self._record('固件升级失败：提取码需为 1 至 128 个 UTF-8 字节')
+            return
+        self._record('开始固件升级')
+        self.worker = FirmwareJob(url, code, self.device_factory)
+        self.worker.message.connect(self._record, Qt.QueuedConnection)
+        self.worker.finished.connect(self._upgrade_finished, Qt.QueuedConnection)
+        self._controls()
+        self.statusBar().showMessage('正在升级烧录器固件，请勿断电…')
+        self.worker.start()
+
+    def _upgrade_finished(self):
+        job = self.worker
+        self.worker = None
+        result = '固件升级失败：' + job.error if job.error else f'固件升级完成，烧录码 {job.checksum:08X}'
+        self.statusBar().showMessage(result)
+        if job.error:
+            self._record(result)
+        job.deleteLater()
+        self._controls()
 
     def _finished(self):
         job = self.worker

@@ -47,10 +47,18 @@ const uint8_t mem_inquiry_data[] =
     0x00,
     0x00,
     0x00,
-    'M', 'B', 'E', 'G', ' ', ' ', ' ', ' ', /* Manufacturer: 8 bytes */
-    'I', 'N', 'T', 'E', 'R', 'N', 'A', 'L', /* Product: 16 Bytes */
+#if defined(NX_USB_AUTH_UPDATE) || defined(NX_RAW_BIN_UPDATE)
+    'M', 'B', 'E', 'G', ' ', ' ', ' ', ' ',
+    'I', 'N', 'T', 'E', 'R', 'N', 'A', 'L',
     ' ', 'F', 'L', 'A', 'S', 'H', ' ', ' ',
-    '1', '.', '0' ,'0',                     /* Version: 4 Bytes */
+    '1', '.', '0', '0',
+#else
+    /* Read via the mounted volume handle before NX Writer writes an update. */
+    'N', 'X', 'W', 'R', 'I', 'T', 'E', 'R',
+    'N', 'X', 'B', 'L', '-', 'S', 'E', 'A',
+    'L', 'E', 'D', '-', 'U', 'P', 'D', '1',
+    '2', '.', '0', '0',
+#endif
 }; 
 
 static int8_t mem_init      (uint8_t lun);

@@ -11,7 +11,8 @@ import sys
 import tempfile
 import traceback
 
-from release_policy import BOOTLOADER_NAME, NAMES, REQUIRED, SEAL_MODULE, sealing_module_source
+from release_policy import (BOOTLOADER_NAME, NAMES, REQUIRED, SEAL_MODULE,
+                            check_factory_bootloader, sealing_module_source)
 
 HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parent
@@ -21,8 +22,21 @@ EVIDENCE = ROOT / 'output/nx-writer-windows-smoke'
 WORK = ROOT / '.planning/nx-freeze'
 
 sys.path.insert(1, str(TOOLS))
-from publisher_secret import FLEET_RECORD_MAGIC, FLEET_RECORD_OFFSET, KEY_SIZE, pair_bootloader, read_paired_bootloader
-from usb_upgrade import UPGRADE_MARKER, pair_bootloader as pair_usb_bootloader
+from publisher_secret import BOOT_MARKER, FLEET_RECORD_OFFSET, pair_bootloader, read_paired_bootloader
+
+
+def release_pair(template_path, paired_path):
+    if template_path:
+        with template_path.expanduser().open('rb') as stream:
+            template = stream.read(FLEET_RECORD_OFFSET + 1)
+        check_factory_bootloader(template)
+        # Match the Keil after-build hook when the linker omits the legacy fleet marker.
+        if BOOT_MARKER not in template:
+            template += BOOT_MARKER
+        return pair_bootloader(template)
+    boot, key = read_paired_bootloader(paired_path)
+    check_factory_bootloader(boot[:FLEET_RECORD_OFFSET])
+    return boot, key
 
 
 def save(path, obj):
@@ -94,17 +108,8 @@ def main():
            'roles': {}, 'ok': False}
     try:
         boot, sealing_key = None, None
-        if args.bootloader_template:
-            with args.bootloader_template.expanduser().open('rb') as stream:
-                template = stream.read(FLEET_RECORD_OFFSET + 1)
-            if UPGRADE_MARKER in template:
-                boot = pair_usb_bootloader(template)
-                offset = FLEET_RECORD_OFFSET + len(FLEET_RECORD_MAGIC)
-                sealing_key = boot[offset:offset + KEY_SIZE]
-            else:
-                boot, sealing_key = pair_bootloader(template)
-        elif args.reuse_bootloader:
-            boot, sealing_key = read_paired_bootloader(args.reuse_bootloader)
+        if args.bootloader_template or args.reuse_bootloader:
+            boot, sealing_key = release_pair(args.bootloader_template, args.reuse_bootloader)
         log['packages'] = {p: metadata.version(p) for p in ('PyInstaller', 'pyinstaller-hooks-contrib',
                            'PyQt5', 'PyQt5-Qt5', 'PyQt5-sip', 'PyUSB', 'libusb-package', 'intelhex',
                            'Pillow')}

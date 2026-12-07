@@ -18,6 +18,10 @@ from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from firmware_package import MAX_JSON_BYTES as FIRMWARE_JSON_BYTES
+from firmware_package import MAX_PACKAGE_BYTES as FIRMWARE_PACKAGE_BYTES
+from firmware_package import burn_code, check_package
+from firmware_package import validate_summary as validate_firmware_summary
 from image_reader import MAX_JSON_BYTES, MAX_SEALED_BYTES, PROTOCOL_VERSION
 from remote_image import validate_summary
 from remote_image_client import DEFAULT_KEY_PATH, validate_publisher_key
@@ -55,6 +59,21 @@ def _code_hash(code, revision):
     return hashlib.pbkdf2_hmac("sha256", code, bytes.fromhex(revision), 150000)
 
 
+_FIRMWARE_CODE_SALT = b"NX firmware extraction code v1"
+IMAGE_ACTIONS = ("publish", "query", "claim")
+FIRMWARE_ACTIONS = ("firmware-publish", "firmware-download")
+
+
+def _firmware_index(code):
+    # Customers enter only the extraction code, so every firmware row shares one
+    # salt and the stretched code is the lookup key. The row holds ciphertext only.
+    return hashlib.pbkdf2_hmac("sha256", code, _FIRMWARE_CODE_SALT, 150000)
+
+
+def _firmware_info(summary, published_at, downloads):
+    return dict(summary, published_at=published_at, downloads=downloads)
+
+
 def _info(summary, revision, published_at, limit, used):
     return dict(summary, revision=revision, published_at=published_at,
                 limit=limit, used=used, remaining=limit - used)
@@ -70,6 +89,10 @@ class ImageStore:
                 revision TEXT NOT NULL, published_at TEXT NOT NULL, code_hash BLOB NOT NULL,
                 allowance INTEGER NOT NULL CHECK (allowance > 0),
                 used INTEGER NOT NULL CHECK (used BETWEEN 0 AND allowance),
+                summary TEXT NOT NULL, package BLOB NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS firmware (
+                code_index BLOB PRIMARY KEY, revision TEXT NOT NULL, published_at TEXT NOT NULL,
+                downloads INTEGER NOT NULL CHECK (downloads >= 0),
                 summary TEXT NOT NULL, package BLOB NOT NULL)""")
 
     def connect(self):
@@ -158,6 +181,56 @@ class ImageStore:
         # SQLite 已提交。即使后续客户端断开，次数也保留。
         return response
 
+    def firmware_entries(self):
+        # Like published_entries: never load packages or code digests for the browser.
+        with closing(self.connect()) as db:
+            return db.execute("""SELECT published_at, downloads, summary FROM firmware
+                                 ORDER BY published_at DESC""").fetchall()
+
+    def publish_firmware(self, code, request):
+        if set(request) != {"code", "summary", "package"}:
+            raise Rejected(400, "缺少升级固件密文或公开清单")
+        summary = request["summary"]
+        try:
+            validate_firmware_summary(summary)
+        except ValueError as exc:
+            raise Rejected(400, str(exc)) from None
+        encoded = request["package"]
+        if not isinstance(encoded, str):
+            raise Rejected(400, "缺少升级固件密文")
+        package = base64.b64decode(encoded, validate=True)
+        if len(package) > FIRMWARE_PACKAGE_BYTES:
+            raise Rejected(413, "升级固件密文超过长度上限")
+        try:
+            check_package(package, summary)
+        except ValueError as exc:
+            raise Rejected(400, str(exc)) from None
+        published_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with closing(self.connect()) as db, db:
+            # 同一提取码重新上传即覆盖原固件，下载次数从 0 开始。
+            db.execute("""INSERT OR REPLACE INTO firmware
+                          (code_index, revision, published_at, downloads, summary, package)
+                          VALUES (?, ?, ?, 0, ?, ?)""",
+                       (_firmware_index(code), summary["revision"], published_at,
+                        json.dumps(summary), package))
+        return {"info": _firmware_info(summary, published_at, 0)}
+
+    def download_firmware(self, code):
+        index = _firmware_index(code)
+        with closing(self.connect()) as db, db:
+            row = db.execute("""SELECT published_at, downloads, summary, package
+                                FROM firmware WHERE code_index = ?""", (index,)).fetchone()
+            if row is None:
+                raise Rejected(404, "提取码不正确，或该提取码没有对应的升级固件")
+            summary = json.loads(row["summary"])
+            try:
+                package = check_package(row["package"], summary)
+            except (TypeError, ValueError):
+                raise Rejected(503, "服务端升级固件校验失败，请由发布者重新上传") from None
+            db.execute("UPDATE firmware SET downloads = downloads + 1 WHERE code_index = ?", (index,))
+        info = _firmware_info(summary, row["published_at"], row["downloads"] + 1)
+        return {"info": info, "package": base64.b64encode(package).decode("ascii")}
+
 
 def _home_page(store, open_folder_supported):
     lines = []
@@ -169,6 +242,15 @@ def _home_page(store, open_folder_supported):
                  f'{entry["used"]} / {entry["allowance"]}')
         lines.append("<tr>" + "".join(f"<td>{escape(str(cell))}</td>" for cell in cells) + "</tr>")
     rows = "".join(lines) or '<tr><td colspan="5">暂无已发布镜像</td></tr>'
+    firmware_lines = []
+    for entry in store.firmware_entries():
+        summary = json.loads(entry["summary"])
+        published = datetime.fromisoformat(entry["published_at"]).astimezone()
+        cells = (summary.get("name") or "—", burn_code(summary.get("checksum", 0)),
+                 f'{summary.get("size", 0)} 字节', published.strftime("%Y-%m-%d %H:%M:%S"),
+                 entry["downloads"])
+        firmware_lines.append("<tr>" + "".join(f"<td>{escape(str(cell))}</td>" for cell in cells) + "</tr>")
+    firmware_rows = "".join(firmware_lines) or '<tr><td colspan="5">暂无升级固件</td></tr>'
     folder_control = (
         '<form method="post" action="/local/open-folder"><button type="submit">打开文件夹</button></form>'
         if open_folder_supported else '<p>可复制上方路径，在服务所在机器上访问。</p>'
@@ -187,7 +269,10 @@ button{{background:#145d75;color:white;border:0;border-radius:.35rem;padding:.55
 <p>已发布的固件保存在 images.sqlite3 数据库里。</p></section>
 <section><h2>已发布镜像（{len(lines)}）</h2><p>查看此列表不会扣减领取次数。</p><div class="table">
 <table><thead><tr><th>镜像号</th><th>主程序</th><th>说明</th><th>发布时间（本机）</th><th>已领取 / 允许</th></tr></thead>
-<tbody>{rows}</tbody></table></div></section></main></body></html>""".encode("utf-8")
+<tbody>{rows}</tbody></table></div></section>
+<section><h2>烧录器升级固件（{len(firmware_lines)}）</h2><p>按提取码区分，同一提取码重新上传会覆盖原固件。</p>
+<div class="table"><table><thead><tr><th>文件名</th><th>烧录码</th><th>大小</th><th>上传时间（本机）</th><th>已下载</th></tr></thead>
+<tbody>{firmware_rows}</tbody></table></div></section></main></body></html>""".encode("utf-8")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -284,42 +369,57 @@ class Handler(BaseHTTPRequestHandler):
             raise Rejected(400, "请求格式无效")
         return fields
 
+    def _image_request(self, action, publish):
+        request = self.read_json(MAX_JSON_BYTES if publish else 4096)
+        slot = request.get("slot")
+        if type(slot) is not int or not 0 <= slot < 100:
+            raise Rejected(400, "镜像号必须在 000 至 099 之间")
+        code = _code_bytes(request.get("code"))
+        if publish:
+            if hmac.compare_digest(b"Bearer " + code, self.server.publisher_auth):
+                raise Rejected(400, "提取码和发布密钥必须不同")
+            return self.server.store.publish(slot, code, request)
+        if action == "query":
+            if set(request) != {"slot", "code"}:
+                raise Rejected(400, "镜像查询字段无效")
+            return self.server.store.retrieve(slot, code)
+        if set(request) != {"slot", "code", "revision"}:
+            raise Rejected(400, "镜像领取字段无效")
+        revision = request["revision"]
+        revision_bytes(revision)
+        return self.server.store.retrieve(slot, code, revision)
+
     def do_POST(self):
         try:
             if self.path == "/local/open-folder":
                 self._open_folder()
                 return
             version, _, action = self.path.removeprefix("/").partition("/")
-            if version in ("v1", "v2", "v3", "v4") and action in ("publish", "query", "claim"):
+            if version in ("v1", "v2", "v3", "v4") and action in IMAGE_ACTIONS:
                 raise Rejected(409, "镜像接口已升级，请更新 NX Writer 或镜像提取客户端")
-            if version != PROTOCOL_VERSION or action not in ("publish", "query", "claim"):
+            if version != PROTOCOL_VERSION or action not in IMAGE_ACTIONS + FIRMWARE_ACTIONS:
                 raise Rejected(404, "未知的镜像服务接口")
-            publish = action == "publish"
+            publish = action in ("publish", "firmware-publish")
+            firmware = action in FIRMWARE_ACTIONS
             if publish:
                 if not ipaddress.ip_address(self.address_string()).is_loopback:
                     raise Rejected(403, "请通过本机或本机 HTTPS 反向代理发布镜像")
                 bearer = self.headers.get("Authorization", "").encode("latin-1")
                 if not hmac.compare_digest(bearer, self.server.publisher_auth):
                     raise Rejected(403, "发布密钥缺失或错误")
-            request = self.read_json(MAX_JSON_BYTES if publish else 4096)
-            slot = request.get("slot")
-            if type(slot) is not int or not 0 <= slot < 100:
-                raise Rejected(400, "镜像号必须在 000 至 099 之间")
-            code = _code_bytes(request.get("code"))
-            if publish:
-                if hmac.compare_digest(b"Bearer " + code, self.server.publisher_auth):
-                    raise Rejected(400, "提取码和发布密钥必须不同")
-                result = self.server.store.publish(slot, code, request)
-            elif action == "query":
-                if set(request) != {"slot", "code"}:
-                    raise Rejected(400, "镜像查询字段无效")
-                result = self.server.store.retrieve(slot, code)
+            if firmware:
+                request = self.read_json(FIRMWARE_JSON_BYTES if publish else 4096)
+                code = _code_bytes(request.get("code"))
+                if publish:
+                    if hmac.compare_digest(b"Bearer " + code, self.server.publisher_auth):
+                        raise Rejected(400, "提取码和发布密钥必须不同")
+                    result = self.server.store.publish_firmware(code, request)
+                else:
+                    if set(request) != {"code"}:
+                        raise Rejected(400, "升级固件下载字段无效")
+                    result = self.server.store.download_firmware(code)
             else:
-                if set(request) != {"slot", "code", "revision"}:
-                    raise Rejected(400, "镜像领取字段无效")
-                revision = request["revision"]
-                revision_bytes(revision)
-                result = self.server.store.retrieve(slot, code, revision)
+                result = self._image_request(action, publish)
             status = 200
         except Rejected as exc:
             status, result = exc.status, {"error": str(exc)}

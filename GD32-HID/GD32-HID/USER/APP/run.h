@@ -51,6 +51,9 @@ uint8_t app_selection_invalidate(void);
  * id - 0..99；IMAGE_ID_NONE 表示清空选择。
  * 返回 - IMG_OK 或 image_task.h 中的 IMG_ERR_*。 */
 uint8_t image_apply(uint8_t id);
+/* 烧录器固件升级只在待机主界面进行：不在固件/镜像列表和烧录耗时页，也没有烧录。
+ * 返回 - 1=可以接收升级包，0=不在主界面或正在烧录 */
+uint8_t app_fw_update_ready(void);
 /* 在线仿真专用部分：宏为0时不编译；离线SWD/OPT及WinUSB传输继续保留。 */
 #if DAP_ONLINE_ENABLE
 extern EventGroupHandle_t  EventGroupHandle;

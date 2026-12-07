@@ -53,6 +53,22 @@ static uint8_t quota_import_program[BURN_QUOTA_NAME_SIZE];
 static uint8_t quota_write_program[BURN_QUOTA_NAME_SIZE];
 static uint8_t quota_import_consumed;
 
+/* Programmer firmware upgrade. The upload goes to a staging name next to the
+ * Bootloader's input and is renamed only after COMMIT checks the NXS4 header;
+ * the Bootloader authenticates and decrypts every block. The burn selection is
+ * not touched, unlike ordinary OPEN_WRITE uploads. */
+#define FW_UPDATE_STAGING   "0:/update/DAPlink.nxt"
+#define FW_UPDATE_PACKAGE   "0:/update/DAPlink.nxu"
+#define FW_UPDATE_RESULT    "0:/update/result.txt"
+#define FW_UPDATE_OPEN      3U  /* cb_handler.file_opened during the upgrade upload */
+#define FW_HEADER_SIZE      26U
+#define FW_APP_MAX          0x30000UL
+#define FW_PACKAGE_MAX      (FW_HEADER_SIZE + FW_APP_MAX + (FW_APP_MAX / 512U) * 16U)
+#define FW_BOOT_SCAN_END    0xBF40UL /* Bootloader code ends before its key records */
+enum { FW_REJECT_NOT_MAIN = 1, FW_REJECT_BOOTLOADER, FW_REJECT_KEY, FW_REJECT_PACKAGE,
+       FW_REJECT_STORAGE, FW_REJECT_SESSION };
+static volatile uint8_t fw_update_committed;
+
 /* Forward declarations */
 static uint8_t custombulk_init(usb_dev *udev, uint8_t config_index);
 static uint8_t custombulk_deinit(usb_dev *udev, uint8_t config_index);
@@ -82,6 +98,22 @@ static uint16_t safe_strnlen(const char *s, uint16_t max)
 }
 
 /* Raw index banks have no FatFs path; only 0:/download/stg.dat is writable. */
+static uint8_t fw_update_path(const uint8_t *path)
+{
+    static const char dir[] = "update";
+    unsigned i;
+    if(path[0] == '0' && path[1] == ':') path += 2;
+    while(*path == '/' || *path == '\\') path++;
+    for(i = 0; i < sizeof(dir)-1U; ++i) {
+        unsigned c = *path++;
+        if(c >= 'A' && c <= 'Z') c += 'a'-'A';
+        if(c != (unsigned)dir[i]) return 0;
+    }
+    /* FatFs ignores trailing spaces/dots in a path component. */
+    while(*path == '.' || *path == ' ') path++;
+    return *path < ' ' || *path == '/' || *path == '\\';
+}
+
 static uint8_t image_bank_path(const uint8_t *path)
 {
     return (uint8_t)(!strncmp((const char *)path, "0:/img/a/", 9) ||
@@ -240,7 +272,8 @@ uint8_t custombulk_is_busy(void)
 {
     return cb_handler.file_opened || cb_handler.transfer_active || file_request_pending ||
            file_cleanup_pending || staged_algorithm[0] || prepare_request_pending ||
-           prepare_response_pending || prepare_complete_pending || quota_request_pending;
+           prepare_response_pending || prepare_complete_pending || quota_request_pending ||
+           fw_update_committed;
 }
 
 /* Number of USB endpoint events. The main task compares this counter to detect
@@ -360,7 +393,7 @@ static void cmd_open_write(usb_dev *udev, uint8_t *buf, uint16_t len)
        !image_program_name(path + 16U, path_len - 16U) || !file_size || file_size > IMAGE_FW_MAX)) {
         send_response(udev, STATUS_ERR, NULL, 0); return;
     }
-    if (image_bank_path(path)) { send_response(udev, STATUS_ERR, NULL, 0); return; }
+    if (fw_update_path(path) || image_bank_path(path)) { send_response(udev, STATUS_ERR, NULL, 0); return; }
 
 
     /* 先保存选择失效记录；失败或USB复位时不得改动原文件。 */
@@ -400,7 +433,12 @@ static void cmd_write_data(usb_dev *udev, uint8_t *buf, uint16_t len)
     UINT bw;
     FRESULT res;
 
-    if (cb_handler.file_opened != 2) {
+    if (cb_handler.file_opened != 2 && cb_handler.file_opened != FW_UPDATE_OPEN) {
+        send_response(udev, STATUS_ERR, NULL, 0);
+        return;
+    }
+    if (cb_handler.file_opened == FW_UPDATE_OPEN && len > 1 &&
+        cb_handler.bytes_transferred + (uint32_t)(len - 1) > cb_handler.file_size) {
         send_response(udev, STATUS_ERR, NULL, 0);
         return;
     }
@@ -429,6 +467,14 @@ static void cmd_close_file(usb_dev *udev)
     uint8_t writing = (cb_handler.file_opened == 2); /* 只对写上传错误撤销导入，读取关闭不影响已有Checksum。 */
 
     if (cb_handler.file_opened == 0) {
+        send_response(udev, STATUS_OK, NULL, 0);
+        return;
+    }
+    if (cb_handler.file_opened == FW_UPDATE_OPEN) {
+        /* CLOSE cancels an upgrade upload; only COMMIT hands it to the Bootloader. */
+        f_close(&cb_fd);
+        cb_handler.file_opened = 0;
+        (void)f_unlink(FW_UPDATE_STAGING);
         send_response(udev, STATUS_OK, NULL, 0);
         return;
     }
@@ -541,7 +587,7 @@ static void cmd_delete_file(usb_dev *udev, uint8_t *path, uint16_t path_len)
 
     if (path_len >= CB_MAX_PATH) path_len = CB_MAX_PATH - 1;
     path[path_len] = '\0';
-    if (image_bank_path(path)) { send_response(udev, STATUS_ERR, NULL, 0); return; }
+    if (fw_update_path(path) || image_bank_path(path)) { send_response(udev, STATUS_ERR, NULL, 0); return; }
 
 
     /* 先保存选择失效记录；失败或USB复位时不得改动原文件。 */
@@ -564,6 +610,7 @@ static void cmd_mkdir(usb_dev *udev, uint8_t *path, uint16_t path_len)
     path[path_len] = '\0';
 
 
+    if (fw_update_path(path)) { send_response(udev, STATUS_ERR, NULL, 0); return; }
     res = f_mkdir((const TCHAR *)path);
     if(res == FR_OK) oled.Refresh_flag = 1; /* 上位机目录变更后只比较列表字段。 */
     send_response(udev, (res == FR_OK) ? STATUS_OK : STATUS_ERR, NULL, 0);
@@ -591,7 +638,9 @@ static void cmd_rename(usb_dev *udev, uint8_t *buf, uint16_t len)
 {
     FRESULT res;
     uint8_t *old_path = &buf[1];
-    uint16_t old_len = safe_strnlen((const char *)old_path, len - 1);
+    uint16_t old_len;
+    if(len < 4U) { send_response(udev, STATUS_ERR, NULL, 0); return; }
+    old_len = safe_strnlen((const char *)old_path, len - 1);
 
     if (old_len >= len - 2) {
         send_response(udev, STATUS_ERR, NULL, 0);
@@ -599,7 +648,11 @@ static void cmd_rename(usb_dev *udev, uint8_t *buf, uint16_t len)
     }
 
     uint8_t *new_path = &buf[1 + old_len + 1];
-    if (image_bank_path(old_path) || image_bank_path(new_path))
+    if(buf[len - 1U] != 0U) {
+        if(len >= CUSTOMBULK_OUT_PACKET) { send_response(udev, STATUS_ERR, NULL, 0); return; }
+        buf[len] = 0U;
+    }
+    if (fw_update_path(old_path) || fw_update_path(new_path) || image_bank_path(old_path) || image_bank_path(new_path))
     { send_response(udev, STATUS_ERR, NULL, 0); return; }
 
     /* 先保存选择失效记录；失败或USB复位时不得改动原文件。 */
@@ -1181,12 +1234,142 @@ static void cmd_image_get_record(usb_dev *udev, uint8_t *buf, uint16_t len)
     send_response(udev, STATUS_OK, resp, (uint16_t)(1U + n));
 }
 
+/* The installed Bootloader decrypts sealed updates only if it carries this marker. */
+static uint8_t bootloader_supports_sealed_update(void)
+{
+    static const char marker[] = "NXBL-SEALED-UPD1";
+    static uint8_t known, supported;
+    const uint8_t *boot = (const uint8_t *)0x08000000UL;
+    uint32_t i;
+    if(!known) {
+        for(i = 0; i + sizeof(marker) - 1U <= FW_BOOT_SCAN_END; i++) {
+            if(boot[i] == (uint8_t)marker[0] && !memcmp(boot + i, marker, sizeof(marker) - 1U)) {
+                supported = 1; break;
+            }
+        }
+        known = 1;
+    }
+    return supported;
+}
+
+static uint8_t fw_import_idle(void)
+{
+    return (uint8_t)(!cb_handler.file_opened && !staged_algorithm[0] && !image_staged &&
+                     !prepare_request_pending && !prepare_response_pending &&
+                     !prepare_complete_pending && !quota_request_pending);
+}
+
+static void fw_reject(usb_dev *udev, uint8_t reason)
+{
+    send_response(udev, STATUS_ERR, &reason, 1);
+}
+
+/* FW_UPDATE_STATE -> [flags]: 1 main page and idle, 2 Bootloader supports sealed updates, 4 key ready. */
+static void cmd_fw_update_state(usb_dev *udev)
+{
+    uint8_t flags = (uint8_t)((fw_import_idle() && app_fw_update_ready() ? 1U : 0U) |
+                              (bootloader_supports_sealed_update() ? 2U : 0U) |
+                              (secure_image_ready() ? 4U : 0U));
+    send_response(udev, STATUS_OK, &flags, 1);
+}
+
+/* FW_UPDATE_BEGIN [size:4] -> open the staging file; data follows with WRITE_DATA. */
+static void cmd_fw_update_begin(usb_dev *udev, uint8_t *buf, uint16_t len)
+{
+    uint32_t size;
+    FRESULT res;
+    if(len != 5U) { fw_reject(udev, FW_REJECT_PACKAGE); return; }
+    size = buf[1] | ((uint32_t)buf[2] << 8) | ((uint32_t)buf[3] << 16) | ((uint32_t)buf[4] << 24);
+    if(!fw_import_idle()) { send_response(udev, STATUS_BUSY, NULL, 0); return; }
+    if(!app_fw_update_ready()) { fw_reject(udev, FW_REJECT_NOT_MAIN); return; }
+    if(!bootloader_supports_sealed_update()) { fw_reject(udev, FW_REJECT_BOOTLOADER); return; }
+    if(!secure_image_ready()) { fw_reject(udev, FW_REJECT_KEY); return; }
+    if(size < FW_HEADER_SIZE + 8U + 16U || size > FW_PACKAGE_MAX) {
+        fw_reject(udev, FW_REJECT_PACKAGE); return;
+    }
+    res = f_mkdir("0:/update");
+    if(res != FR_OK && res != FR_EXIST) { fw_reject(udev, FW_REJECT_STORAGE); return; }
+    res = f_unlink(FW_UPDATE_RESULT); /* Never acknowledge a stale receipt. */
+    if(res != FR_OK && res != FR_NO_FILE) { fw_reject(udev, FW_REJECT_STORAGE); return; }
+    if(f_open(&cb_fd, FW_UPDATE_STAGING, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) {
+        fw_reject(udev, FW_REJECT_STORAGE); return;
+    }
+    cb_handler.file_opened = FW_UPDATE_OPEN;
+    cb_handler.file_size = size;
+    cb_handler.bytes_transferred = 0;
+    send_response(udev, STATUS_OK, NULL, 0);
+}
+
+/* Header and length only; cb_fd must be closed. */
+static uint8_t fw_package_valid(uint32_t size)
+{
+    uint8_t header[FW_HEADER_SIZE];
+    UINT got = 0;
+    uint32_t length, blocks;
+    uint8_t valid;
+    if(f_open(&cb_fd, FW_UPDATE_STAGING, FA_READ) != FR_OK) return 0;
+    valid = (uint8_t)(f_size(&cb_fd) == size &&
+                      f_read(&cb_fd, header, sizeof(header), &got) == FR_OK && got == sizeof(header));
+    if(f_close(&cb_fd) != FR_OK || !valid) return 0;
+    length = header[22] | ((uint32_t)header[23] << 8) | ((uint32_t)header[24] << 16) |
+             ((uint32_t)header[25] << 24);
+    blocks = (length + 511U) / 512U;
+    return (uint8_t)(!memcmp(header, "NXS4", 4U) && header[20] == 0xFEU && header[21] == 4U &&
+                     length >= 8U && length <= FW_APP_MAX &&
+                     size == FW_HEADER_SIZE + length + blocks * 16U);
+}
+
+/* FW_UPDATE_COMMIT -> close and check the upload, hand it to the Bootloader, then restart. */
+static void cmd_fw_update_commit(usb_dev *udev)
+{
+    uint8_t reason = 0;
+    FRESULT res;
+    if(cb_handler.file_opened != FW_UPDATE_OPEN) { fw_reject(udev, FW_REJECT_SESSION); return; }
+    res = f_close(&cb_fd);
+    cb_handler.file_opened = 0;
+    if(res != FR_OK) reason = FW_REJECT_STORAGE;
+    else if(cb_handler.bytes_transferred != cb_handler.file_size) reason = FW_REJECT_SESSION;
+    else if(!app_fw_update_ready()) reason = FW_REJECT_NOT_MAIN;
+    else if(!fw_package_valid(cb_handler.file_size)) reason = FW_REJECT_PACKAGE;
+    if(!reason) {
+        res = f_unlink(FW_UPDATE_PACKAGE);
+        if((res != FR_OK && res != FR_NO_FILE) || f_rename(FW_UPDATE_STAGING, FW_UPDATE_PACKAGE) != FR_OK)
+            reason = FW_REJECT_STORAGE;
+    }
+    if(reason) {
+        (void)f_unlink(FW_UPDATE_STAGING);
+        fw_reject(udev, reason);
+        return;
+    }
+    fw_update_committed = 1;
+    send_response(udev, STATUS_OK, NULL, 0);
+}
+
+uint8_t custombulk_fw_update_busy(void)
+{
+    return cb_handler.file_opened == FW_UPDATE_OPEN || fw_update_committed;
+}
+
+uint8_t custombulk_fw_update_committed(void)
+{
+    return fw_update_committed;
+}
+
+uint8_t custombulk_fw_update_reboot_ready(void)
+{
+    return (uint8_t)(fw_update_committed && !cb_handler.transfer_active);
+}
+
 /* Command dispatcher */
 static void process_command(usb_dev *udev, uint8_t *buf, uint16_t len)
 {
     if (len == 0) return;
 
     uint8_t cmd = buf[0];
+    if(fw_update_committed || (cb_handler.file_opened == FW_UPDATE_OPEN &&
+       cmd != CMD_WRITE_DATA && cmd != CMD_FW_UPDATE_COMMIT && cmd != CMD_CLOSE_FILE && cmd != CMD_GET_STATUS)) {
+        send_response(udev, STATUS_BUSY, NULL, 0); return;
+    }
     /* 两层拦截：即使请求在状态切换前已收到，也不允许烧录时访问SPI文件系统。 */
     if(g_programming_active && cmd != CMD_GET_STATUS) {
         send_response(udev, STATUS_BUSY, NULL, 0); return;
@@ -1251,6 +1434,15 @@ static void process_command(usb_dev *udev, uint8_t *buf, uint16_t len)
         break;
     case CMD_IMAGE_GET_RECORD:
         cmd_image_get_record(udev, buf, len);
+        break;
+    case CMD_FW_UPDATE_STATE:
+        cmd_fw_update_state(udev);
+        break;
+    case CMD_FW_UPDATE_BEGIN:
+        cmd_fw_update_begin(udev, buf, len);
+        break;
+    case CMD_FW_UPDATE_COMMIT:
+        cmd_fw_update_commit(udev);
         break;
     case CMD_SEALED_IMAGE_READY:
         send_response(udev, len == 1U && secure_image_ready() ? STATUS_OK : STATUS_ERR, NULL, 0);

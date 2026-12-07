@@ -7,6 +7,10 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from firmware_package import MAX_JSON_BYTES as FIRMWARE_JSON_BYTES
+from firmware_package import SUMMARY_FIELDS as FIRMWARE_SUMMARY_FIELDS
+from firmware_package import check_package
+from firmware_package import validate_summary as validate_firmware_summary
 from remote_image import MAX_PACKAGE_BYTES, validate_summary
 from sealed_image import (ASSET_ROLES, SEALED_HEADER, SEALED_SUITE, SEALED_TAG_BYTES,
                           SealedImage, revision_bytes, sealed_size)
@@ -82,6 +86,10 @@ class ImageReader:
         self._opener = build_opener(ProxyHandler({}), _NoRedirect())
 
     def _request(self, action, payload, extra_headers=None):
+        return self._exchange(action, payload, extra_headers, MAX_JSON_BYTES,
+                              lambda message: _check_info(message.get("info"), payload["slot"], action))
+
+    def _exchange(self, action, payload, extra_headers, maximum, check):
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if extra_headers:
             headers.update(extra_headers)
@@ -89,13 +97,13 @@ class ImageReader:
                           data=json.dumps(payload, ensure_ascii=True).encode("ascii"))
         try:
             with self._opener.open(request, timeout=15) as response:
-                raw = response.read(MAX_JSON_BYTES + 1)
-                if len(raw) > MAX_JSON_BYTES:
+                raw = response.read(maximum + 1)
+                if len(raw) > maximum:
                     raise ValueError("服务响应超过长度上限")
                 message = json.loads(raw)
                 if not isinstance(message, dict):
                     raise ValueError("服务响应格式错误")
-                _check_info(message.get("info"), payload["slot"], action)
+                check(message)
                 return message
         except HTTPError as exc:
             with exc:
@@ -126,3 +134,32 @@ class ImageReader:
         except (KeyError, TypeError, ValueError) as exc:
             raise _response_error("claim", f"镜像包校验失败（{exc}）") from exc
         return image, info
+
+    def download_firmware(self, code):
+        """Fetch the sealed programmer firmware published under this extraction code."""
+        message = self._exchange("firmware-download", {"code": code}, None,
+                                 FIRMWARE_JSON_BYTES, check_firmware_message)
+        info = message["info"]
+        try:
+            package = check_package(base64.b64decode(message["package"], validate=True),
+                                    firmware_summary(info))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise RemoteImageError(f"升级固件校验失败（{exc}）") from exc
+        return package, info
+
+
+def firmware_summary(info):
+    return {name: info[name] for name in FIRMWARE_SUMMARY_FIELDS}
+
+
+def check_firmware_message(message):
+    """Check the public firmware record returned by publish and download."""
+    info = message.get("info")
+    if not isinstance(info, dict) or set(info) != FIRMWARE_SUMMARY_FIELDS | {"published_at", "downloads"}:
+        raise ValueError("服务返回的升级固件信息字段无效")
+    validate_firmware_summary(firmware_summary(info))
+    if not isinstance(info["published_at"], str) or not info["published_at"]:
+        raise ValueError("服务未返回升级固件的发布时间")
+    if type(info["downloads"]) is not int or info["downloads"] < 0:
+        raise ValueError("服务返回的下载次数无效")
+    return info

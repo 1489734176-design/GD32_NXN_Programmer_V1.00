@@ -376,6 +376,13 @@ class DAPLinkManager(QMainWindow):
         self.btn_refresh.triggered.connect(self._on_refresh)
         self.toolbar.addAction(self.btn_refresh)
 
+        self.toolbar.addSeparator()
+
+        self.btn_firmware_upload = QAction("上传升级文件", self)
+        self.btn_firmware_upload.setToolTip("选择烧录器固件 DAPlink.bin，加密后上传到镜像服务，客户凭提取码升级。")
+        self.btn_firmware_upload.triggered.connect(self._on_firmware_upload)
+        self.toolbar.addAction(self.btn_firmware_upload)
+
         # ── Central Widget ──
         central = QWidget()
         self.setCentralWidget(central)
@@ -783,6 +790,12 @@ class DAPLinkManager(QMainWindow):
         self.remote_tree.setEnabled(not active)
         self.remote_path_input.setEnabled(not active)
         self._update_toolbar_state()
+
+    def _on_firmware_upload(self):
+        from firmware_upload_dialog import FirmwareUploadDialog
+
+        # Upload uses only the network; the programmer connection is not touched.
+        FirmwareUploadDialog(self).exec_()
 
     def _on_remote_image(self):
         from remote_image_dialog import RemoteImageDialog

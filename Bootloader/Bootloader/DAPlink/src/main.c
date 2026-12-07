@@ -36,6 +36,7 @@ OF SUCH DAMAGE.
 
 usb_dev usb_hid;
 extern uint8_t 	update_flag;
+extern volatile uint8_t usbd_msc_eject_requested;
 
 int main(void)
 {
@@ -60,6 +61,15 @@ int main(void)
 			if(read_key_right)
 			{
 				POWER_OFF;
+				NVIC_SystemReset();
+			}
+			if(usbd_msc_eject_requested)
+			{
+				/* NX Writer ejects the disk after copying update/DAPlink.nxu:
+				 * restart without SW2 so start_up() installs it. */
+				delay_ms(200);
+				usbd_disconnect(&usb_hid);
+				delay_ms(100);
 				NVIC_SystemReset();
 			}
 				

@@ -66,9 +66,27 @@ def _seal_asset(data, fleet_key, revision, slot, role):
     return bytes(output)
 
 
-def seal_image(image, sealing_key, revision):
+def _check_sealing_key(sealing_key):
     if not isinstance(sealing_key, bytes) or len(sealing_key) != 32 or len(set(sealing_key)) == 1:
         raise ValueError("NX Writer 的镜像密封密钥无效，请使用出厂版本")
+
+
+def seal_firmware(app, name, sealing_key, revision):
+    """Seal a programmer DAPlink.bin with the image key; the Bootloader decrypts it."""
+    from firmware_package import (FIRMWARE_ROLE, FIRMWARE_SLOT, check_app_binary,
+                                  display_name)
+
+    _check_sealing_key(sealing_key)
+    checksum = check_app_binary(app)
+    package = _seal_asset(bytes(app), sealing_key, revision.bytes, FIRMWARE_SLOT, FIRMWARE_ROLE)
+    summary = {"name": display_name(name), "size": len(app), "checksum": checksum,
+               "revision": revision.hex, "sealed_suite": SEALED_SUITE,
+               "sealed_size": len(package), "sealed_sha256": hashlib.sha256(package).hexdigest()}
+    return package, summary
+
+
+def seal_image(image, sealing_key, revision):
+    _check_sealing_key(sealing_key)
     summary = dict(image.summary(), revision=revision.hex, sealed_suite=SEALED_SUITE)
     # Authenticate the OPT policy along with the role on every asset.
     policy = SEALED_OPT_PRESENT if image.opt is not None else 0

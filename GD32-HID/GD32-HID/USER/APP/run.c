@@ -2761,6 +2761,36 @@ static void burn_active(uint8_t on)
     taskEXIT_CRITICAL();
 }
 
+/* 主界面：mode 2 且不在烧录耗时页；手动、自动、双通道待机都算。USB 主任务调用。 */
+uint8_t app_fw_update_ready(void)
+{
+    return (uint8_t)(app_data.mode == 2 && !time_page && !g_programming_active && !g_active_burns &&
+                     !g_selection_dirty && !g_selection_save_failed);
+}
+
+/* 升级包已由 USB 提交：显示提示，等上位机读完应答后断开 USB 并复位进 Bootloader。
+ * Bootloader 认证、解密并写入主程序，期间屏幕显示进度。 */
+static void fw_update_service(void)
+{
+    static uint8_t shown;
+    static uint32_t since;
+    if(!custombulk_fw_update_committed()) return;
+    if(!shown)
+    {
+        shown = 1U; since = auto_now_ms();
+        UI_EnterPage(14);
+        show_top(1);
+        UI_TextColor(40, 120, "\xB9\xCC\xBC\xFE\xC9\xFD\xBC\xB6\xD6\xD0", 32, 1, LCD_YELLOW); /* 固件升级中 */
+        UI_TextColor(56, 176, "\xC7\xEB\xCE\xF0\xB6\xCF\xB5\xE7", 32, 1, LCD_RED); /* 请勿断电 */
+    }
+    if(!custombulk_fw_update_reboot_ready() && (uint32_t)(auto_now_ms() - since) < 1500U) return;
+    vTaskDelay(pdMS_TO_TICKS(200));
+    usbd_disconnect(&usb_hid);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    __disable_irq();
+    NVIC_SystemReset();
+}
+
 enum { PROBE_TRIES = 50, PROBE_MAX_DEFERRALS = 3, START_GAP_MS = 100 };
 typedef enum { PROBE_NO_REPLY, PROBE_PRESENT, PROBE_DEFERRED, PROBE_PEER_STARTING } probe_result_t;
 typedef enum { PROBE_REMOVAL, PROBE_ADMISSION, PROBE_CONFIRM } probe_purpose_t;
@@ -2830,7 +2860,6 @@ static void channel_burn(uint8_t ch)
     const char *dot;
 
     burn_time_begin(ch, 1);
-    burn_active(1);
     fs_lock();
     fr = selected_asset_group(&fd, &group);
     fs_unlock();
@@ -3157,6 +3186,12 @@ static void channel_worker(void *arg)
                      "\xB5\xC8\xB4\xFD\xD0\xBE\xC6\xAC");
             continue;
         }
+        /* USB BEGIN/COMMIT also hold the filesystem mutex: whichever starts
+         * first reserves the programmer before the other can change Flash. */
+        fs_lock();
+        if(custombulk_fw_update_busy()) { fs_unlock(); continue; }
+        burn_active(1);
+        fs_unlock();
         channel_burn(ch);
         /* One missed probe is not a removal; keep this result readable. */
         vTaskDelay(pdMS_TO_TICKS((ch ? g_ui_state_b : g_ui_state) == UI_PROGRESS_SUCCESS ? AUTO_OK_MS : AUTO_FAIL_MS));
@@ -3278,6 +3313,13 @@ void run_task(void *pvParameters)
             if(g_note_dirty) { g_note_dirty = 0U; note_load_current(); }
             save_program_selection(); /* 已恢复中断且USB空闲时才持久化，先于自动烧录。 */
             fs_unlock();
+            if(custombulk_fw_update_committed())
+            {
+                /* 已接收升级包：不再刷新界面或开始烧录，等应答送达后复位。 */
+                fw_update_service();
+                vTaskDelay(pdMS_TO_TICKS(5));
+                continue;
+            }
 //			vTaskDelay(1000);
 			switch(app_data.mode)
 			{

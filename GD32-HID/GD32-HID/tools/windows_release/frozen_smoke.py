@@ -65,7 +65,7 @@ def launch(start, expected_class):
                         raise RuntimeError(f'Expected one shown {expected_class}; got {len(matches)}')
                     window, = matches
                     if expected_class == 'CustomerWriter':
-                        controls = ('address', 'slot', 'code', 'query', 'pull', 'details', 'log')
+                        controls = ('address', 'slot', 'code', 'query', 'pull', 'upgrade', 'details', 'log')
                         for name in controls:
                             getattr(window, name)
                         record['customer_controls'] = controls
@@ -76,6 +76,8 @@ def launch(start, expected_class):
                     config = root / 'chip_config.json'
                     algorithm_dir = root / 'algorithms'
                     if expected_class == 'FullWriter':
+                        if window.btn_firmware_upload not in window.toolbar.actions():
+                            raise RuntimeError('Missing firmware upload action')
                         from publisher_secret import load_sealing_key
                         load_sealing_key()
                         record['release_seal_loaded'] = True

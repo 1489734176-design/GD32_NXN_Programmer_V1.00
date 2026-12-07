@@ -1,0 +1,31 @@
+{
+  "ok": true,
+  "expected_window": "CustomerWriter",
+  "cwd": "D:\\mym\\NXN\\6.烧录器\\DAPlink\\.planning\\nx-freeze\\20261207-101118-l6srvw44\\customer-空目录",
+  "extraction_directory": "D:\\mym\\NXN\\6.烧录器\\DAPlink\\.planning\\nx-freeze\\20261207-101118-l6srvw44\\tmp\\_MEI00003c182",
+  "dll": "libusb_package/libusb-1.0.dll",
+  "backend": "usb.backend.libusb1",
+  "qt": "5.15.2",
+  "customer_controls": [
+    "address",
+    "slot",
+    "code",
+    "query",
+    "pull",
+    "upgrade",
+    "details",
+    "log"
+  ],
+  "platform": "offscreen",
+  "window": "CustomerWriter",
+  "title": "NX Writer · 客户镜像工具",
+  "brand_size": [
+    864,
+    224
+  ],
+  "assets": {
+    "nxn_brand.png": "9e90c05448e98674934183ab88f007bd648200fa7675aea1247cfd3df6cb2a14"
+  },
+  "usb_discovery": "disabled",
+  "network": "disabled"
+}

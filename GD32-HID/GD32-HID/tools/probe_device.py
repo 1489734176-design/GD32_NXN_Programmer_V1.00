@@ -50,6 +50,42 @@ STATUS_ERR  = 0x01
 STATUS_BUSY = 0x02
 STATUS_EOF  = 0x03
 
+# Programmer firmware upgrade: the sealed package goes to 0:/update and the
+# Bootloader installs it after the device restarts.
+CMD_FW_UPDATE_STATE = 0x1B
+CMD_FW_UPDATE_BEGIN = 0x1C
+CMD_FW_UPDATE_COMMIT = 0x1D
+FW_STATE_MAIN_PAGE = 0x01
+FW_STATE_BOOTLOADER = 0x02
+FW_STATE_KEY = 0x04
+FW_REJECT_NOT_MAIN = 1
+FW_REJECT_BOOTLOADER = 2
+FW_REJECT_KEY = 3
+FW_REJECT_PACKAGE = 4
+FW_REJECT_STORAGE = 5
+FW_REJECT_SESSION = 6
+FW_REJECT_BUSY = 0x100  # Host-side code for a STATUS_BUSY reply.
+FW_UPDATE_TIMEOUT = 15000  # COMMIT closes, re-reads the header and renames the package.
+_FW_REJECT_TEXT = {
+    FW_REJECT_NOT_MAIN: "烧录器不在主界面",
+    FW_REJECT_BOOTLOADER: "烧录器的 Bootloader 不支持加密升级，需要先在工位用 SWD 更新 Bootloader",
+    FW_REJECT_KEY: "烧录器未开启读保护或镜像密钥记录无效，无法解密升级固件",
+    FW_REJECT_PACKAGE: "烧录器检查升级包的密文头或长度失败",
+    FW_REJECT_STORAGE: "烧录器外部 Flash 写入升级包失败",
+    FW_REJECT_SESSION: "升级包传输未完成",
+    FW_REJECT_BUSY: "烧录器正在传输或烧录",
+}
+
+
+class FirmwareUpdateUnsupported(RuntimeError):
+    """The running programmer application has no firmware upgrade commands."""
+
+
+class FirmwareUpdateRejected(RuntimeError):
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(_FW_REJECT_TEXT.get(reason, f"烧录器拒绝升级（代码 {reason}）"))
+
 
 # ─── USB Device Driver ─────────────────────────────────────────────────────────
 
@@ -417,6 +453,54 @@ class DAPLinkDevice:
         resp = self._send_cmd(bytes([CMD_DELETE_FILE]) + self._fix_path(path).encode('utf-8'))
         if resp[0] != STATUS_OK:
             raise RuntimeError(f"Delete failed: {path}")
+
+    # ── Programmer firmware upgrade ──────────────────────────────────────
+
+    def firmware_update_state(self):
+        """Return main_page/bootloader/key flags; a busy device is not on the main page."""
+        resp = self._send_cmd(bytes([CMD_FW_UPDATE_STATE]))
+        if resp == bytes([STATUS_BUSY]):
+            return dict(main_page=False, bootloader=True, key=True)
+        if len(resp) != 2 or resp[0] != STATUS_OK:
+            raise FirmwareUpdateUnsupported("烧录器主程序不支持在主界面升级")
+        flags = resp[1]
+        return dict(main_page=bool(flags & FW_STATE_MAIN_PAGE),
+                    bootloader=bool(flags & FW_STATE_BOOTLOADER), key=bool(flags & FW_STATE_KEY))
+
+    @staticmethod
+    def _firmware_reply(resp):
+        if resp == bytes([STATUS_OK]):
+            return
+        if resp == bytes([STATUS_BUSY]):
+            raise FirmwareUpdateRejected(FW_REJECT_BUSY)
+        if len(resp) == 2 and resp[0] == STATUS_ERR:
+            raise FirmwareUpdateRejected(resp[1])
+        raise RuntimeError("烧录器的升级应答无效")
+
+    def push_firmware_update(self, package, callback=None):
+        """Upload a sealed firmware package. After COMMIT succeeds the device restarts."""
+        payload = memoryview(package).cast('B')
+        with self._command_lock:
+            self._firmware_reply(self._send_cmd(bytes([CMD_FW_UPDATE_BEGIN]) +
+                                                struct.pack('<I', len(payload))))
+            committed = False
+            try:
+                for offset in range(0, len(payload), MAX_DATA):
+                    chunk = payload[offset:offset + MAX_DATA]
+                    resp = self._send_cmd(bytes([CMD_WRITE_DATA]) + chunk)
+                    if resp != bytes([STATUS_OK]):
+                        raise RuntimeError(f"写入升级包失败（偏移 {offset}）")
+                    if callback:
+                        callback(offset + len(chunk), len(payload))
+                resp = self._send_cmd(bytes([CMD_FW_UPDATE_COMMIT]), timeout=FW_UPDATE_TIMEOUT)
+                self._firmware_reply(resp)
+                committed = True
+            finally:
+                if not committed and self.is_connected():
+                    try:
+                        self._send_cmd(bytes([CMD_CLOSE_FILE]))  # The device deletes the partial package.
+                    except Exception:
+                        pass  # Keep the original transfer error.
 
     # ── Image task protocol ──────────────────────────────────────────────
 

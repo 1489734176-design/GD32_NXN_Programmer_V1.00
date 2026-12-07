@@ -54,7 +54,7 @@ Open the `.uvprojx` in Keil µVision and build there. Key projects:
 - Bootloader: `Bootloader/Bootloader/DAPlink/MDK-ARM/DAPlink.uvprojx`
 - Target FLM algorithm: `_Template-opt/NewDevice.uvprojx`
 
-To update a physical programmer: rename the built `DAPlink.bin` (or `DAPlink-HID.bin` / `DAPlink-WINUSB.bin`) and place it in the device's `update/` directory, then power-cycle (the bootloader picks it up).
+Production programmers use the sealed remote upgrade described below. Do not copy a raw application BIN onto the USB disk; that path is disabled in production. For first-time provisioning, use the paired bootloader and application as described in `GD32-HID/GD32-HID/tools/烧录器出厂配置.md`.
 
 ### Flash-algorithm conversion (`烧录算法转换工具/烧录算法转换工具/`)
 ```bash
@@ -93,10 +93,28 @@ There is no automated test suite; verification is done by flashing real hardware
 
 ## Gotchas
 
-- Chinese-comment source files (`run.c`, `font.h`) are **GBK-encoded** — Keil expects GBK; saving as UTF-8 corrupts existing comments. `tools/gbk_edit.py` does safe GBK find/replace on such files.
+- Several Chinese-comment source files are **GBK-encoded** (e.g. `usbd_custombulk.c/.h`, Bootloader `USER/APP/run.c`, `font.h`) — saving them as UTF-8 corrupts existing comments. `tools/gbk_edit.py` does safe GBK find/replace on such files. The app's `USER/APP/run.c` and `USER/BSP/ui_chinese_font.h` are UTF-8; Chinese strings shown on the LCD are written as GBK `\x..` escapes.
 - Target channel A SWD pin mapping (GD32F103RCT6 board) is `SWCLK=PA15 SWDIO=PC10 nRESET=PC12` in `USER/DAPlink/DAP_config.h`; channel B pins (`PB15/PC6/PC8`) are defined but not implemented yet.
 - The flashing flow races to grab SWD before the target firmware can disable the debug port (retry loop in `run.c` `mode2()`), and `EraseChip` writes RDP key `0x5AA5` to *un*-protect before mass-erasing a previously encrypted chip.
 
+
+## Programmer firmware remote upgrade
+
+- NX Writer 「上传升级文件」 (`tools/firmware_upload_dialog.py`) seals `DAPlink.bin`
+  as one NXS4 asset with slot `0xFE`, role 4 (`firmware_package.py`,
+  `publisher_seal.seal_firmware`) and posts it to `/v5/firmware-publish`, keyed
+  only by the 提取码. 烧录码 = byte-sum SUM32 of the plain BIN.
+- Customer 「固件升级」 (`firmware_upgrade.py`): main page → WinUSB commands
+  `0x1B` STATE / `0x1C` BEGIN / `0x1D` COMMIT write `0:/update/DAPlink.nxu`
+  (not OPEN_WRITE, which clears the burn selection), then the app resets. In
+  Bootloader USB-disk mode (SW2 held) the host copies the file and ejects; the
+  SCSI eject resets the Bootloader.
+- The Bootloader (`USER/APP/sealed_update.c`) authenticates every block with
+  the fleet key at `0x0800BF80` (RDP required), installs, and writes
+  `0:/update/result.txt`. Pending marker word: `0x0803D800`. Hosts detect it via
+  the `NXBL-SEALED-UPD1` marker (app scan) or MSC bcdDevice `0x0200`.
+- The plain `update/DAPlink.bin` USB path exists only with `NX_RAW_BIN_UPDATE`.
+  Existing units need one SWD flash of the new Bootloader.
 
 ## Chinese 烧录说明 (per-image note glyphs)
 

@@ -655,6 +655,11 @@
               <FilePath>..\..\USER\APP\secure_update.c</FilePath>
             </File>
             <File>
+              <FileName>sealed_update.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\..\USER\APP\sealed_update.c</FilePath>
+            </File>
+            <File>
               <FileName>quota_auth.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\..\..\..\GD32-HID\GD32-HID\USER\APP\quota_auth.c</FilePath>

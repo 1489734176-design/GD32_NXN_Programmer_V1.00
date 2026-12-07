@@ -37,6 +37,9 @@ OF SUCH DAMAGE.
 #include "usbd_msc_bbb.h"
 #include "usbd_msc_scsi.h"
 
+/* Set by START STOP UNIT (eject); main() polls it. */
+volatile uint8_t usbd_msc_eject_requested = 0U;
+
 /* USB mass storage page 0 inquiry data */
 const uint8_t msc_page00_inquiry_data[] = 
 {
@@ -450,6 +453,11 @@ static inline int8_t scsi_start_stop_unit (usb_dev *udev, uint8_t lun, uint8_t *
     usbd_msc_handler *msc = (usbd_msc_handler *)udev->class_data[USBD_MSC_INTERFACE];
 
     msc->bbb_datalen = 0U;
+
+    /* LOEJ=1, START=0: the host ejected the disk. main() restarts to install updates. */
+    if ((params[4] & 0x03U) == 0x02U) {
+        usbd_msc_eject_requested = 1U;
+    }
 
     return 0;
 }

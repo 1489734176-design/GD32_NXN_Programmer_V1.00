@@ -43,6 +43,7 @@ _nx_release_seal.py
 /output/nx-unbound-image-release/
 /output/nx-usb-upgrade-release/
 /output/nx-raw-usb-dev-release/
+/output/nx-firmware-upgrade-*/
 
 # ===== 资料目录下的 Keil 编译中间产物 =====
 资料/**/Objects/

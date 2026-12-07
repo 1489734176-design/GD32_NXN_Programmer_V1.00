@@ -3,6 +3,7 @@
 #include "stdio.h"
 #include "string.h"
 #include "ff.h"
+#include "sealed_update.h"
 #if defined(NX_USB_AUTH_UPDATE)
 #include "secure_update.h"
 #endif
@@ -98,10 +99,69 @@ static void start_protected_app(void)
 }
 
 #endif
+static uint8_t app_image_valid(void)
+{
+	uint32_t sp = *(vu32*)FLASH_APP_ADDR;
+	uint32_t reset = *(vu32*)(FLASH_APP_ADDR + 4);
+	return sp > 0x20000000U && sp <= 0x2000C000U && (sp & 7U) == 0U &&
+	       (reset & 1U) != 0U && reset >= FLASH_APP_ADDR && reset < 0x0803C000U;
+}
+
+/* Progress line used by both sealed update passes (phase 0 verify, 1 write). */
+static void sealed_progress(uint8_t phase, uint32_t done, uint32_t total)
+{
+	uint8_t d = (uint8_t)(total ? done * 100U / total : 100U);
+	OLED_ShowString(32, 0, (uint8_t *)(phase ? "WRITING...     " : "VERIFYING...   "), 8, 1);
+	sprintf((char*)data, "[%6lu/%6lu]", (unsigned long)done, (unsigned long)total);
+	OLED_ShowString(48, 19, data, 8, 1);
+	sprintf((char*)data, "           %3d%% ", d);
+	OLED_ShowString(56, 19, data, 8, 1);
+	data[d / 10U + 1U] = '\0';
+	OLED_ShowString(56, 19, data, 8, 0);
+	OLED_Refresh();
+}
+
+/* Install update/DAPlink.nxu sealed by NX Writer, then leave update/result.txt
+ * for the host. The application area changes only after every block authenticates. */
+static void apply_sealed_update(void)
+{
+	static FILINFO info;
+	uint32_t checksum = 0U;
+	sealed_update_result_t result;
+	const char *text;
+
+	if(f_stat(SEALED_UPDATE_PATH, &info) != FR_OK)
+		return;
+	OLED_Clear();
+	OLED_ShowString(0, 0, (uint8_t *)"FW UPDATE", 8, 1);
+	OLED_ShowString(8, 0, (uint8_t *)"DO NOT POWER OFF", 8, 1);
+	OLED_Refresh();
+	result = sealed_update_apply(&checksum, sealed_progress);
+	sealed_update_finish(result, checksum);
+	switch(result)
+	{
+	case SEALED_UPDATE_OK:       text = "UPDATE OK      "; break;
+	case SEALED_UPDATE_NO_KEY:   text = "NO KEY OR RDP  "; break;
+	case SEALED_UPDATE_INVALID:  text = "UPDATE REJECTED"; break;
+	case SEALED_UPDATE_IO_ERROR: text = "READ ERROR     "; break;
+	default:                     text = "FLASH ERROR    "; break;
+	}
+	OLED_ShowString(32, 0, (uint8_t *)text, 8, 1);
+	if(result == SEALED_UPDATE_OK)
+	{
+		sprintf((char*)data, "CS:%08lX", (unsigned long)checksum);
+		OLED_ShowString(16, 0, data, 8, 1);
+	}
+	OLED_Refresh();
+	delay_ms(result == SEALED_UPDATE_OK ? 1500U : 3000U);
+}
+
 void start_up(void)
 {
 	uint8_t ret;
+#if defined(NX_RAW_BIN_UPDATE)
 	uint32_t ulReadNum;
+#endif
 	pwr_init();
 #if defined(NX_USB_AUTH_UPDATE)
 
@@ -127,7 +187,14 @@ void start_up(void)
 	{
 		OLED_ShowString(56, 0, "FATFS FAIL", 8, 1);
 	}
-	else
+	else if(!read_key_left)
+	{
+		apply_sealed_update();
+	}
+/* Plain DAPlink.bin from the USB disk is a development entry; release builds
+ * accept only sealed DAPlink.nxu packages. */
+#if defined(NX_RAW_BIN_UPDATE)
+	if(ret == FR_OK)
 	{
 		ret = f_open(&fd, "0:/update/DAPlink.bin", FA_READ);
 		if(ret == FR_OK)
@@ -220,8 +287,14 @@ void start_up(void)
 		OLED_ShowString(16, 0, data, 8, 1);
 	}
 	
+#endif
+	/* An interrupted sealed update or a missing application waits in USB update mode. */
+	if(update_flag == 0U && (sealed_update_pending() || !app_image_valid()))
+		update_flag = 2;
 	if(read_key_left)
 		update_flag = 2;
+	if(update_flag == 2)
+		OLED_ShowString(0, 0, (uint8_t *)"USB UPDATE MODE", 8, 1);
 	
 	OLED_Refresh();
 
@@ -230,16 +303,19 @@ void start_up(void)
 
 void run(void)
 {
+#if defined(NX_RAW_BIN_UPDATE)
 	uint8_t ret;
 	uint8_t d;
 	uint32_t i;
 	uint32_t ulReadNum;
+#endif
 #if defined(NX_USB_AUTH_UPDATE)
 	if (update_flag == UPDATE_LOCKED_NO_APP)
 		return;
 #endif
 	while(1)
 	{
+#if defined(NX_RAW_BIN_UPDATE)
 		if(update_flag == 1)
 		{
 			ret = f_open(&fd, "0:/update/DAPlink.bin", FA_READ);
@@ -279,6 +355,7 @@ void run(void)
 			else
 				OLED_ShowString(56, 0, "BIN FAIL", 8, 1);
 		}
+#endif
 		
 		iap_load_app(FLASH_APP_ADDR); //Ìø×ªAPP³ÌÐò
 		while(1);
