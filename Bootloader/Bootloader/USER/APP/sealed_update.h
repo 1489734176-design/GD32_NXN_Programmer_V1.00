@@ -15,7 +15,10 @@ typedef enum {
     SEALED_UPDATE_NO_KEY,       /* image key record invalid or read protection off */
     SEALED_UPDATE_INVALID,      /* header, length, tag or vector table rejected */
     SEALED_UPDATE_IO_ERROR,
-    SEALED_UPDATE_FLASH_ERROR
+    SEALED_UPDATE_FLASH_ERROR,
+    SEALED_UPDATE_RDP_OFF = 6,
+    SEALED_UPDATE_BAD_OPTIONS,
+    SEALED_UPDATE_BAD_RECORD
 } sealed_update_result_t;
 
 /* phase 0 authenticates the whole package, phase 1 writes the application. */

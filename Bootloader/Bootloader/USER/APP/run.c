@@ -138,10 +138,13 @@ static void apply_sealed_update(void)
 	OLED_Refresh();
 	result = sealed_update_apply(&checksum, sealed_progress);
 	sealed_update_finish(result, checksum);
+	OLED_Clear(); /* Discard the in-progress power warning before showing the result. */
 	switch(result)
 	{
 	case SEALED_UPDATE_OK:       text = "UPDATE OK      "; break;
-	case SEALED_UPDATE_NO_KEY:   text = "NO KEY OR RDP  "; break;
+	case SEALED_UPDATE_RDP_OFF:     text = "RDP OFF"; break;
+	case SEALED_UPDATE_BAD_OPTIONS: text = "OPTION BYTE ERR"; break;
+	case SEALED_UPDATE_BAD_RECORD:  text = "KEY RECORD ERR"; break;
 	case SEALED_UPDATE_INVALID:  text = "UPDATE REJECTED"; break;
 	case SEALED_UPDATE_IO_ERROR: text = "READ ERROR     "; break;
 	default:                     text = "FLASH ERROR    "; break;
@@ -293,8 +296,13 @@ void start_up(void)
 		update_flag = 2;
 	if(read_key_left)
 		update_flag = 2;
-	if(update_flag == 2)
+	if(update_flag == 2) {
 		OLED_ShowString(0, 0, (uint8_t *)"USB UPDATE MODE", 8, 1);
+		if(sealed_update_pending())
+			OLED_ShowString(16, 0, (uint8_t *)"UPDATE INCOMPLETE", 8, 1);
+		else if(!app_image_valid())
+			OLED_ShowString(16, 0, (uint8_t *)"NO VALID APP", 8, 1);
+	}
 	
 	OLED_Refresh();
 

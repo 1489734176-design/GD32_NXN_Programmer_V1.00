@@ -66,27 +66,30 @@ static uint32_t record_crc(const volatile uint8_t *bytes, uint32_t length)
 }
 
 /* The key is used only while read protection hides it, as in the application. */
-static uint8_t read_fleet_key(uint8_t key[KEY_SIZE])
+static sealed_update_result_t read_fleet_key(uint8_t key[KEY_SIZE])
 {
     static const uint8_t magic[FLEET_KEY_OFFSET] = {'N', 'X', 'F', 'L', 'E', 'E', 'T', '1'};
     const volatile uint8_t *record = (const volatile uint8_t *)FLEET_RECORD_ADDR;
     uint32_t stored = 0U, i;
     uint8_t any = 0U, all = 0xFFU;
 
-    if ((FMC_OBSTAT & (FMC_OBSTAT_SPC | FMC_OBSTAT_OBERR)) != FMC_OBSTAT_SPC)
-        return 0;
+    uint32_t options = FMC_OBSTAT;
+    if (options & FMC_OBSTAT_OBERR)
+        return SEALED_UPDATE_BAD_OPTIONS;
+    if (!(options & FMC_OBSTAT_SPC))
+        return SEALED_UPDATE_RDP_OFF;
     for (i = 0; i < FLEET_KEY_OFFSET; ++i) {
         if (record[i] != magic[i])
-            return 0;
+            return SEALED_UPDATE_BAD_RECORD;
     }
     for (i = FLEET_CRC_OFFSET + 4U; i < FLEET_RECORD_SIZE; ++i) {
         if (record[i] != 0xFFU)
-            return 0;
+            return SEALED_UPDATE_BAD_RECORD;
     }
     for (i = 0; i < 4U; ++i)
         stored |= (uint32_t)record[FLEET_CRC_OFFSET + i] << (8U * i);
     if (record_crc(record, FLEET_CRC_OFFSET) != stored)
-        return 0;
+        return SEALED_UPDATE_BAD_RECORD;
     for (i = 0; i < KEY_SIZE; ++i) {
         key[i] = record[FLEET_KEY_OFFSET + i];
         any |= key[i];
@@ -94,9 +97,9 @@ static uint8_t read_fleet_key(uint8_t key[KEY_SIZE])
     }
     if (any == 0U || all == 0xFFU) {
         clear_bytes(key, KEY_SIZE);
-        return 0;
+        return SEALED_UPDATE_BAD_RECORD;
     }
-    return 1;
+    return SEALED_UPDATE_OK;
 }
 
 /* RFC 5869 HKDF-SHA256, identical to publisher_seal._seal_asset. */
@@ -376,11 +379,10 @@ sealed_update_result_t sealed_update_apply(uint32_t *checksum, sealed_update_pro
 
     result = open_package(&size);
     if (result == SEALED_UPDATE_OK) {
-        if (read_fleet_key(fleet_key)) {
+        result = read_fleet_key(fleet_key);
+        if (result == SEALED_UPDATE_OK) {
             derive_keys(fleet_key);
             result = scan_pages(size, 0U, &different, &sum, progress);
-        } else {
-            result = SEALED_UPDATE_NO_KEY;
         }
         clear_bytes(fleet_key, sizeof(fleet_key));
     }
@@ -418,7 +420,8 @@ void sealed_update_finish(sealed_update_result_t result, uint32_t checksum)
         return;
     /* Keep the package after read or flash errors so the next start retries it. */
     if (result == SEALED_UPDATE_OK || result == SEALED_UPDATE_INVALID ||
-        result == SEALED_UPDATE_NO_KEY)
+        result == SEALED_UPDATE_RDP_OFF || result == SEALED_UPDATE_BAD_OPTIONS ||
+        result == SEALED_UPDATE_BAD_RECORD)
         (void)f_unlink(SEALED_UPDATE_PATH);
     if (result == SEALED_UPDATE_OK)
         length = sprintf(line, "%s OK %08lX\r\n", marker, (unsigned long)checksum);

@@ -1,5 +1,6 @@
 """Programmer firmware upgrade: sealing, image service endpoints, customer flow and USB commands."""
 import base64
+from contextlib import contextmanager
 import os
 import struct
 import tempfile
@@ -7,14 +8,14 @@ import time
 import unittest
 import uuid
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from firmware_package import (APP_LIMIT, DEVICE_HINT, FIRMWARE_ROLE, FIRMWARE_SLOT, burn_code,
                               check_app_binary, check_package)
-from firmware_upgrade import (BOOT_SEALED_BCD, OLD_BOOT_TEXT, OLD_SERVER_TEXT, AppTarget, DiskTarget,
-                              UpgradeError, find_target, parse_result, upgrade_firmware)
+from firmware_upgrade import (BOOT_SEALED_BCD, OLD_BOOT_TEXT, OLD_SERVER_TEXT, RESULT_LIMIT, AppTarget,
+                              DiskTarget, UpgradeError, find_target, parse_result, upgrade_firmware, wait_result)
 from image_reader import ImageReader, RemoteImageRejected
 from probe_device import (CMD_CLOSE_FILE, CMD_FW_UPDATE_BEGIN, CMD_FW_UPDATE_COMMIT, CMD_WRITE_DATA,
                           DAPLinkDevice, FW_REJECT_NOT_MAIN, FirmwareUpdateRejected,
@@ -29,6 +30,7 @@ from test_remote_image_server import running
 KEY = bytes(range(32))
 APP = struct.pack("<II", 0x2000A000, 0x0800C000 + 0x1F1) + bytes((n * 13 + 5) % 256 for n in range(3000))
 CHECKSUM = sum(APP) & 0xFFFFFFFF
+SERIAL = "123456789ABC"
 
 
 class PackageTests(unittest.TestCase):
@@ -131,15 +133,18 @@ class ServiceTests(unittest.TestCase):
 
 
 class FakeDevice:
-    def __init__(self, state=None, present=True, unsupported=False, result=None, reject=None):
+    def __init__(self, state=None, present=True, unsupported=False, result=None, reject=None, serial=None):
         self.state = state or dict(main_page=True, bootloader=True, key=True)
         self.present, self.unsupported, self.result, self.reject = present, unsupported, result, reject
+        self.serial, self.identity = serial, None
         self.pushed = None
         self.closed = 0
 
     def connect(self):
-        if not self.present:
+        identity = ("serial", self.serial) if self.serial else None
+        if not self.present or (self.identity is not None and self.identity != identity):
             raise ConnectionError("未找到烧录器")
+        self.identity = identity
 
     def disconnect(self):
         self.closed += 1
@@ -156,6 +161,7 @@ class FakeDevice:
 
     def pull_bytes(self, path, maximum):
         assert path == "/update/result.txt"
+        assert maximum == RESULT_LIMIT
         if self.result is None:
             raise RuntimeError("missing")
         return self.result
@@ -191,8 +197,9 @@ class FlowTests(unittest.TestCase):
     def run_flow(self, factory, reader=None, volumes=(), versions=None, eject=True):
         lines = []
         reader = reader or FakeReader()
-        result = upgrade_firmware(reader, "code", factory, lines.append, volumes=lambda: list(volumes),
-                                  boot_versions=lambda: versions, eject=lambda root: eject,
+        result = upgrade_firmware(reader, "code", factory, lines.append,
+                                  volumes=volumes if callable(volumes) else lambda: list(volumes),
+                                  boot_versions=lambda: versions, eject=eject if callable(eject) else lambda root: eject,
                                   sleep=lambda seconds: None, clock=iter(range(10_000)).__next__)
         return result, lines, reader
 
@@ -204,8 +211,10 @@ class FlowTests(unittest.TestCase):
         return reader
 
     def test_main_page_upload_waits_for_the_bootloader_result(self):
-        app = FakeDevice()
-        result, lines, reader = self.run_flow(Factory(app, FakeDevice(present=False), FakeDevice(result=ok())))
+        app = FakeDevice(serial=SERIAL)
+        devices = Factory(app, FakeDevice(present=False), FakeDevice(serial="000000000000", result=ok(0)),
+                          FakeDevice(serial=SERIAL, result=ok()))
+        result, lines, reader = self.run_flow(devices, volumes=lambda: self.fail("unexpected disk scan"))
         self.assertEqual(result, CHECKSUM)
         self.assertEqual(app.pushed, reader.package)
         self.assertTrue(app.closed)
@@ -236,16 +245,106 @@ class FlowTests(unittest.TestCase):
             root = Path(folder)
             (root / "update").mkdir()
             (root / "update" / "result.txt").write_bytes(ok(0))
-            factory = Factory(FakeDevice(present=False), FakeDevice(present=False), FakeDevice(result=ok()))
-            result, lines, reader = self.run_flow(factory, volumes=[DiskTarget(root, root)], versions=[BOOT_SEALED_BCD])
+            disk = DiskTarget(root, root, serial=SERIAL)
+            factory = Factory(FakeDevice(present=False), FakeDevice(present=False), FakeDevice(serial=SERIAL, result=ok()))
+            result, lines, reader = self.run_flow(factory, volumes=[disk], versions=[BOOT_SEALED_BCD])
             self.assertEqual(result, CHECKSUM)
             self.assertEqual((root / "update" / "DAPlink.nxu").read_bytes(), reader.package)
             self.assertFalse((root / "update" / "result.txt").exists())
             self.assertFalse((root / "update" / "DAPlink.nxt").exists())
             self.assertTrue(any("已弹出U盘" in line for line in lines))
-            factory = Factory(FakeDevice(present=False), FakeDevice(result=ok()))
-            _, lines, _ = self.run_flow(factory, volumes=[DiskTarget(root, root)], versions=None, eject=False)
+            factory = Factory(FakeDevice(present=False), FakeDevice(serial=SERIAL, result=ok()))
+            _, lines, _ = self.run_flow(factory, volumes=[disk], versions=None, eject=False)
             self.assertTrue(any("复位键" in line for line in lines))
+
+    def test_bootloader_only_returns_fresh_error_on_its_pinned_volume(self):
+        with tempfile.TemporaryDirectory() as folder:
+            guid = Path(folder)
+            original = DiskTarget(guid / "old-letter", guid, serial=SERIAL)
+            returned = DiskTarget(guid / "new-letter", guid, serial=SERIAL)
+            (guid / "update").mkdir()
+            receipt = guid / "update" / "result.txt"
+            receipt.write_bytes(ok())  # Even an old receipt for this exact package must not succeed.
+
+            def scans():
+                yield [original]  # selection
+                yield [original]  # install
+                self.assertFalse(receipt.exists())
+                yield []
+                yield [returned]  # report not readable yet
+                receipt.write_bytes(b"NXBL-SEALED-UPD1 ERR 2\r\n")
+                yield [returned]
+
+            with self.assertRaisesRegex(UpgradeError, "RDP.*密钥.*ERR 2.*联系供应商"):
+                self.run_flow(Factory(), volumes=scans().__next__)
+
+    def test_disk_ok_still_requires_the_expected_checksum(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for checksum in (CHECKSUM, CHECKSUM ^ 1):
+                def eject(path):
+                    (path / "update" / "result.txt").write_bytes(ok(checksum))
+                    return True
+
+                with self.subTest(checksum=checksum):
+                    disk = DiskTarget(root, root)
+                    if checksum == CHECKSUM:
+                        self.assertEqual(self.run_flow(Factory(), volumes=[disk], eject=eject)[0], checksum)
+                    else:
+                        with self.assertRaisesRegex(UpgradeError, "不一致"):
+                            self.run_flow(Factory(), volumes=[disk], eject=eject)
+
+    def test_absent_swapped_or_ambiguous_disks_are_never_opened(self):
+        root = Path("unused")
+        disk = DiskTarget(root, root, serial=SERIAL)
+        swapped = DiskTarget(root, root, serial="000000000000")
+        serialless_mount = DiskTarget(root, root, devnum=42)
+        for original, scan in ((disk, []), (disk, [root]), (disk, [swapped]),
+                               (disk, [DiskTarget(root, root / "other-guid", serial=SERIAL)]),
+                               (disk, [disk, swapped]), (serialless_mount, [serialless_mount])):
+            with self.subTest(scan=scan), patch("firmware_upgrade._pinned_mount") as pin:
+                other_app = FakeDevice(serial=swapped.serial, result=ok())
+                with self.assertRaisesRegex(UpgradeError, "超时"):
+                    wait_result(Factory(other_app), 3, disk=original, volumes=lambda: scan,
+                                sleep=lambda _: None, clock=iter(range(10)).__next__)
+                pin.assert_not_called()
+
+    def test_linux_remount_reads_through_the_new_pin(self):
+        original = DiskTarget(Path("old"), Path("old"), devnum=1, serial=SERIAL)
+        returned = DiskTarget(Path("new"), Path("new"), devnum=2, serial=SERIAL)
+        with tempfile.TemporaryDirectory() as folder:
+            pinned = Path(folder)
+            (pinned / "update").mkdir()
+            (pinned / "update" / "result.txt").write_bytes(ok())
+            attempts = []
+
+            @contextmanager
+            def pin(disk):
+                attempts.append(disk)
+                if len(attempts) == 1:
+                    raise UpgradeError("mount changed during open")
+                yield pinned
+
+            with patch("firmware_upgrade._pinned_mount", pin):
+                result = wait_result(Factory(), 4, disk=original, volumes=lambda: [returned],
+                                     sleep=lambda _: None, clock=iter(range(10)).__next__)
+            self.assertEqual(result, CHECKSUM)
+            self.assertEqual(attempts, [returned, returned])
+
+    def test_disk_receipt_is_bounded_and_rejects_a_valid_prefix(self):
+        disk = DiskTarget(Path("unused"), Path("unused"), serial=SERIAL)
+        payload = ok().ljust(RESULT_LIMIT, b" ") + b"X" * 4096
+        with patch.object(Path, "open", mock_open(read_data=payload)) as opened:
+            with self.assertRaisesRegex(UpgradeError, "过大"):
+                wait_result(Factory(), 3, disk=disk, volumes=lambda: [disk],
+                            sleep=lambda _: None, clock=iter(range(10)).__next__)
+            opened().read.assert_called_once_with(RESULT_LIMIT + 1)
+
+    def test_app_reports_specific_factory_faults(self):
+        for code, text in ((2, "RDP.*密钥"), (6, "未开启读保护"), (7, "OBERR"), (8, "密钥记录无效")):
+            report = f"NXBL-SEALED-UPD1 ERR {code}\r\n".encode()
+            with self.subTest(code=code), self.assertRaisesRegex(UpgradeError, text + ".*联系供应商"):
+                self.run_flow(Factory(FakeDevice(serial=SERIAL), FakeDevice(serial=SERIAL, result=report)))
 
     def test_volume_changed_during_download_never_writes(self):
         with tempfile.TemporaryDirectory() as folder:

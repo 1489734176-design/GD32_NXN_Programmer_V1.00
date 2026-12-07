@@ -3,7 +3,7 @@
 The programmer accepts the sealed package either from its main page (WinUSB
 commands) or from the Bootloader USB disk (hold SW2 while powering up or while
 pressing reset). Either way the Bootloader authenticates, decrypts and installs
-it, then writes update/result.txt, which is read back once the new firmware runs.
+it, then writes update/result.txt, available from the app or the returning Bootloader disk.
 """
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -28,12 +28,17 @@ PACKAGE_NAME = "DAPlink.nxu"
 STAGING_NAME = "DAPlink.nxt"
 RESULT_NAME = "result.txt"
 RESULT_DEVICE_PATH = "/update/" + RESULT_NAME
+RESULT_LIMIT = 128
 RESULT_PATTERN = re.compile(r"NXBL-SEALED-UPD1 (?:OK ([0-9A-F]{8})|ERR ([0-9]+))")
 RESULT_TEXT = {
-    2: "烧录器未开启读保护或镜像密钥记录无效，升级包已丢弃，原固件未改动",
+    2: "烧录器未开启读保护（RDP）或镜像密钥记录无效（ERR 2）。升级包已丢弃，原固件未改动。"
+       "请联系供应商核查烧录器的读保护和出厂密钥记录",
     3: "升级包认证失败（不是本批烧录器的固件或文件已损坏），已丢弃，原固件未改动",
     4: "Bootloader 读取升级包失败，下次开机会重试",
     5: "写入主程序失败，请让烧录器进入升级界面后重新升级",
+    6: "烧录器未开启读保护（RDP，ERR 6），请联系供应商核查烧录器的读保护配置",
+    7: "烧录器的选项字节无效（OBERR，ERR 7），请联系供应商检查选项字节",
+    8: "烧录器的出厂密钥记录无效（ERR 8），请联系供应商重新配置镜像密钥",
 }
 OLD_SERVER_TEXT = "镜像服务版本过旧，不支持升级固件，请联系发布方更新镜像服务"
 NO_KEY_TEXT = "烧录器未开启读保护或镜像密钥记录无效，无法解密升级固件，请联系供应商"
@@ -304,6 +309,8 @@ def eject_volume(root):
 
 
 def parse_result(data):
+    if len(data) > RESULT_LIMIT:
+        raise UpgradeError("升级结果文件过大，格式无效，请查看烧录器屏幕")
     match = RESULT_PATTERN.fullmatch(data.decode("ascii", errors="replace").strip())
     if not match:
         raise UpgradeError("升级结果文件格式无效，请查看烧录器屏幕")
@@ -313,12 +320,43 @@ def parse_result(data):
     raise UpgradeError("升级失败：" + RESULT_TEXT.get(code, f"Bootloader 返回错误 {code}"))
 
 
-def wait_result(device_factory, timeout, *, identity=None, sleep=time.sleep, clock=time.monotonic, poll=1.5):
-    """Wait for the new firmware to enumerate and return the installed 烧录码."""
+def _disk_result(target, volumes):
+    """Read only from the verified volume where install_to_disk cleared the old report."""
+    try:
+        candidates = volumes()
+        if len(candidates) != 1 or not isinstance(candidates[0], DiskTarget):
+            return None
+        disk = candidates[0]
+        if disk.serial != target.serial:
+            return None
+        if target.devnum is None:
+            # Windows volume GUID, not the drive letter.
+            if disk.devnum is not None or disk.path != target.path:
+                return None
+        elif disk.devnum is None or not target.serial:
+            # Linux mount points and device numbers may be reused after unplug.
+            return None
+        with _pinned_mount(disk) as root, (root / "update" / RESULT_NAME).open("rb") as report:
+            return report.read(RESULT_LIMIT + 1)
+    except (OSError, UpgradeError):
+        return None  # Not mounted yet, changed during open, or report not available.
+
+
+def wait_result(device_factory, timeout, *, identity=None, disk=None, volumes=programmer_volumes,
+                sleep=time.sleep, clock=time.monotonic, poll=1.5):
+    """Wait for a receipt from the returning programmer, without resending the package."""
     deadline = clock() + timeout
+    if disk is not None:
+        identity = ("serial", disk.serial) if disk.serial else None
     reconnected = False
     while clock() < deadline:
         sleep(poll)
+        if disk is not None:
+            data = _disk_result(disk, volumes)
+            if data is not None:
+                return parse_result(data)
+            if identity is None:
+                continue  # No serial links this disk to an app.
         device = device_factory()
         if identity is not None:
             device.identity = identity  # DAPLinkDevice.connect filters by serial or port.
@@ -326,7 +364,7 @@ def wait_result(device_factory, timeout, *, identity=None, sleep=time.sleep, clo
             try:
                 device.connect()
                 reconnected = True
-                data = device.pull_bytes(RESULT_DEVICE_PATH, 128)
+                data = device.pull_bytes(RESULT_DEVICE_PATH, RESULT_LIMIT)
             except (RuntimeError, OSError):
                 continue  # Re-enumeration, BUSY or result not yet readable. Never resend the package.
             except ValueError as exc:
@@ -335,6 +373,8 @@ def wait_result(device_factory, timeout, *, identity=None, sleep=time.sleep, clo
         finally:
             _close(device)
     reason = "烧录器已重新连接，但等待升级结果超时" if reconnected else "等待烧录器重新连接超时"
+    if disk is not None:
+        reason = "等待所选烧录器返回本次升级结果超时"
     raise UpgradeError(reason + "，请查看烧录器屏幕上的升级结果")
 
 
@@ -355,6 +395,7 @@ def upgrade_firmware(reader, code, device_factory, log, *, progress=None,
             raise
         expected = info["checksum"]
         log(f"已提取升级固件 {info['name']}，烧录码 {burn_code(expected)}，{info['size']} 字节。")
+        identity = None
         if isinstance(target, AppTarget):
             log("正在写入烧录器…")
             try:
@@ -377,14 +418,15 @@ def upgrade_firmware(reader, code, device_factory, log, *, progress=None,
                 raise UpgradeError("烧录器升级界面U盘已断开或更换，未写入。" + DEVICE_HINT)
             with _pinned_mount(target) as root:
                 install_to_disk(root, package)
-            identity = ("serial", target.serial) if target.serial else None
             if eject(target.path):
                 log("已弹出U盘，烧录器正在重启并写入新固件，请勿断电…")
                 timeout = 90
             else:
                 log("请先在系统中安全弹出烧录器U盘，再松开SW2；如未自动重启，按一次复位键，期间请勿断电…")
                 timeout = 180
-        installed = wait_result(device_factory, timeout, identity=identity, sleep=sleep, clock=clock)
+        installed = wait_result(device_factory, timeout, identity=identity,
+                                disk=target if isinstance(target, DiskTarget) else None, volumes=volumes,
+                                sleep=sleep, clock=clock)
         if installed != expected:
             raise UpgradeError(f"烧录器写入的烧录码 {burn_code(installed)} 与服务器记录 "
                                f"{burn_code(expected)} 不一致，请查看烧录器屏幕")

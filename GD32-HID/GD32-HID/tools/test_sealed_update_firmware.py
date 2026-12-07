@@ -25,7 +25,7 @@ PAGE = 2048
 KEY = bytes(range(32))
 APP_IMAGE = struct.pack("<II", 0x2000C000, APP + 0x101) + bytes((n * 7 + 3) % 251 for n in range(5000))
 FR_OK, FR_DISK_ERR, FR_NO_FILE = 0, 1, 4
-OK, MISSING, NO_KEY, INVALID, IO_ERROR, FLASH_ERROR = range(6)
+OK, MISSING, NO_KEY, INVALID, IO_ERROR, FLASH_ERROR, RDP_OFF, BAD_OPTIONS, BAD_RECORD = range(9)
 HEADER = 26
 
 
@@ -230,13 +230,13 @@ class SealedUpdateFirmwareTest(unittest.TestCase):
 
     def test_key_requires_read_protection_and_a_valid_record(self):
         self.uc.mem_write(FMC_OBSTAT, struct.pack("<I", 0))
-        self.assertEqual(self.call(), NO_KEY)
+        self.assertEqual(self.call(), RDP_OFF)
         self.uc.mem_write(FMC_OBSTAT, struct.pack("<I", 3))
-        self.assertEqual(self.call(), NO_KEY)
+        self.assertEqual(self.call(), BAD_OPTIONS)
         self.uc.mem_write(FMC_OBSTAT, struct.pack("<I", 2))
         for record in (b"\xff" * 128, fleet_record()[:-1] + b"\0", fleet_record(b"\x11" * 32)[:40] + b"\0" * 88):
             self.uc.mem_write(RECORD_ADDR, record)
-            self.assertEqual(self.call(), NO_KEY)
+            self.assertEqual(self.call(), BAD_RECORD)
         self.assertEqual(self.mutations, [])
 
     def test_flash_error_leaves_pending_then_retry_completes(self):
