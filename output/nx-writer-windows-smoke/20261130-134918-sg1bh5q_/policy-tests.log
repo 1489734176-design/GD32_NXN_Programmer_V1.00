@@ -1,9 +1,0 @@
-D:\mym\NXN\6.烧录器\DAPlink\GD32-HID\GD32-HID\tools\.venv\Scripts\python.exe -B -m unittest discover -s D:\mym\NXN\6.烧录器\DAPlink\GD32-HID\GD32-HID\tools\windows_release -v
-test_customer_rejects_every_publisher_module_in_archive_or_pyz (test_release.ArchivePolicyTests.test_customer_rejects_every_publisher_module_in_archive_or_pyz) ... ok
-test_only_requested_project_data_is_selected (test_release.ArchivePolicyTests.test_only_requested_project_data_is_selected) ... ok
-test_private_files_disallowed_in_both_flavors (test_release.ArchivePolicyTests.test_private_files_disallowed_in_both_flavors) ... ok
-
-----------------------------------------------------------------------
-Ran 3 tests in 0.008s
-
-OK
