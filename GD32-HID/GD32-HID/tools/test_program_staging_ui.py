@@ -149,8 +149,9 @@ class ProgramStagingTests(unittest.TestCase):
                 window.btn_inject_program.trigger()
                 self.until(lambda: not window.import_in_progress)
                 self.assertFalse(self.warning.called, self.warning.call_args)
-                programs = [p[5:].rsplit(b"/", 1)[-1] for p in self.usb.requests(host.CMD_OPEN_WRITE)]
-                main, opt = programs
+                writes = [p[5:] for p in self.usb.requests(host.CMD_OPEN_WRITE)]
+                main, opt = [path.rsplit(b"/", 1)[-1] for path in writes
+                             if path.startswith(b"0:/download/bin/")]
                 self.assertEqual(main.count(b"."), 1)
                 self.assertEqual(opt, main.partition(b".")[0] + b"_opt.bin")
                 self.assertLessEqual(len(opt), 32)

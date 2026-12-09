@@ -133,3 +133,17 @@ There is no automated test suite; verification is done by flashing real hardware
   (`ImportWorker`); publishing puts the base64 note into the remote-image
   summary as the optional `note` field; pulling saves it as a plain file.
   The image record's `desc` stays ASCII (`CN NOTE` when the note has no ASCII).
+
+## Target firmware filename on the main screen
+
+- Local injection (ordinary and numbered) retains the source stem for display;
+  HEX payloads are converted to BIN and show the `.bin` extension. The real
+  SPI-Flash basename stays ASCII and is still used for OPT and quota lookups.
+- When the display name differs, NX Writer sends a display-only `NXFN` bank to
+  `0:/download/name/<physical-bin-name>` before staging. It uses the same
+  glyph generator as the note. The 884-byte bank contains a 16-byte header
+  including the program's SUM32, a 48-byte NUL-terminated GBK text field,
+  spots for 24 GBK codes and their bitmaps, and CRC32.
+- The first row starts at x=80 after `烧录固件:`; the reserved continuation
+  starts at x=8 like the labels. Wrap on full GBK characters. Firmware
+  ignores missing or mismatched banks and uses its existing ASCII name.

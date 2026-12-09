@@ -38,6 +38,7 @@ class _HexReader(TextIOWrapper):
 class LoadedProgram:
     name: str
     data: bytes
+    display_name: str | None = None
 
     def __post_init__(self):
         if (not isinstance(self.name, str) or not self.name.lower().endswith(".bin")
@@ -81,7 +82,8 @@ class LoadedProgram:
         # 清洗非 ASCII 字符后也可能恰好得到 Windows 保留名。
         if PureWindowsPath(name).is_reserved():
             name = "firmware.bin"
-        return cls(name, data)
+        # The injected payload is always a BIN; keep the source stem for the LCD.
+        return cls(name, data, display_name=path.stem + ".bin")
 
     def as_remote_image(self, slot, chip, desc, channel_b, quota_enabled, quota_count, opt,
                         note=None):

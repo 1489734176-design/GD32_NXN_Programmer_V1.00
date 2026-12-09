@@ -42,7 +42,7 @@ from image_tool import (
     CMD_IMAGE_INFO, CMD_IMAGE_COMMIT, CMD_IMAGE_ABORT, CMD_QUOTA_PEEK,
     CMD_GET_FREE, CMD_IMAGE_GET_RECORD, IMAGE_TIMEOUT, IMAGE_RECORD_SIZE,
     IMAGE_SLOTS, IMAGE_FW_MAX, IMAGE_ID_NONE, IMAGE_CAP_DISPLAY_NAME, ImageCommitError, ImageTarget,
-    unique_firmware_name, opt_name_for,
+    display_program_name, unique_firmware_name, opt_name_for,
 )
 
 from probe_device import (
@@ -172,15 +172,22 @@ class ImportWorker(QThread):
     finished = pyqtSignal(bool, str)
 
     def __init__(self, device, program_path, algorithm_name, opt_path=None, quota_setting=None, channel_b=False,
-                 image_target=None, *, program_name=None, note_data=None):
+                 image_target=None, *, program_name=None, note_data=None, display_name=None):
         super().__init__()
         self.image_target = image_target
         self.note_data = note_data
         self.device = device
         self.program_path = program_path
+        self.display_name = display_name
         self.program_name = program_name or os.path.basename(program_path)
+        if display_name and not display_name.isascii():
+            # Distinct Chinese basenames must not share the sanitized fallback
+            # filename (and thus the same OPT file and quota record).
+            self.program_name = self._display_alias(display_name)
         if image_target is None and opt_path is not None:
             self.program_name = self._ordinary_opt_program_name(self.program_name)
+        if image_target is None and display_name and len(self.program_name) > 31:
+            self.program_name = self._display_alias(display_name)
         self.algorithm_name = algorithm_name
         self.opt_path = opt_path
         self.channel_b = bool(channel_b)
@@ -203,18 +210,22 @@ class ImportWorker(QThread):
         prefix = stem.replace(".", "_")[:13].strip(" _-") or "fw"
         return f"{prefix}_{digest}.bin"
 
-    def _push_note(self):
-        """Write or remove the slot's note before STAGE_IMAGE locks the paths."""
-        path = f"0:/download/note/{self.image_target.slot:03d}.bin"
-        if self.note_data:
+    @staticmethod
+    def _display_alias(name):
+        digest = sha256(name.casefold().encode("utf-8")).hexdigest()[:16]
+        return f"fw_{digest}.bin"
+
+    def _sync_display_file(self, directory, basename, data, label):
+        """Update display metadata before STAGE_IMAGE locks writes to the BIN directory."""
+        path = directory + basename
+        if data:
             try:
-                self.device.mkdir("0:/download/note/")
+                self.device.mkdir(directory)
             except Exception:
                 pass
-            self.log.emit("Uploading note")
-            written = self.device.push_bytes(path, self.note_data)
-            if written != len(self.note_data):
-                raise RuntimeError("备注上传不完整")
+            self.log.emit(f"正在上传{label}")
+            if self.device.push_bytes(path, data) != len(data):
+                raise RuntimeError(f"{label}上传不完整")
         elif self.device.file_size(path) is not None:
             self.device.rm(path)
 
@@ -231,12 +242,25 @@ class ImportWorker(QThread):
                 if not 0 < os.path.getsize(self.program_path) <= IMAGE_FW_MAX:
                     raise ValueError(f"镜像固件不能为空，且不能超过 {IMAGE_FW_MAX // 1024} KB。")
                 prog_name = unique_firmware_name(self.image_target.slot, base_hint=prog_name)
+            # SUM32 binds the display metadata to the same payload verified by PREPARE.
+            expected_checksum = 0
+            with open(self.program_path, 'rb') as program_file:
+                for chunk in iter(lambda: program_file.read(65536), b''):
+                    expected_checksum = (expected_checksum + sum(chunk)) & 0xFFFFFFFF
+            name_data = b""
+            if self.display_name is not None:
+                from note_font import NAME_DIR, build_filename
+                fallback = (display_program_name(self.image_target.slot, prog_name)
+                            if self.image_target is not None else prog_name)
+                if self.display_name != fallback:
+                    name_data = build_filename(self.display_name, expected_checksum)
             self.device.ensure_connection()
             self.device.get_burn_quota()
+            if self.display_name is not None:
+                self._sync_display_file(NAME_DIR, prog_name, name_data, "固件文件名")
             if self.image_target is not None:
-                # The note lives outside 0:/download/bin/, which STAGE_IMAGE locks.
-                self._push_note()
-                # 旧固件拒绝 0x16 时不写文件、不改次数，也不发会清空原选择的取消指令。
+                self._sync_display_file("0:/download/note/", f"{self.image_target.slot:03d}.bin",
+                                        self.note_data, "烧录说明")
                 self._stage()
                 session_started = True
             try:
@@ -247,12 +271,6 @@ class ImportWorker(QThread):
             if self.image_target is None:
                 session_started = True
                 self._stage()
-            # 只累加最终上传主BIN的全部字节；HEX填洞已在转换时写入BIN，OPT/算法和尾页填充不计。
-            # 上传前确定期望值；若本地文件或传输内容变化，由设备prepare校验拒绝提交。
-            expected_checksum = 0
-            with open(self.program_path, 'rb') as program_file:
-                for chunk in iter(lambda: program_file.read(65536), b''):
-                    expected_checksum = (expected_checksum + sum(chunk)) & 0xFFFFFFFF
             self.log.emit("Uploading program: " + prog_name)
             written = self.device.push(
                 self.program_path,
@@ -1459,7 +1477,8 @@ class DAPLinkManager(QMainWindow):
             worker = ImportWorker(self.device, program_path, algorithm_name, opt_path,
                                   quota_setting=(self.chk_quota.isChecked(), self.spin_quota.value()),
                                   channel_b=self.chk_channel_b.isChecked(), image_target=image_target,
-                                  program_name=loaded.name, note_data=note_data)
+                                  program_name=loaded.name, note_data=note_data,
+                                  display_name=loaded.display_name or loaded.name)
             if image_target is None and not self._valid_name(worker.program_name, require_bin=True):
                 raise ValueError("普通注入的程序名需为 1–31 个 ASCII 字符的 .bin。")
         except Exception as exc:

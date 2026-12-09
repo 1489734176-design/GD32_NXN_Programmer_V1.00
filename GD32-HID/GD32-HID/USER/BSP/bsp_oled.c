@@ -6,7 +6,7 @@
 #include <string.h>
 #include <stdio.h>
 
-/* Optional note glyph table: GBK codes plus 16x16 row-major bitmaps. */
+/* Optional 16x16 dynamic glyph table for the field currently being drawn. */
 static const uint16_t *ui_dyn_codes;
 static const uint8_t *ui_dyn_glyphs;
 static uint8_t ui_dyn_count;
@@ -135,6 +135,20 @@ uint16_t UI_TextWidth(const char *s, uint8_t size)
         else { width += size / 2; s++; }
     }
     return width;
+}
+
+const char *UI_TextFit(const char *s, uint16_t width, uint8_t size)
+{
+    if(!s || (size != 16 && size != 32)) return s;
+    while(*s)
+    {
+        uint8_t bytes = gbk(s) ? 2U : 1U;
+        uint16_t advance = (size / 2U) * bytes;
+        if(advance > width) break;
+        width -= advance;
+        s += bytes;
+    }
+    return s;
 }
 
 /* 在一行限定宽度内显示文本，超宽即停止，不自动换行。

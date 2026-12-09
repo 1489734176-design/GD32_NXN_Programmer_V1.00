@@ -47,6 +47,18 @@ class NoteBankTests(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<H", bank, 46)[0], 0xCDA8)
         self.assertEqual(bank[78:110], expected)
 
+    def test_filename_bank_layout_and_gbk_limit(self):
+        name = "复位控制A😀固件.bin"
+        bank = note_font.build_filename(name, 0x1234ABCD)
+        raw = "复位控制A?固件.bin".encode("gbk")
+        self.assertEqual((len(bank), note_font.NAME_SIZE), (884, 884))
+        self.assertEqual(struct.unpack_from("<4sHHB3xI", bank), (b"NXFN", 1, len(raw), 6, 0x1234ABCD))
+        self.assertEqual(bank[16:16 + len(raw) + 1], raw + b"\0")
+        self.assertEqual(struct.unpack_from("<I", bank, 880)[0], zlib.crc32(bank[:880]))
+        # 46 ASCII bytes leave one byte, not enough for the two-byte GBK code.
+        capped = note_font.build_filename("A" * 46 + "测.bin", 0)
+        self.assertEqual(capped[16:64], b"A" * 46 + b"\0\0")
+
     def test_ascii_fallback(self):
         self.assertEqual(note_font.ascii_fallback("正在烧录 0230 测试"), "0230")
         self.assertEqual(note_font.ascii_fallback("中文"), "CN NOTE")

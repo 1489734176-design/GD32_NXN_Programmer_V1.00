@@ -28,6 +28,9 @@ class SimulatedUSB:
         self.stage_image_reply = bytes([host.STATUS_OK])
         self.images = {}
         self.pending_image = None
+        self.files = {}
+        self.upload_path = None
+        self.upload_data = bytearray()
         self.held = threading.Event()
         self.release = threading.Event()
 
@@ -63,6 +66,26 @@ class SimulatedUSB:
                 return self.status_reply
             if cmd == host.CMD_LIST_DIR:
                 return b'\x00download/'
+            if cmd == host.CMD_OPEN_WRITE:
+                self.upload_path = packet[5:]
+                self.upload_size = struct.unpack_from('<I', packet, 1)[0]
+                self.upload_data.clear()
+                return bytes([host.STATUS_OK])
+            if cmd == host.CMD_WRITE_DATA and self.upload_path is not None:
+                self.upload_data.extend(packet[1:])
+                return bytes([host.STATUS_OK])
+            if cmd == host.CMD_CLOSE_FILE and self.upload_path is not None:
+                path, self.upload_path = self.upload_path, None
+                if len(self.upload_data) != self.upload_size:
+                    return bytes([host.STATUS_ERR])
+                self.files[path] = bytes(self.upload_data)
+                return bytes([host.STATUS_OK])
+            if cmd == host.CMD_OPEN_READ:
+                data = self.files.get(packet[1:])
+                return (bytes([host.STATUS_ERR]) if data is None else
+                        bytes([host.STATUS_OK]) + struct.pack('<I', len(data)))
+            if cmd == host.CMD_DELETE_FILE:
+                return bytes([host.STATUS_OK if self.files.pop(packet[1:], None) is not None else host.STATUS_ERR])
             if cmd == host.CMD_IMAGE_INFO:
                 return bytes([host.STATUS_OK, 1, 100, 255, 0]) + bytes(4)
             if cmd == host.CMD_GET_BURN_QUOTA:
@@ -232,9 +255,11 @@ class HostReconnectTests(unittest.TestCase):
                 picker.assert_called_once()
                 self.assertFalse(warning.called, warning.call_args)
                 self.assertIn('006', done.call_args.args[2])
-            expected_stage = bytes([CMD_STAGE_IMAGE, 6]) + b'MM32SPIN0230-OPT_ext.bin\0MM32SPIN0230\0' + note.encode('ascii')
+            expected_stage = bytes([CMD_STAGE_IMAGE, 6]) + b'MM32SPIN0230-OPT_ext.bin\0MM32SPIN0230\0' + note.strip().encode('ascii')
             self.assertEqual(self.usb.requests(CMD_STAGE_IMAGE), [expected_stage] * 2)
-            self.assertEqual(self.usb.requests(host.CMD_WRITE_DATA), [b'\x03\x12\xff\x34', b'\x03' + opt])
+            self.assertEqual(self.usb.files[b'0:/download/bin/006_demo.bin'], b'\x12\xff\x34')
+            self.assertEqual(self.usb.files[b'0:/download/bin/006_demo_opt.bin'], opt)
+            self.assertTrue(self.usb.files[b'0:/download/note/006.bin'].startswith(b'NXNF'))
             self.assertIn('00000145', window.lbl_checksum.text())
             self.assertEqual(self.usb.images[6][1][1], 15)
             self.assertEqual(self.usb.requests(host.CMD_SET_BURN_QUOTA)[0][1:6], b'\x01' + struct.pack('<I', 39))
@@ -244,6 +269,62 @@ class HostReconnectTests(unittest.TestCase):
         finally:
             window.close()
             self.app.processEvents()
+
+    def test_gui_injects_chinese_name_and_keeps_physical_bin_and_opt_ascii(self):
+        source = self.bin.with_name('风扇控制器测试版本甲乙_Release.bin')
+        source.write_bytes(self.bin.read_bytes())
+        window = host.DAPLinkManager()
+        try:
+            window.btn_connect.trigger()
+            self.until(lambda: window.btn_upload.isEnabled() and window.remote_tree.topLevelItemCount())
+            window.cmb_chip.setCurrentText('NX32F002TS')
+            with patch.object(QFileDialog, 'getOpenFileName', return_value=(str(source), '')), \
+                    patch.object(host.QMessageBox, 'information'), \
+                    patch.object(host.QMessageBox, 'warning') as warning:
+                window.btn_load_program.trigger()
+                for slot in (None, 6):
+                    with self.subTest(slot=slot):
+                        if slot is not None:
+                            window.cmb_image.setCurrentText(f'{slot:03d}')
+                            window.edit_image_desc.setText('自定义备注')
+                        self.usb.packets.clear()
+                        window.btn_inject_program.trigger()
+                        self.until(lambda: not window._usb_busy)
+                        self.assertFalse(warning.called, warning.call_args)
+                        prepare = self.usb.requests(host.CMD_PREPARE_DOWNLOAD)[-1]
+                        physical = prepare[6:]
+                        prefix = b'' if slot is None else f'{slot:03d}_'.encode('ascii')
+                        self.assertRegex(physical, b'^' + prefix + rb'fw_[0-9a-f]{16}\.bin$')
+                        self.assertEqual(self.usb.files[b'0:/download/bin/' + physical], source.read_bytes())
+                        self.assertIn(b'0:/download/bin/' + physical[:-4] + b'_opt.bin', self.usb.files)
+                        self.assertEqual(self.usb.requests(host.CMD_SET_BURN_QUOTA)[0][6:], physical)
+                        bank_path = b'0:/download/name/' + physical
+                        bank = self.usb.files[bank_path]
+                        self.assertEqual(bank[:4], b'NXFN')
+                        self.assertEqual(bank[12:16], prepare[2:6])
+                        self.assertEqual(bank[16:64].split(b'\0', 1)[0].decode('gbk'), source.name)
+                        commands = [packet[0] for _, packet in self.usb.packets]
+                        first_stage = host.CMD_STAGE_ALGORITHM if slot is None else CMD_STAGE_IMAGE
+                        writes = self.usb.requests(host.CMD_OPEN_WRITE)
+                        self.assertEqual(writes[0][5:], bank_path)
+                        self.assertLess(commands.index(host.CMD_OPEN_WRITE), commands.index(first_stage))
+                        if slot is not None:
+                            note = self.usb.files[b'0:/download/note/006.bin']
+                            self.assertEqual(note[12:46].split(b'\0', 1)[0].decode('gbk'), '自定义备注')
+        finally:
+            window.close()
+
+    def test_reinjecting_ascii_name_clears_previous_display_bank(self):
+        target = host.ImageTarget(6, 'MM32SPIN0230')
+        previous = b'0:/download/name/006_demo.bin'
+        self.usb.files[previous] = b'old label'
+        worker = host.ImportWorker(self.device, self.bin, 'algo.bin', image_target=target,
+                                   program_name='demo.bin', display_name='demo.bin')
+        results = QSignalSpy(worker.finished)
+        worker.run()
+        self.assertTrue(results[0][0], results[0][1])
+        self.assertNotIn(previous, self.usb.files)
+        self.assertEqual(self.usb.requests(host.CMD_DELETE_FILE)[0][1:], previous)
 
     def test_lost_ack_does_not_replay_writes(self):
         for command in (host.CMD_WRITE_DATA, host.CMD_SET_BURN_QUOTA, host.CMD_PREPARE_DOWNLOAD):

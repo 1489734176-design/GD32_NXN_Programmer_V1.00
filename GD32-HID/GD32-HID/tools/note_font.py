@@ -18,10 +18,16 @@ import zlib
 from pathlib import Path
 
 NOTE_MAGIC = b"NXNF"
-NOTE_VERSION = 1
+BANK_VERSION = 1
 NOTE_TEXT_MAX = 34          # bytes, NUL included
 NOTE_GLYPH_MAX = 16
 NOTE_SIZE = 12 + NOTE_TEXT_MAX + NOTE_GLYPH_MAX * 2 + NOTE_GLYPH_MAX * 32 + 4
+# Name banks add the program SUM32; text fits the main screen's 19 + 28 cells.
+NAME_MAGIC = b"NXFN"
+NAME_TEXT_MAX = 48         # GBK bytes, NUL included
+NAME_GLYPH_MAX = 24
+NAME_SIZE = 16 + NAME_TEXT_MAX + NAME_GLYPH_MAX * 34 + 4
+NAME_DIR = "0:/download/name/"
 DEFAULT_FONT = "C:/Windows/Fonts/simsun.ttc"
 LCD_LINE_WIDTH = 240        # visible width of the note line
 
@@ -79,18 +85,32 @@ def build_note(text, font_path=DEFAULT_FONT):
         raise ValueError(f"备注最多 {NOTE_TEXT_MAX - 1} 字节（16 个汉字）")
     if len(glyphs) > NOTE_GLYPH_MAX:
         raise ValueError(f"最多 {NOTE_GLYPH_MAX} 个不同的汉字")
-    font = _font(font_path)
-    glyphs.sort(key=lambda item: item[0])
-    header = NOTE_MAGIC + struct.pack("<HHB3s", NOTE_VERSION, len(raw), len(glyphs), b"\0\0\0")
-    text_field = raw.ljust(NOTE_TEXT_MAX, b"\0")
-    codes = b"".join(struct.pack("<H", code) for code, _ in glyphs)
-    codes = codes.ljust(NOTE_GLYPH_MAX * 2, b"\0")
-    bitmap = b"".join(_glyph(ch, font) for _, ch in glyphs)
-    bitmap = bitmap.ljust(NOTE_GLYPH_MAX * 32, b"\0")
-    body = header + text_field + codes + bitmap
-    assert len(body) == NOTE_SIZE - 4, len(body)
-    bank = body + struct.pack("<I", zlib.crc32(body) & 0xFFFFFFFF)
+    bank = _pack_bank(NOTE_MAGIC, raw, glyphs, NOTE_TEXT_MAX, NOTE_GLYPH_MAX, font_path)
     return bank, len(raw), len(glyphs), width
+
+
+def build_filename(name, checksum, font_path=DEFAULT_FONT):
+    """Build an NXFN bank for the target program name, not its FatFs path."""
+    name = "".join(ch if ch >= " " and ch != "\x7f" else "?" for ch in name)
+    # Unsupported characters must not prevent injection. Drop an incomplete GBK
+    # pair at the end when the name is longer than the two display rows.
+    name = name.encode("gbk", errors="replace")[:NAME_TEXT_MAX - 1].decode("gbk", errors="ignore")
+    raw, glyphs, _ = encode_text(name)
+    return _pack_bank(NAME_MAGIC, raw, glyphs, NAME_TEXT_MAX, NAME_GLYPH_MAX, font_path,
+                      extra_header=struct.pack("<I", checksum))
+
+
+def _pack_bank(magic, raw, glyphs, text_max, glyph_max, font_path, extra_header=b""):
+    glyphs = sorted(glyphs)
+    header = struct.pack("<4sHHB3x", magic, BANK_VERSION, len(raw), len(glyphs)) + extra_header
+    codes = b"".join(struct.pack("<H", code) for code, _ in glyphs)
+    bitmap = b""
+    if glyphs:
+        font = _font(font_path)
+        bitmap = b"".join(_glyph(ch, font) for _, ch in glyphs)
+    body = (header + raw.ljust(text_max, b"\0") + codes.ljust(glyph_max * 2, b"\0")
+            + bitmap.ljust(glyph_max * 32, b"\0"))
+    return body + struct.pack("<I", zlib.crc32(body) & 0xFFFFFFFF)
 
 
 def note_path(slot):

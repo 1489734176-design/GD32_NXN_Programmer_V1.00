@@ -393,6 +393,28 @@ invalid:
     g_image_program_name[0] = 0;
 }
 
+/* Display-only NXFN bank; shared layout with tools/note_font.py. */
+#define NAME_TEXT_MAX 48U
+#define NAME_GLYPH_MAX 24U
+
+typedef struct
+{
+    uint8_t magic[4];
+    uint16_t version, text_len;
+    uint8_t glyph_count, reserved[3];
+    uint32_t program_sum;
+    char text[NAME_TEXT_MAX];
+    uint16_t codes[NAME_GLYPH_MAX];
+    uint8_t glyphs[NAME_GLYPH_MAX][32];
+    uint32_t crc;
+} filename_bank_t;
+
+typedef char filename_bank_size_check[(sizeof(filename_bank_t) == 884U) ? 1 : -1];
+static filename_bank_t g_filename;
+static char g_filename_program[sizeof(app_data.bin_name)];
+static uint8_t g_filename_valid, g_filename_redraw;
+static void use_note_glyphs(void);
+
 static const char *firmware_display_name(void)
 {
     const char *name = (const char *)app_data.bin_name;
@@ -401,6 +423,9 @@ static const char *firmware_display_name(void)
     if(rec && (rec->flags & IMAGE_REC_FLAG_DISPLAY_NAME) &&
        g_image_program_name[0] && !strcmp(name, rec->bin))
         name = g_image_program_name;
+    else if(g_filename_valid && g_program_checksum_valid &&
+            g_filename.program_sum == g_program_checksum && !strcmp(name, g_filename_program))
+        return g_filename.text;
     if(id < IMAGE_SLOTS && name[0] == (char)('0' + id / 100U) &&
        name[1] == (char)('0' + (id / 10U) % 10U) &&
        name[2] == (char)('0' + id % 10U) && name[3] == '_')
@@ -408,10 +433,29 @@ static const char *firmware_display_name(void)
     return name;
 }
 
-/* 固件固定占两行，行间隔4像素：首行接标题，次行与内容起点对齐。 */
+/* 第一行接在冒号后；第二行与左侧标题对齐，不拆开 GBK 字符。 */
 static void show_firmware_name(uint16_t y)
 {
-    UI_FieldColor(1, 80, y, 152, 36, firmware_display_name(), 16, 1, LCD_YELLOW);
+    enum { LEFT = 8U, FIRST_X = 80U, FIRST_WIDTH = LCD_WIDTH - LEFT - FIRST_X };
+    char first[FIRST_WIDTH / 8U + 1U];
+    const char *name = firmware_display_name();
+    const char *rest = UI_TextFit(name, FIRST_WIDTH, 16);
+    size_t len = (size_t)(rest - name);
+    memcpy(first, name, len);
+    first[len] = 0;
+    if(g_filename_redraw)
+    {
+        UI_ClearFields(1, 1);
+        UI_ClearFields(12, 1);
+        g_filename_redraw = 0U;
+    }
+    if(name == g_filename.text)
+        UI_SetDynamicGlyphs(g_filename.codes, (const uint8_t *)g_filename.glyphs,
+                            g_filename.glyph_count);
+    UI_FieldColor(1, FIRST_X, y, FIRST_WIDTH, 16, first, 16, 1, LCD_YELLOW);
+    UI_FieldColor(12, LEFT, y + 16U + UI_LINE_GAP, LCD_WIDTH - 2U * LEFT,
+                  16, rest, 16, 1, LCD_YELLOW);
+    if(name == g_filename.text) use_note_glyphs();
 }
 
 /* 底部按键标题蓝色，切换目标模式黄色；字段9在主界面不用于进度。 */
@@ -452,9 +496,9 @@ typedef char note_bank_size_check[(sizeof(note_bank_t) == 594U) ? 1 : -1];
 
 static note_bank_t g_note __attribute__((aligned(4)));
 static uint8_t g_note_valid;
-static volatile uint8_t g_note_dirty;
+static volatile uint8_t g_display_metadata_dirty;
 
-static uint32_t note_crc32(const uint8_t *p, uint32_t len)
+static uint32_t glyph_bank_crc32(const uint8_t *p, uint32_t len)
 {
     uint32_t crc = 0xFFFFFFFFUL;
     while(len--)
@@ -467,43 +511,78 @@ static uint32_t note_crc32(const uint8_t *p, uint32_t len)
     return crc ^ 0xFFFFFFFFUL;
 }
 
-static void note_clear(void)
+static uint8_t read_glyph_bank(const char *path, void *bank, UINT size)
 {
-    g_note_valid = 0U;
-    UI_SetDynamicGlyphs(NULL, NULL, 0U);
+    FIL file;
+    UINT br = 0;
+    uint8_t ok;
+    if(f_open(&file, path, FA_READ) != FR_OK) return 0;
+    ok = (f_size(&file) == (FSIZE_t)size &&
+          f_read(&file, bank, size, &br) == FR_OK && br == size);
+    if(f_close(&file) != FR_OK) return 0;
+    return ok;
 }
 
-/* Load 0:/download/note/<current slot>.bin into RAM and use it for the
- * description line.  Any invalid file falls back to the ASCII desc. */
+static void use_note_glyphs(void)
+{
+    if(g_note_valid)
+        UI_SetDynamicGlyphs((const uint16_t *)(const void *)g_note.codes,
+                            (const uint8_t *)g_note.glyphs, g_note.glyph_count);
+    else
+        UI_SetDynamicGlyphs(NULL, NULL, 0U);
+}
+
+/* Load the slot's note; a missing or invalid file falls back to the ASCII desc. */
 static void note_load_current(void)
 {
-    char path[48];
-    uint8_t id;
-    FIL fd;
-    UINT br = 0;
-
-    note_clear();
-    id = image_store_current();
-    if(id >= IMAGE_SLOTS) return;
-    sprintf(path, "0:/download/note/%03u.bin", (unsigned)id);
-    if(f_open(&fd, path, FA_READ) != FR_OK) return;
-    if(f_size(&fd) != (FSIZE_t)sizeof(note_bank_t) ||
-       f_read(&fd, &g_note, sizeof(note_bank_t), &br) != FR_OK ||
-       br != sizeof(note_bank_t))
+    char path[32];
+    uint8_t id = image_store_current();
+    g_note_valid = 0U;
+    if(id < IMAGE_SLOTS)
     {
-        f_close(&fd);
-        return;
+        sprintf(path, "0:/download/note/%03u.bin", (unsigned)id);
+        if(read_glyph_bank(path, &g_note, sizeof(g_note)) &&
+           !memcmp(g_note.magic, "NXNF", 4U) && g_note.version == 1U &&
+           g_note.text_len < NOTE_TEXT_MAX && g_note.glyph_count <= NOTE_GLYPH_MAX &&
+           g_note.text[g_note.text_len] == 0 &&
+           glyph_bank_crc32((const uint8_t *)&g_note, sizeof(g_note) - 4U) == g_note.crc)
+            g_note_valid = 1U;
     }
-    f_close(&fd);
-    if(memcmp(g_note.magic, "NXNF", 4U) != 0 || g_note.version != 1U ||
-       g_note.text_len >= NOTE_TEXT_MAX || g_note.glyph_count > NOTE_GLYPH_MAX ||
-       g_note.text[g_note.text_len] != 0)
-        return;
-    if(note_crc32((const uint8_t *)&g_note, sizeof(note_bank_t) - 4U) != g_note.crc)
-        return;
-    g_note_valid = 1U;
-    UI_SetDynamicGlyphs((const uint16_t *)(const void *)g_note.codes,
-                        (const uint8_t *)g_note.glyphs, g_note.glyph_count);
+    use_note_glyphs();
+}
+
+/* The name bank is keyed by the physical BIN and its confirmed SUM32, not its slot. */
+static void filename_load_current(void)
+{
+    char path[sizeof("0:/download/name/") + sizeof(app_data.bin_name) - 1U];
+    const char *program = (const char *)app_data.bin_name;
+    uint8_t old_valid = g_filename_valid;
+    uint32_t old_crc = g_filename.crc;
+    g_filename_valid = 0U;
+    if(g_program_checksum_valid && program[0])
+    {
+        sprintf(path, "0:/download/name/%s", program);
+        if(read_glyph_bank(path, &g_filename, sizeof(g_filename)) &&
+           !memcmp(g_filename.magic, "NXFN", 4U) && g_filename.version == 1U &&
+           g_filename.program_sum == g_program_checksum &&
+           g_filename.text_len > 0U && g_filename.text_len < NAME_TEXT_MAX &&
+           g_filename.glyph_count <= NAME_GLYPH_MAX &&
+           g_filename.text[g_filename.text_len] == 0 &&
+           glyph_bank_crc32((const uint8_t *)&g_filename, sizeof(g_filename) - 4U) == g_filename.crc)
+        {
+            strcpy(g_filename_program, program);
+            g_filename_valid = 1U;
+        }
+    }
+    /* A changed bitmap needs repainting even when the cached text matches. */
+    if(old_valid != g_filename_valid || (g_filename_valid && old_crc != g_filename.crc))
+        g_filename_redraw = 1U;
+}
+
+static void display_metadata_load_current(void)
+{
+    note_load_current();
+    filename_load_current();
 }
 
 static const char *note_display_text(void)
@@ -694,6 +773,7 @@ static uint8_t select_firmware(const char *name)
     app_data.opt_enable = opt_enabled;
     g_program_checksum = checksum; g_program_checksum_valid = 1;
     image_store_clear_current_ram();
+    display_metadata_load_current();
     mark_selection_dirty(); g_burn_done = 0; reset_feedback(); return 1;
 invalid_opt:
     g_file_error = "\x4F\x50\x54\xB6\xC1\xC8\xA1\xCA\xA7\xB0\xDC"; return 0;
@@ -724,7 +804,7 @@ static void apply_prepare_download(const uint8_t *algorithm_name,
     app_data.bin_name[sizeof(app_data.bin_name) - 1] = '\0';
     /* 仅在设备回读校验并确认导入后提交校验值；算法/OPT不计入SUM32。 */
     g_image_rdp_dirty = 1U;
-    g_note_dirty = 1U;
+    g_display_metadata_dirty = 1U;
     g_program_checksum = custombulk_prepared_checksum();
     g_program_checksum_valid = 1;
     if(image_id == IMAGE_ID_NONE) image_store_clear_current_ram();
@@ -944,7 +1024,6 @@ static uint8_t restore_selection_object(const program_selection_t *sel)
     memcpy(app_data.bin_name, sel->program_name, sizeof(app_data.bin_name));
     app_data.opt_enable = sel->opt_enabled;
     refresh_image_rdp();
-    note_load_current();
     g_program_checksum = sel->checksum;
     g_program_checksum_valid = sel->checksum_valid;
     mark_selection_dirty();
@@ -955,6 +1034,7 @@ static uint8_t restore_selection_object(const program_selection_t *sel)
     }
     image_store_init();
     sync_image_display_to_selection();
+    display_metadata_load_current();
     return 1;
 }
 
@@ -979,13 +1059,13 @@ uint8_t image_apply(uint8_t id)
         app_data.firmware_name[0] = 0;
         app_data.opt_enable = 0;
         g_image_rdp = 0U;
-        note_clear();
         g_program_checksum = 0;
         g_program_checksum_valid = 0;
         mark_selection_dirty();
         if(!save_program_selection()) { restore_selection_object(&old_sel); return IMG_ERR_SAVE; }
         if(!image_store_set_current(IMAGE_ID_NONE))
         { restore_selection_object(&old_sel); return IMG_ERR_TABLE; }
+        display_metadata_load_current();
         reset_feedback(); g_ui_ready = 0; oled.Refresh_flag = 1;
         return IMG_OK;
     }
@@ -1023,7 +1103,7 @@ uint8_t image_apply(uint8_t id)
     use_image_channel(&rec);
     load_image_display_name(&rec);
     refresh_image_rdp();
-    note_load_current();
+    display_metadata_load_current();
     reset_feedback(); g_ui_ready = 0; oled.Refresh_flag = 1;
     return IMG_OK;
 }
@@ -1165,7 +1245,7 @@ void start_page(void)
         }
     }
     refresh_image_rdp();
-    note_load_current();
+    display_metadata_load_current();
     app_data.mode = 2; app_data.head = 2; g_ui_ready = 0;
     reset_feedback();
     if(ret != FR_OK) { g_ui_state = UI_PROGRESS_FAILED; strcpy(g_last_status, "\xCE\xC4\xBC\xFE\xCF\xB5\xCD\xB3\xD2\xEC\xB3\xA3"); }
@@ -3302,7 +3382,7 @@ void run_task(void *pvParameters)
              * 保存并恢复原PRIMASK，确保高优先级USB复位也无法提交半个旧会话。 */
             prepare_irq_mask = __get_PRIMASK();
             __disable_irq();
-            if(custombulk_take_files_changed()) { invalidate_program_checksum(); g_note_dirty = 1U; }
+            if(custombulk_take_files_changed()) { invalidate_program_checksum(); g_display_metadata_dirty = 1U; }
 			if(custombulk_take_prepare_complete(prepare_algorithm,
 			                                    prepare_program,
 			                                    &prepare_opt, &prepare_channel_b, &prepare_image_id))
@@ -3313,7 +3393,7 @@ void run_task(void *pvParameters)
 			}
             __set_PRIMASK(prepare_irq_mask);
             if(g_image_rdp_dirty) { g_image_rdp_dirty = 0U; refresh_image_rdp(); }
-            if(g_note_dirty) { g_note_dirty = 0U; note_load_current(); }
+            if(g_display_metadata_dirty) { g_display_metadata_dirty = 0U; display_metadata_load_current(); }
             save_program_selection(); /* 已恢复中断且USB空闲时才持久化，先于自动烧录。 */
             fs_unlock();
             if(custombulk_reboot_requested())
