@@ -20,6 +20,61 @@ CHIP_ALGORITHMS = {
 }
 
 
+def _opt_layout(chip):
+    words = chip['opt_words']
+    addresses = [int(word['address'], 16) for word in words]
+    base = min(addresses)
+    return [(address - base, word) for address, word in zip(addresses, words)], max(addresses) - base + 2
+
+
+def opt_bin_size(chip):
+    """Length of the configured words, excluding the algorithm's trailing padding."""
+    return _opt_layout(chip)[1]
+
+
+def encode_opt_bin(chip, values):
+    """Encode editable fields into the same low byte + complement format used for injection."""
+    layout, length = _opt_layout(chip)
+    data = bytearray(b'\xFF' * length)
+    for offset, word in layout:
+        low = 0xFF
+        for field in word['fields']:
+            if field.get('byte'):
+                low = values.get(field['name'], field.get('default', 0xFF))
+                break
+            if 'bit' in field:
+                bit = field['bit']
+                value = values.get(field['name'], field.get('default', 1))
+                low = (low & ~(1 << bit)) | (int(bool(value)) << bit)
+        data[offset:offset + 2] = bytes((low, low ^ 0xFF))
+    return bytes(data)
+
+
+def decode_opt_bin(chip, data):
+    """Return field values only if the file can be represented without changing any bytes."""
+    layout, length = _opt_layout(chip)
+    if len(data) != length:
+        raise ValueError(f"当前芯片的 OPT BIN 应为 {length} 字节。请选择 OPT 文件，而不是主程序。")
+    values = {}
+    for offset, word in layout:
+        low, high = data[offset:offset + 2]
+        if low ^ high != 0xFF:
+            raise ValueError(f"{word['name']} 的高字节不是低字节的反码。")
+        for field in word['fields']:
+            if field.get('byte'):
+                value = low
+            elif 'bit' in field:
+                value = (low >> field['bit']) & 1
+            else:
+                continue
+            if value not in {option['value'] for option in field['options']}:
+                raise ValueError(f"当前芯片不支持 {field['name']} = 0x{value:02X}。")
+            values[field['name']] = value
+    if encode_opt_bin(chip, values) != data:
+        raise ValueError("OPT BIN 含有当前芯片配置未定义的位或字节，不能原样导入。")
+    return values
+
+
 class OptConfig:
     """读取芯片OPT配置与固定配套算法。"""
 

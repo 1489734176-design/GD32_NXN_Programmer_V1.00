@@ -188,7 +188,7 @@ class ToolbarTests(unittest.TestCase):
             try:
                 self.assertFalse(window.btn_disconnect.isEnabled())
                 self.assertFalse(window.btn_disk.isEnabled())
-                self.assertFalse(window.btn_upload.isEnabled())
+                self.assertFalse(window._can_use_usb())
                 window._poll_connection()
                 window._on_disk()
                 self.assertIsNone(window._connection_job)

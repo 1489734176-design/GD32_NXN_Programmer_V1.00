@@ -85,18 +85,18 @@ class OfflinePublicationTest(unittest.TestCase):
     def test_loaded_hex_and_publisher_settings_reach_another_programmer(self):
         find = self.enterContext(patch.object(host.usb.core, "find", side_effect=AssertionError("unexpected USB")))
         window = self.window
-        actions = {action.text().split()[-1]: action for action in window.toolbar.actions() if action.text()}
-        self.assertIn("从文件载入", actions)
-        self.assertIn("注入烧录器", actions)
+        self.assertIn(window.btn_load_program, window.toolbar.actions())
+        self.assertEqual(window.btn_load_program.text(), "打开Flash文件")
+        self.assertTrue(window.main_page.isAncestorOf(window.btn_inject_program))
         image_path = self.folder / "board.hex"
         ih = IntelHex()
         ih[0x08000010] = 1
         ih[0x08000012] = 0x34
         ih.write_hex_file(str(image_path))
         with patch.object(QFileDialog, "getOpenFileName", return_value=(str(image_path), "")):
-            actions["从文件载入"].trigger()
+            window.btn_load_program.trigger()
         image_path.unlink()
-        self.assertFalse(actions["注入烧录器"].isEnabled())
+        self.assertFalse(window.btn_inject_program.isEnabled())
         window.cmb_chip.setCurrentIndex(window.cmb_chip.findText("NX32F001T"))
         window.cmb_image.setCurrentIndex(window.cmb_image.findData(70))
         window.edit_image_desc.setText("LOT-70")

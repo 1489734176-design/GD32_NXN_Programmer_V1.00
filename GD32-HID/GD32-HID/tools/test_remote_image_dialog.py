@@ -50,13 +50,12 @@ class RemoteImageDialogTests(unittest.TestCase):
             QTest.qWait(10)
         self.assertTrue(predicate(), "等待窗口操作完成超时")
 
-    def test_entry_requires_numbered_slot_and_exclusive_access_even_while_offline(self):
+    def test_entry_defaults_to_slot_zero_and_requires_exclusive_access_even_while_offline(self):
         window = host.DAPLinkManager()
         self.addCleanup(window.close)
-        button = next((b for b in window.findChildren(QPushButton) if b.text() == "镜像推取"), None)
-        self.assertIsNotNone(button, "主界面缺少镜像推取入口")
-        self.assertFalse(button.isEnabled())
-        window.cmb_image.setCurrentIndex(window.cmb_image.findData(0))
+        button = next((b for b in window.findChildren(QPushButton) if b.text() == "云端镜像推取"), None)
+        self.assertIsNotNone(button, "主界面缺少云端镜像推取入口")
+        self.assertEqual(window.cmb_image.currentData(), 0)
         self.assertTrue(button.isEnabled())
         window._usb_busy = True
         window._update_toolbar_state()

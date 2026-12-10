@@ -2,7 +2,7 @@
 #!/usr/bin/env python3
 """
 NX Writer
-PyQt5 GUI for transferring files to/from GD32 DAPLINK device.
+PyQt5 GUI for configuring and injecting target firmware into a GD32 DAPLink programmer.
 
 Usage:
     python daplink_manager.py
@@ -13,7 +13,6 @@ Requires: PyQt5, pyusb, libusb-package
 
 import sys
 import os
-import struct
 import tempfile
 from hashlib import sha256
 from pathlib import Path
@@ -26,23 +25,23 @@ import usb.util
 
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QSplitter, QTreeWidget, QTreeWidgetItem, QToolBar, QAction,
-    QPushButton, QLabel, QProgressBar, QStatusBar, QFileDialog,
-    QMessageBox, QInputDialog, QHeaderView, QFrame, QStyle,
+    QToolBar, QAction, QActionGroup, QPushButton, QLabel, QProgressBar, QFileDialog,
+    QMessageBox, QFrame,
     QLineEdit, QComboBox, QScrollArea, QGroupBox, QRadioButton,
-    QButtonGroup, QCheckBox, QGridLayout, QListView, QLayout, QSizePolicy, QSpinBox
+    QButtonGroup, QCheckBox, QGridLayout, QListView, QLayout, QSizePolicy, QSpinBox,
+    QStackedWidget, QStyle, QStyleOptionButton, QStyleOptionFocusRect,
 )
-from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal, QSize
-from PyQt5.QtGui import QIcon, QFont, QColor, QPixmap
+from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal, QSize, QRectF
+from PyQt5.QtGui import QIcon, QFont, QPixmap, QPainter, QColor
 
-from opt_config import OptConfig, CHIP_DISPLAY_NAMES
+from opt_config import OptConfig, CHIP_DISPLAY_NAMES, decode_opt_bin, encode_opt_bin, opt_bin_size
 from local_program import LoadedProgram
 import publisher_disk
 from image_tool import (
     CMD_IMAGE_INFO, CMD_IMAGE_COMMIT, CMD_IMAGE_ABORT, CMD_QUOTA_PEEK,
     CMD_GET_FREE, CMD_IMAGE_GET_RECORD, IMAGE_TIMEOUT, IMAGE_RECORD_SIZE,
     IMAGE_SLOTS, IMAGE_FW_MAX, IMAGE_ID_NONE, IMAGE_CAP_DISPLAY_NAME, ImageCommitError, ImageTarget,
-    display_program_name, unique_firmware_name, opt_name_for,
+    display_program_name, unique_firmware_name, opt_name_for, sum32,
 )
 
 from probe_device import (
@@ -98,64 +97,6 @@ class MaintenanceDiskWorker(QThread):
             self.finished.emit(result, "")
 
 
-class ListDirWorker(QThread):
-    finished = pyqtSignal(list, str)  # entries, error
-    def __init__(self, device, path):
-        super().__init__()
-        self.device = device
-        self.path = path
-
-    def run(self):
-        try:
-            entries = self.device.list_dir(self.path)
-            self.finished.emit(entries, "")
-        except Exception as e:
-            self.finished.emit([], str(e))
-
-
-class TransferWorker(QThread):
-    progress = pyqtSignal(int, int)  # current, total
-    finished = pyqtSignal(int, str)  # bytes, error
-    def __init__(self, device, mode, src, dst):
-        super().__init__()
-        self.device = device
-        self.mode = mode  # 'push' or 'pull'
-        self.src = src
-        self.dst = dst
-    # 后台上传/下载文件并报告进度，完成后返回传输字节数。
-    def run(self):
-        try:
-            def cb(cur, total):
-                self.progress.emit(cur, total)
-            if self.mode == 'push':
-                n = self.device.push(self.src, self.dst, cb)
-            else:
-                n = self.device.pull(self.src, self.dst, cb)
-            self.finished.emit(n, "")
-        except Exception as e:
-            self.finished.emit(0, str(e))
-
-
-class ActionWorker(QThread):
-    finished = pyqtSignal(bool, str)
-    def __init__(self, device, action, path, path2=None):
-        super().__init__()
-        self.device = device
-        self.action = action
-        self.path = path
-        self.path2 = path2
-    # 后台执行设备目录创建或文件删除操作。
-    def run(self):
-        try:
-            if self.action == 'mkdir':
-                self.device.mkdir(self.path)
-            elif self.action == 'rm':
-                self.device.rm(self.path)
-            self.finished.emit(True, "")
-        except Exception as e:
-            self.finished.emit(False, str(e))
-
-
 def _note_for_text(text):
     """Build the 16x16 note bank and the ASCII record description."""
     if not text:
@@ -191,7 +132,7 @@ class ImportWorker(QThread):
         self.algorithm_name = algorithm_name
         self.opt_path = opt_path
         self.channel_b = bool(channel_b)
-        self.checksum = None  # 只在设备确认主BIN的SUM32后保留值，供GUI显示。
+        self.checksum = None  # 只保留设备确认的校验值。
         # 主界面传入本次导入的次数快照，后台线程不读取控件；None兼容旧的独立调用。
         self.quota_setting = tuple(quota_setting) if quota_setting is not None else None
         self.quota_result = None  # 只保存设备确认成功的次数，供上位机显示实际已写入的值。
@@ -334,11 +275,53 @@ class ScrollSafeCombo(QComboBox):
         event.ignore()  # 留给外层滚动区；滚轮不提交配置变更。
 
 
+class OptIncludeSwitch(QCheckBox):
+    # Keep checkbox keyboard/accessibility behavior; only replace its indicator.
+    _track_width = 40
+    _track_height = 22
+    _gap = 9
+
+    def sizeHint(self):
+        metrics = self.fontMetrics()
+        return QSize(self._track_width + self._gap + metrics.horizontalAdvance(self.text()) + 5,
+                     max(self._track_height, metrics.height()) + 8)
+
+    minimumSizeHint = sizeHint
+
+    def hitButton(self, pos):
+        return self.rect().contains(pos)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(Qt.NoPen)
+        track = QRectF(2, (self.height() - self._track_height) / 2,
+                       self._track_width, self._track_height)
+        checked = self.isChecked()
+        color = '#aeb9c6' if not self.isEnabled() else ('#238457' if checked else '#78899d')
+        painter.setBrush(QColor(color))
+        radius = track.height() / 2
+        painter.drawRoundedRect(track, radius, radius)
+        diameter = track.height() - 6
+        x = track.right() - diameter - 3 if checked else track.left() + 3
+        painter.setBrush(QColor('#ffffff'))
+        painter.drawEllipse(QRectF(x, track.top() + 3, diameter, diameter))
+
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        option.rect = self.rect().adjusted(self._track_width + self._gap, 0, -2, 0)
+        self.style().drawControl(QStyle.CE_CheckBoxLabel, option, painter, self)
+        if self.hasFocus():
+            focus = QStyleOptionFocusRect()
+            focus.initFrom(self)
+            focus.rect = self.rect().adjusted(0, 0, -1, -1)
+            self.style().drawPrimitive(QStyle.PE_FrameFocusRect, focus, painter, self)
+
+
 class DAPLinkManager(QMainWindow):
     def __init__(self):
         super().__init__()
         self.device = DAPLinkDevice()
-        self.current_remote_path = "/"
         self.worker = None
 
         # OPT configuration
@@ -352,15 +335,15 @@ class DAPLinkManager(QMainWindow):
         self._remote_dialog = None
         self._maintenance_disk = None
         self._usb_busy = False
-        self._upload_queue = []
         self._opt_widgets = {}
+        self._opt_settings = {}  # 按芯片保留本次运行的字段和包含开关，不写入磁盘。
         self._connection_timer = QTimer(self)
         self._connection_timer.setInterval(2000)
         self._connection_timer.timeout.connect(self._poll_connection)
 
         self.setWindowTitle("NX Writer")
-        self.setFont(QFont("Microsoft YaHei", 10))
-        self.control_height = max(36, self.fontMetrics().height() + 16)
+        self.setFont(QFont("Microsoft YaHei", 12))
+        self.control_height = max(36, self.fontMetrics().height() + 14)
         self.setMinimumSize(900, 600)
         self.resize(1000, 760)
 
@@ -369,11 +352,29 @@ class DAPLinkManager(QMainWindow):
         self._update_toolbar_state()
 
     def _init_ui(self):
-        # ── Toolbar ──
-        self.toolbar = QToolBar("Main Toolbar")
+        central = QWidget()
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(8)
+        layout.addWidget(self._build_banner())
+        self._build_toolbar()
+        layout.addWidget(self.toolbar)
+
+        self.pages = QStackedWidget()
+        self.main_page = self._build_main_page()
+        self.opt_page = self._build_opt_page()
+        self.pages.addWidget(self.main_page)
+        self.pages.addWidget(self.opt_page)
+        self.pages.currentChanged.connect(self._sync_page_buttons)
+        self._sync_page_buttons()
+        layout.addWidget(self.pages, 1)
+        self.statusBar().showMessage("就绪")
+
+    def _build_toolbar(self):
+        self.toolbar = QToolBar("主工具栏")
         self.toolbar.setIconSize(QSize(20, 20))
         self.toolbar.setMovable(False)
-        self.addToolBar(self.toolbar)
 
         self.btn_connect = QAction("🔌 连接", self)
         self.btn_connect.triggered.connect(self._on_connect)
@@ -386,58 +387,31 @@ class DAPLinkManager(QMainWindow):
         self.btn_disk = QAction("U盘", self)
         self.btn_disk.triggered.connect(self._on_disk)
         self.toolbar.addAction(self.btn_disk)
-
         self.toolbar.addSeparator()
 
-        self.btn_load_program = QAction("从文件载入", self)
-        self.btn_load_program.setToolTip("选择 BIN 或 HEX，将程序保存在上位机内存中。")
+        page_actions = QActionGroup(self)
+        self.btn_main_page = QAction("主界面", page_actions)
+        self.btn_main_page.setCheckable(True)
+        self.btn_main_page.triggered.connect(self._show_main_page)
+        self.toolbar.addAction(self.btn_main_page)
+
+        self.btn_load_program = QAction("打开Flash文件", self)
+        self.btn_load_program.setToolTip("选择 BIN 或 HEX，将 FLASH 主程序保存在上位机内存中。")
         self.btn_load_program.triggered.connect(self._on_load_program)
         self.toolbar.addAction(self.btn_load_program)
-        self.btn_inject_program = QAction("注入烧录器", self)
-        self.btn_inject_program.triggered.connect(self._on_inject_program)
-        self.toolbar.addAction(self.btn_inject_program)
 
-        self.toolbar.addSeparator()
-
-        self.btn_upload = QAction("⬆ 上传", self)
-        self.btn_upload.triggered.connect(self._on_upload)
-        self.toolbar.addAction(self.btn_upload)
-
-        self.btn_download = QAction("⬇ 下载", self)
-        self.btn_download.triggered.connect(self._on_download)
-        self.toolbar.addAction(self.btn_download)
-
-        self.toolbar.addSeparator()
-
-        self.btn_mkdir = QAction("📁 新建文件夹", self)
-        self.btn_mkdir.triggered.connect(self._on_mkdir)
-        self.toolbar.addAction(self.btn_mkdir)
-
-        self.btn_delete = QAction("🗑 删除", self)
-        self.btn_delete.triggered.connect(self._on_delete)
-        self.toolbar.addAction(self.btn_delete)
-
-        self.toolbar.addSeparator()
-
-        self.btn_refresh = QAction("🔄 刷新", self)
-        self.btn_refresh.triggered.connect(self._on_refresh)
-        self.toolbar.addAction(self.btn_refresh)
-
-        self.toolbar.addSeparator()
+        self.btn_opt_page = QAction("OPT 配置", page_actions)
+        self.btn_opt_page.setCheckable(True)
+        self.btn_opt_page.setToolTip("配置当前芯片的选项字节。")
+        self.btn_opt_page.triggered.connect(self._show_opt_page)
+        self.toolbar.addAction(self.btn_opt_page)
 
         self.btn_firmware_upload = QAction("上传升级文件", self)
         self.btn_firmware_upload.setToolTip("选择烧录器固件 DAPlink.bin，加密后上传到镜像服务，客户凭提取码升级。")
         self.btn_firmware_upload.triggered.connect(self._on_firmware_upload)
         self.toolbar.addAction(self.btn_firmware_upload)
 
-        # ── Central Widget ──
-        central = QWidget()
-        self.setCentralWidget(central)
-        layout = QVBoxLayout(central)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(6)
-
-        # ── Title Banner ──
+    def _build_banner(self):
         self.banner = QFrame()
         self.banner.setObjectName("banner")
         banner_layout = QHBoxLayout(self.banner)
@@ -454,72 +428,90 @@ class DAPLinkManager(QMainWindow):
         product = QLabel(self.windowTitle())
         product.setObjectName("productTitle")
         banner_layout.addWidget(product)
-        self.lbl_loaded_program = QLabel("尚未载入程序")
+        banner_layout.addStretch()
+        self.lbl_status_icon = QLabel("●")
+        self.lbl_status_icon.setObjectName("connectionDot")
+        self.lbl_status_icon.setStyleSheet("color: #e74c3c;")
+        self.lbl_status_text = QLabel("未连接")
+        self.lbl_status_text.setObjectName("connectionStatus")
+        banner_layout.addWidget(self.lbl_status_icon)
+        banner_layout.addWidget(self.lbl_status_text)
+        return self.banner
+
+    def _build_main_page(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+
+        # Allow the settings to scroll on small/large-font windows without moving the actions.
+        self.main_scroll = QScrollArea()
+        self.main_scroll.setObjectName("mainScroll")
+        self.main_scroll.setWidgetResizable(True)
+        self.main_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        settings = QWidget()
+        settings.setObjectName("mainSettings")
+        settings_layout = QVBoxLayout(settings)
+        settings_layout.setContentsMargins(0, 0, 0, 0)
+        settings_layout.setSpacing(12)
+        settings_layout.addWidget(self._build_burn_settings())
+        settings_layout.addWidget(self._build_data_summary())
+        settings_layout.addStretch()
+        self.main_scroll.setWidget(settings)
+        layout.addWidget(self.main_scroll, 1)
+
+        self.lbl_loaded_program = QLabel("文件名：尚未打开文件")
+        self.lbl_loaded_program.setObjectName("programFile")
         self.lbl_loaded_program.setTextFormat(Qt.PlainText)
         self.lbl_loaded_program.setAlignment(Qt.AlignCenter)
+        self.lbl_loaded_program.setWordWrap(True)
         self.lbl_loaded_program.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        banner_layout.addWidget(self.lbl_loaded_program, 1)
-        status_layout = QVBoxLayout()
-        status_layout.setSpacing(1)
-        row1 = QHBoxLayout()
-        row1.addStretch()
-        self.lbl_status_icon = QLabel("●")
-        self.lbl_status_icon.setStyleSheet("color: #e74c3c; font-size: 16px;")
-        self.lbl_status_text = QLabel("未连接")
-        self.lbl_status_text.setFont(QFont("Microsoft YaHei", 10))
-        row1.addWidget(self.lbl_status_icon)
-        row1.addWidget(self.lbl_status_text)
-        status_layout.addLayout(row1)
-        self.lbl_checksum = QLabel("Checksum(SUM32): --------")
-        self.lbl_checksum.setFont(QFont("Consolas", 10))
-        self.lbl_checksum.setAlignment(Qt.AlignVCenter | Qt.AlignRight)
-        self.lbl_checksum.setToolTip("烧录器最近确认的主程序 SUM32。HEX 填洞计入，OPT 和算法不计。")
-        status_layout.addWidget(self.lbl_checksum)
-        banner_layout.addLayout(status_layout)
-        layout.addWidget(self.banner)
+        self.lbl_loaded_program.setMinimumHeight(self.control_height + 6)
+        layout.addWidget(self.lbl_loaded_program)
 
-        # ── Chip & OPT Selection Bar ──
-        self.chip_opt_frame = QFrame()
-        self.chip_opt_frame.setFrameShape(QFrame.StyledPanel)
-        self.chip_opt_frame.setProperty("panel", True)
-        chip_opt_layout = QVBoxLayout(self.chip_opt_frame)
-        chip_opt_layout.setContentsMargins(12, 8, 12, 8)  # 减少竖向留白，900×600时芯片框不能覆盖配额框。
-        chip_opt_layout.setSpacing(12)
-        chip_opt_layout.setSizeConstraint(QLayout.SetMinimumSize)
+        actions = QHBoxLayout()
+        actions.setSpacing(10)
+        self.btn_remote_image = QPushButton("云端镜像推取")
+        self.btn_remote_image.setObjectName("cloudAction")
+        self.btn_remote_image.setToolTip("推送、查询或拉取所选镜像号。查询可在未连接烧录器时使用。")
+        self.btn_remote_image.clicked.connect(self._on_remote_image)
+        self.btn_inject_program = QPushButton()
+        self.btn_inject_program.setObjectName("downloadAction")
+        self.btn_inject_program.clicked.connect(self._on_inject_program)
+        for button in (self.btn_remote_image, self.btn_inject_program):
+            button.setMinimumHeight(max(48, self.control_height + 12))
+            actions.addWidget(button, 1)
+        layout.addLayout(actions)
 
-        # 芯片显示别名和内部配置键分开，切换型号本身不访问设备。
-        chip_bar = QGridLayout()
+        self.progress = QProgressBar()
+        self.progress.setVisible(False)
+        layout.addWidget(self.progress)
+        return page
+
+    def _build_burn_settings(self):
+        frame = QFrame()
+        frame.setProperty("panel", True)
+        chip_bar = QGridLayout(frame)
+        chip_bar.setContentsMargins(12, 10, 12, 10)
         chip_bar.setHorizontalSpacing(12)
-        chip_bar.setVerticalSpacing(10)
+        chip_bar.setVerticalSpacing(12)
         chip_bar.setColumnStretch(1, 1)
+        # 芯片显示别名和内部配置键分开，切换型号本身不访问设备。
         chip_bar.addWidget(QLabel("芯片型号："), 0, 0)
         self.cmb_chip = ScrollSafeCombo()
         self.cmb_chip.setView(QListView())
         self.cmb_chip.setMinimumWidth(220)
-        self.cmb_chip.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.cmb_chip.addItem("")  # empty default
+        self.cmb_chip.setMinimumHeight(self.control_height)
+        self.cmb_chip.addItem("请选择芯片")
         for model in self.opt_config.get_chip_models():
             self.cmb_chip.addItem(CHIP_DISPLAY_NAMES.get(model, model), model)
         self.cmb_chip.currentIndexChanged.connect(self._on_chip_changed)
         chip_bar.addWidget(self.cmb_chip, 0, 1)
-        self.btn_opt_toggle = QPushButton("OPT 配置 ▲")
-        self.btn_opt_toggle.setCheckable(True)
-        self.btn_opt_toggle.setChecked(True)
-        self.btn_opt_toggle.clicked.connect(self._toggle_opt_panel)
-        chip_bar.addWidget(self.btn_opt_toggle, 0, 2)
-        button_width = max(120, self.fontMetrics().horizontalAdvance("OPT 配置 ▼") + 32)
-        for control in (self.cmb_chip, self.btn_opt_toggle):
-            control.setFixedHeight(self.control_height)
-        self.btn_opt_toggle.setFixedWidth(button_width)
-        self.chk_opt = QCheckBox("包含 OPT")
-        self.chk_opt.setChecked(True)
-        self.chk_opt.setEnabled(False)
-        self.chk_opt.setMinimumHeight(self.control_height)
-        chip_bar.addWidget(self.chk_opt, 0, 3)
+
         self.chk_channel_b = QCheckBox("启用通道 B（双通道烧录）")
         self.chk_channel_b.setToolTip("不勾选时仅使用通道 A；勾选后两路可独立烧录。")
         chip_bar.addWidget(QLabel("烧录通道："), 1, 0)
-        chip_bar.addWidget(self.chk_channel_b, 1, 1, 1, 3)
+        chip_bar.addWidget(self.chk_channel_b, 1, 1)
 
         chip_bar.addWidget(QLabel("烧录次数："), 2, 0)
         quota_row = QHBoxLayout()
@@ -530,12 +522,12 @@ class DAPLinkManager(QMainWindow):
         self.spin_quota.setValue(100)
         self.spin_quota.setSuffix(" 次")
         self.spin_quota.setToolTip("设备烧录次数随注入或发布的程序保存。0 次表示额度已用尽，不勾选表示不限。")
-        self.spin_quota.setMinimumWidth(100)
+        self.spin_quota.setMinimumWidth(110)
         self.chk_quota.toggled.connect(self._update_toolbar_state)
         quota_row.addWidget(self.chk_quota)
         quota_row.addWidget(self.spin_quota)
         quota_row.addStretch()
-        chip_bar.addLayout(quota_row, 2, 1, 1, 3)
+        chip_bar.addLayout(quota_row, 2, 1)
 
         chip_bar.addWidget(QLabel("镜像号："), 3, 0)
         image_row = QHBoxLayout()
@@ -543,185 +535,134 @@ class DAPLinkManager(QMainWindow):
         self.cmb_image = ScrollSafeCombo()
         self.cmb_image.setView(QListView())
         self.cmb_image.setAccessibleName("镜像号")
-        self.cmb_image.addItem("不指定（普通注入）", None)
+        self.cmb_image.setMinimumWidth(100)
         for slot in range(IMAGE_SLOTS):
             self.cmb_image.addItem(f"{slot:03d}", slot)
-        self.cmb_image.setToolTip("选择镜像号后，注入和拉取将覆盖烧录器内的该槽并切换到该镜像。")
+        self.cmb_image.setToolTip("默认 000。下载或从云端拉取会覆盖所选槽并切换到该镜像。")
         self.cmb_image.currentIndexChanged.connect(self._update_toolbar_state)
         image_row.addWidget(self.cmb_image)
-        self.btn_remote_image = QPushButton("镜像推取")
-        self.btn_remote_image.setToolTip("推送、查询或拉取所选镜像号。查询可在未连接烧录器时使用。")
-        self.btn_remote_image.clicked.connect(self._on_remote_image)
-        image_row.addWidget(self.btn_remote_image)
-        image_row.addWidget(QLabel("烧录说明："))
+        hint = QLabel("下载会覆盖所选镜像号")
+        hint.setObjectName("fieldHint")
+        image_row.addWidget(hint)
+        image_row.addStretch()
+        chip_bar.addLayout(image_row, 3, 1)
+
+        chip_bar.addWidget(QLabel("烧录说明："), 4, 0)
         self.edit_image_desc = QLineEdit()
         self.edit_image_desc.setAccessibleName("烧录说明")
         self.edit_image_desc.setMaxLength(33)
         self.edit_image_desc.setPlaceholderText("选填，中文说明（≤16 个汉字或等宽字符）")
         self.edit_image_desc.setToolTip("写入烧录器主界面的说明行；每条镜像最多 16 个不同汉字，"
                                         "镜像表里保存 ASCII 简写。")
-        image_row.addWidget(self.edit_image_desc, 1)
-        chip_bar.addLayout(image_row, 3, 1, 1, 3)
-        chip_opt_layout.addLayout(chip_bar)
+        chip_bar.addWidget(self.edit_image_desc, 4, 1)
+        return frame
+
+    def _build_data_summary(self):
+        self.data_summary = QFrame()
+        self.data_summary.setProperty("panel", True)
+        layout = QGridLayout(self.data_summary)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setHorizontalSpacing(12)
+        layout.setVerticalSpacing(8)
+        layout.setColumnStretch(1, 1)
+        title = QLabel("数据信息")
+        title.setObjectName("sectionTitle")
+        layout.addWidget(title, 0, 0, 1, 2)
+        self.lbl_flash_size = QLabel("—")
+        self.lbl_flash_used = QLabel("—")
+        self.lbl_file_checksum = QLabel("--------")
+        for row, (text, value) in enumerate((
+            ("FLASH 大小：", self.lbl_flash_size),
+            ("已用 FLASH：", self.lbl_flash_used),
+            ("文件 SUM32：", self.lbl_file_checksum),
+        ), start=1):
+            layout.addWidget(QLabel(text), row, 0)
+            layout.addWidget(value, row, 1)
+            value.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lbl_file_checksum.setToolTip("当前载入的 FLASH 主程序 SUM32；HEX 填洞计入，不含 OPT 与算法。")
+        return self.data_summary
+
+    def _build_opt_page(self):
+        page = QFrame()
+        page.setProperty("panel", True)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(8)
+        self.lbl_opt_model = QLabel("OPT 配置")
+        self.lbl_opt_model.setObjectName("sectionTitle")
+        layout.addWidget(self.lbl_opt_model)
 
         self.opt_preview_row = QWidget()
-        self.opt_preview_row.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         preview_layout = QHBoxLayout(self.opt_preview_row)
         preview_layout.setContentsMargins(0, 0, 0, 0)
         preview_layout.setSpacing(10)
         preview_label = QLabel("OPT 数据预览：")
         preview_layout.addWidget(preview_label)
         self.lbl_opt_preview = QLineEdit()
+        self.lbl_opt_preview.setObjectName("optPreview")
         self.lbl_opt_preview.setReadOnly(True)
-        self.lbl_opt_preview.setFixedHeight(self.control_height)
-        self.lbl_opt_preview.setStyleSheet(
-            "font-family: Consolas; font-size: 10pt; background: #f3f6fa; color: #24364b;")
+        self.lbl_opt_preview.setMinimumHeight(self.control_height)
         preview_label.setBuddy(self.lbl_opt_preview)
         preview_layout.addWidget(self.lbl_opt_preview, 1)
         self.lbl_rdp_state = QLabel()
         self.lbl_rdp_state.setMinimumWidth(self.fontMetrics().horizontalAdvance("读保护已开启") + 16)
         self.lbl_rdp_state.setToolTip("当前 OPT 配置预览，不是芯片回读结果。")
         self.lbl_rdp_state.setAlignment(Qt.AlignCenter)
-        self.lbl_rdp_state.setFixedHeight(self.control_height)
+        self.lbl_rdp_state.setMinimumHeight(self.control_height)
         preview_layout.addWidget(self.lbl_rdp_state)
-        chip_opt_layout.addWidget(self.opt_preview_row)
+        layout.addWidget(self.opt_preview_row)
+
+        controls = QHBoxLayout()
+        controls.setSpacing(10)
+        self.btn_opt_reset = QPushButton("全部恢复默认值")
+        self.btn_opt_reset.setToolTip("仅恢复当前芯片的配置位，不改变包含 OPT 开关。")
+        self.btn_opt_reset.clicked.connect(self._on_reset_opt)
+        self.btn_opt_load = QPushButton("从文件中载入")
+        self.btn_opt_load.setToolTip("载入当前芯片的 OPT BIN 并更新配置位，不写入设备。")
+        self.btn_opt_load.clicked.connect(self._on_load_opt)
+        self.chk_opt = OptIncludeSwitch("包含 OPT")
+        self.chk_opt.setToolTip("开启时，下载或发布镜像包含这份 OPT。关闭不清除配置位。")
+        for button in (self.btn_opt_reset, self.btn_opt_load, self.chk_opt):
+            button.setMinimumHeight(self.control_height)
+            controls.addWidget(button)
+        controls.addStretch()
+        layout.addLayout(controls)
 
         self.opt_scroll = QScrollArea()
         self.opt_scroll.setObjectName("optScroll")
         self.opt_scroll.setWidgetResizable(True)
-        self.opt_scroll.setMinimumHeight(48)  # 小窗口及上传进度条出现时允许滚动查看OPT，保持配额控件完整尺寸。
-        self.opt_scroll.setVisible(True)
+        self.opt_scroll.setMinimumHeight(48)
         self.opt_content = QWidget()
         self.opt_scroll.setWidget(self.opt_content)
-        chip_opt_layout.addWidget(self.opt_scroll)
-
-        self.workspace = QSplitter(Qt.Vertical)
-        self.workspace.setChildrenCollapsible(False)
-        self.workspace.addWidget(self.chip_opt_frame)
-        layout.addWidget(self.workspace, 1)
-        # ── Splitter: Local + Remote ──
-        splitter = QSplitter(Qt.Horizontal)
-
-        # Local files
-        local_frame = QFrame()
-        local_frame.setFrameShape(QFrame.StyledPanel)
-        local_frame.setProperty("panel", True)
-        local_layout = QVBoxLayout(local_frame)
-        local_layout.setContentsMargins(4, 4, 4, 4)
-        lbl_local = QLabel("💻 本地电脑")
-        lbl_local.setFont(QFont("Microsoft YaHei", 10, QFont.Bold))
-        local_layout.addWidget(lbl_local)
-
-        self.local_tree = QTreeWidget()
-        self.local_tree.setMinimumHeight(32)  # 文件区可在小窗口收缩，给OPT和配额区域留出空间。
-        self.local_tree.setHeaderLabels(["名称", "大小", "类型"])
-        self.local_tree.setRootIsDecorated(False)
-        self.local_tree.setAlternatingRowColors(True)
-        self.local_tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.local_tree.header().resizeSection(1, 80)
-        self.local_tree.header().resizeSection(2, 60)
-        self.local_tree.itemDoubleClicked.connect(self._on_local_double_click)
-        local_layout.addWidget(self.local_tree)
-
-        self.local_path_edit = QLabel("请选择文件夹...")
-        self.local_path_edit.setFont(QFont("Consolas", 8))
-        self.local_path_edit.setStyleSheet("color: #888; padding: 2px;")
-        local_layout.addWidget(self.local_path_edit)
-
-        btn_browse = QPushButton("📂 浏览文件夹...")
-        btn_browse.clicked.connect(self._on_browse_local)
-        local_layout.addWidget(btn_browse)
-
-        splitter.addWidget(local_frame)
-
-        # Remote files
-        remote_frame = QFrame()
-        remote_frame.setFrameShape(QFrame.StyledPanel)
-        remote_frame.setProperty("panel", True)
-        remote_layout = QVBoxLayout(remote_frame)
-        remote_layout.setContentsMargins(4, 4, 4, 4)
-        lbl_remote = QLabel("🔧 设备 (SPI Flash)")
-        lbl_remote.setFont(QFont("Microsoft YaHei", 10, QFont.Bold))
-        remote_layout.addWidget(lbl_remote)
-
-        self.remote_tree = QTreeWidget()
-        self.remote_tree.setMinimumHeight(32)  # 保持两侧文件区一致，不再以默认最小高度挤压上方配置框。
-        self.remote_tree.setHeaderLabels(["名称", "大小", "类型"])
-        self.remote_tree.setRootIsDecorated(False)
-        self.remote_tree.setAlternatingRowColors(True)
-        self.remote_tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
-        self.remote_tree.header().resizeSection(1, 80)
-        self.remote_tree.header().resizeSection(2, 60)
-        self.remote_tree.itemDoubleClicked.connect(self._on_remote_double_click)
-        self.remote_tree.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.remote_tree.customContextMenuRequested.connect(self._on_remote_context_menu)
-        remote_layout.addWidget(self.remote_tree)
-
-        # Remote navigation: path input + buttons
-        nav_layout = QHBoxLayout()
-        nav_layout.addWidget(QLabel("路径:"))
-        self.remote_path_input = QLineEdit("/")
-        self.remote_path_input.setFont(QFont("Consolas", 9))
-        self.remote_path_input.returnPressed.connect(self._on_go_path)
-        nav_layout.addWidget(self.remote_path_input, 1)
-        btn_go = QPushButton("转到")
-        btn_go.setMinimumWidth(48)
-        btn_go.clicked.connect(self._on_go_path)
-        nav_layout.addWidget(btn_go)
-        btn_up = QPushButton("上级")
-        btn_up.setMinimumWidth(48)
-        btn_up.clicked.connect(self._on_remote_up)
-        nav_layout.addWidget(btn_up)
-        btn_root = QPushButton("/")
-        btn_root.setFixedWidth(30)
-        btn_root.clicked.connect(lambda: self._navigate_remote("/"))
-        nav_layout.addWidget(btn_root)
-        remote_layout.addLayout(nav_layout)
-
-        splitter.addWidget(remote_frame)
-        splitter.setChildrenCollapsible(False)
-        splitter.setSizes([450, 450])
-        self.workspace.addWidget(splitter)
-        self._expanded_sizes = [320, 240]
-        self.btn_opt_toggle.setChecked(False)
-        self._toggle_opt_panel()
-        self.workspace.handle(1).setToolTip("上下拖动，调整配置区与文件区高度")
-        splitter.handle(1).setToolTip("左右拖动，调整本地与设备文件区宽度")
-
-        # ── Progress Bar ──
-        self.progress = QProgressBar()
-        self.progress.setVisible(False)
-        self.progress.setTextVisible(True)
-        layout.addWidget(self.progress)
-
-        # ── Status Bar ──
-        self.statusBar().showMessage("就绪")
+        layout.addWidget(self.opt_scroll, 1)
+        return page
 
     def _apply_style(self):
         self.setStyleSheet("""
-            QWidget { font-family: 'Microsoft YaHei'; font-size: 10pt; }
-            QMainWindow { background: #eef2f7; }
+            QWidget { font-family: 'Microsoft YaHei'; font-size: 12pt; }
+            QMainWindow, QWidget#mainSettings { background: #eef2f7; }
             QFrame#banner { background: #ffffff; border: 1px solid #dde4ec; border-radius: 8px; }
-            QLabel#productTitle { color: #24364b; font-size: 12pt; font-weight: bold; }
-            QSplitter::handle { background: #d5dfe9; border-radius: 3px; }
-            QSplitter::handle:vertical { height: 7px; margin: 1px 0; }
-            QSplitter::handle:horizontal { width: 7px; margin: 0 1px; }
-            QSplitter::handle:hover, QSplitter::handle:pressed { background: #4784b5; }
+            QLabel#productTitle { color: #24364b; font-size: 16pt; font-weight: bold; }
+            QLabel#connectionStatus { font-size: 14pt; font-weight: bold; }
+            QLabel#connectionDot { font-size: 14pt; }
+            QLabel#sectionTitle { font-weight: bold; color: #174e7d; }
+            QLabel#fieldHint { color: #617385; font-size: 11pt; }
+            QScrollArea#mainScroll { border: none; background: #eef2f7; }
             QToolBar {
                 background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
                     stop:0 #ffffff, stop:1 #e9eef4);
                 border: none;
                 border-bottom: 2px solid #4e9fd1;
-                spacing: 6px;
+                spacing: 4px;
                 padding: 5px;
             }
             QToolBar QToolButton {
-                padding: 6px 8px;
+                padding: 6px 5px;
                 border: 1px solid #c3cede;
                 border-radius: 6px;
                 background: #ffffff;
                 font-family: 'Microsoft YaHei';
-                font-size: 13px;
+                font-size: 11pt;
                 color: #2b3a4a;
             }
             QToolBar QToolButton:hover {
@@ -731,25 +672,19 @@ class DAPLinkManager(QMainWindow):
             }
             QToolBar QToolButton:pressed { background: #2b5876; color: #ffffff; }
             QToolBar QToolButton:disabled { color: #aeb8c4; background: #f3f5f8; }
+            QToolBar QToolButton:checked { background: #245b8d; border-color: #245b8d; color: #ffffff; }
+            QToolBar QToolButton:checked:disabled { background: #5d748c; border-color: #5d748c; }
             QToolBar::separator { background: #d0d8e3; width: 1px; margin: 4px 2px; }
             QFrame[panel="true"] {
                 background: #ffffff; border-radius: 8px; border: 1px solid #dde4ec;
             }
             QLabel { border: none; background: transparent; color: #2b3a4a; }
+            QLabel#programFile {
+                background: #ffffff; border: 1px solid #c3cede; border-radius: 8px;
+                padding: 7px 12px;
+            }
             QScrollArea#optScroll { border: none; background: #ffffff; }
             QScrollArea#optScroll > QWidget > QWidget { background: #ffffff; }
-            QTreeWidget {
-                border: 1px solid #dde4ec; border-radius: 6px;
-                font-size: 12px; background: #fbfcfe;
-                alternate-background-color: #f2f6fb;
-            }
-            QTreeWidget::item { padding: 4px; }
-            QTreeWidget::item:selected { background: #4e9fd1; color: #ffffff; }
-            QHeaderView::section {
-                background: #eaf1f8; border: none;
-                border-bottom: 2px solid #4e9fd1; padding: 5px;
-                font-weight: bold; color: #2b5876;
-            }
             QProgressBar {
                 border: 1px solid #c3cede; border-radius: 6px;
                 text-align: center; height: 22px; background: #f3f5f8;
@@ -767,6 +702,12 @@ class DAPLinkManager(QMainWindow):
             QPushButton:hover { background: #e8f2fc; border-color: #2677bd; color: #174e7d; }
             QPushButton:pressed, QPushButton:checked { background: #2677bd; color: #ffffff; }
             QPushButton:disabled { color: #8593a3; background: #f3f5f8; }
+            QPushButton#cloudAction, QPushButton#downloadAction { font-size: 14pt; font-weight: bold; }
+            QPushButton#cloudAction:enabled { color: #174e7d; border-color: #81acd0; }
+            QPushButton#downloadAction:enabled { color: #ffffff; background: #2677bd; border-color: #2677bd; }
+            QPushButton#downloadAction:hover:enabled { background: #1d639e; }
+            QPushButton#downloadAction:pressed:enabled { background: #174e7d; }
+            QLineEdit#optPreview { font-family: Consolas; background: #f3f6fa; }
             QComboBox, QLineEdit {
                 border: 1px solid #c3cede; border-radius: 5px;
                 padding: 4px 8px; background: #ffffff; color: #24364b;
@@ -814,32 +755,28 @@ class DAPLinkManager(QMainWindow):
         self.btn_disk.setText("弹出U盘" if disk_mode else "U盘")
         self.btn_disk.setToolTip("安全弹出U盘，返回烧录器主界面。" if disk_mode else "打开当前烧录器的维护U盘。")
         self.btn_disk.setEnabled(idle and self._connection_job is None and (disk_mode or ready))
-        for action in (self.btn_upload, self.btn_download, self.btn_mkdir, self.btn_delete, self.btn_refresh):
-            action.setEnabled(ready)
         self.btn_load_program.setEnabled(idle)
         self.btn_inject_program.setEnabled(ready and self.loaded_program is not None and self.current_chip is not None)
-        self.remote_tree.setEnabled(ready)
-        self.remote_path_input.setEnabled(ready)
         self.cmb_chip.setEnabled(idle)
-        self.btn_opt_toggle.setEnabled(idle and self.current_chip is not None)
-        self.chk_opt.setEnabled(idle and self.current_chip is not None)
+        opt_enabled = idle and self.current_chip is not None
+        self.btn_opt_page.setEnabled(opt_enabled)
+        self.opt_page.setEnabled(opt_enabled)
         self.chk_channel_b.setEnabled(idle)
-        self.opt_content.setEnabled(idle)
         self.chk_quota.setEnabled(idle)
         self.spin_quota.setEnabled(idle and self.chk_quota.isChecked())
         self.cmb_image.setEnabled(idle)
+        self.btn_remote_image.setEnabled(idle and not disk_mode)
+        self.edit_image_desc.setEnabled(idle)
+        slot = self._selected_slot()
+        self.btn_inject_program.setText(f"下载到 {slot:03d} 号镜像")
+        self.btn_inject_program.setToolTip(f"将已载入的程序和当前配置写入镜像 {slot:03d}，覆盖该槽。")
+
+    def _selected_slot(self):
         slot = self.cmb_image.currentData()
-        self.btn_remote_image.setEnabled(idle and not disk_mode and slot is not None)
-        self.edit_image_desc.setEnabled(idle and slot is not None)
-        self.btn_inject_program.setToolTip("将已载入的程序和当前配置写入烧录器。" if slot is None else
-                                           f"将已载入的程序和当前配置写入镜像 {slot:03d}，覆盖该槽。")
+        return 0 if slot is None else slot
 
     def _set_import_state(self, active):
         self.import_in_progress = active
-        if active:
-            self.lbl_checksum.setText("Checksum(SUM32): --------")  # 新导入开始即清除旧值，上传期间不显示未验证值。
-        self.remote_tree.setEnabled(not active)
-        self.remote_path_input.setEnabled(not active)
         self._update_toolbar_state()
 
     def _on_firmware_upload(self):
@@ -872,12 +809,11 @@ class DAPLinkManager(QMainWindow):
     def _on_remote_image(self):
         from remote_image_dialog import RemoteImageDialog
 
-        slot = self.cmb_image.currentData()
-        if slot is None or self.import_in_progress or self._usb_busy:
+        if self.import_in_progress or self._usb_busy or self._maintenance_disk is not None:
             return
+        slot = self._selected_slot()
         was_connected = self.device.is_connected()
         job = self._connection_job
-        opening_connection = job is not None and not job.probe
         build_image = None
         if self.loaded_program is not None and self.current_chip is not None:
             build_image = lambda: self._build_remote_image(slot)
@@ -904,12 +840,6 @@ class DAPLinkManager(QMainWindow):
                     self._show_offline("等待烧录器重新连接…")
                 else:
                     self._show_connected()
-                    self._navigate_remote(self.current_remote_path if was_connected else "/")
-                    checksum = dialog.last_pull.get("checksum")
-                    value = "--------" if checksum is None else f"{checksum:08X}"
-                    self.lbl_checksum.setText(f"Checksum(SUM32): {value}")
-            elif opening_connection and self._connection_job is None and self._can_use_usb():
-                self._navigate_remote("/")
             dialog.deleteLater()
             self._update_toolbar_state()
 
@@ -981,23 +911,20 @@ class DAPLinkManager(QMainWindow):
         elif not job.probe:
             self._maintenance_disk = None  # Also handles safe eject from Windows Explorer.
             self._show_connected()
-            self._navigate_remote("/")
         if self._remote_dialog is not None:
             self._remote_dialog.set_pull_available(True)
         self._update_toolbar_state()
 
     def _show_connected(self):
-        self.lbl_status_icon.setStyleSheet("color: #21814d; font-size: 16px;")
+        self.lbl_status_icon.setStyleSheet("color: #21814d;")
         self.lbl_status_text.setText("已连接")
         self.lbl_status_text.setToolTip("断电后会自动重新连接")
         self.statusBar().showMessage("烧录器已连接")
 
     def _show_offline(self, text):
-        self.lbl_status_icon.setStyleSheet("color: #a36616; font-size: 16px;")
+        self.lbl_status_icon.setStyleSheet("color: #a36616;")
         self.lbl_status_text.setText(text)
         self.lbl_status_text.setToolTip("")
-        self.remote_tree.clear()
-        self.lbl_checksum.setText("Checksum(SUM32): --------")
         self.statusBar().showMessage(text)
 
     def _on_disconnect(self):
@@ -1009,100 +936,7 @@ class DAPLinkManager(QMainWindow):
         self._show_offline("已断开")
         self._update_toolbar_state()
 
-    # ── Remote Navigation ──
-
-    def _navigate_remote(self, path):
-        if not self._can_use_usb():
-            return
-        self.current_remote_path = path
-        self.remote_path_input.setText(path)
-        self.statusBar().showMessage(f"正在列出 {path} ...")
-        worker = ListDirWorker(self.device, path)
-        self._start_worker(worker, self._list_done)
-
-    def _list_done(self, entries, error):
-        self.remote_tree.clear()
-        if error:
-            self.statusBar().showMessage(f"错误: {error}")
-            return
-
-        # Add parent directory entry
-        if self.current_remote_path != "/":
-            item = QTreeWidgetItem(["..", "", "DIR"])
-            item.setData(0, Qt.UserRole, ("DIR", ".."))
-            item.setForeground(0, QColor("#4285f4"))
-            self.remote_tree.addTopLevelItem(item)
-
-        for entry_type, name in entries:
-            if entry_type == 'DIR':
-                item = QTreeWidgetItem([name, "", "DIR"])
-                item.setForeground(0, QColor("#4285f4"))
-                item.setForeground(2, QColor("#4285f4"))
-            else:
-                item = QTreeWidgetItem([name, "", "FILE"])
-            item.setData(0, Qt.UserRole, (entry_type, name))
-            self.remote_tree.addTopLevelItem(item)
-
-        self.statusBar().showMessage(f"{self.current_remote_path} 共 {len(entries)} 项")
-
-    def _on_remote_double_click(self, item, col):
-        entry_type, name = item.data(0, Qt.UserRole)
-        if entry_type == 'DIR':
-            if name == "..":
-                self._on_remote_up()
-            else:
-                new_path = self.current_remote_path.rstrip('/') + '/' + name
-                self._navigate_remote(new_path)
-
-    def _on_go_path(self):
-        path = self.remote_path_input.text().strip()
-        if not path:
-            path = "/"
-        if not path.startswith("/"):
-            path = "/" + path
-        self._navigate_remote(path)
-
-    def _on_remote_up(self):
-        if self.current_remote_path == "/":
-            return
-        parts = self.current_remote_path.rstrip('/').split('/')
-        parent = '/'.join(parts[:-1]) or '/'
-        self._navigate_remote(parent)
-
-    def _on_refresh(self):
-        self._navigate_remote(self.current_remote_path)
-
-    # ── Local Browser ──
-
-    def _on_browse_local(self):
-        folder = QFileDialog.getExistingDirectory(self, "Select Local Folder")
-        if folder:
-            self._load_local_folder(folder)
-
-    def _load_local_folder(self, folder):
-        self.local_path_edit.setText(folder)
-        self.local_tree.clear()
-        try:
-            entries = sorted(os.listdir(folder), key=lambda x: (not os.path.isdir(os.path.join(folder, x)), x.lower()))
-            for name in entries:
-                full = os.path.join(folder, name)
-                if os.path.isdir(full):
-                    item = QTreeWidgetItem([name, "", "DIR"])
-                    item.setForeground(0, QColor("#4285f4"))
-                    item.setData(0, Qt.UserRole, ("DIR", full))
-                else:
-                    size = os.path.getsize(full)
-                    size_str = self._format_size(size)
-                    item = QTreeWidgetItem([name, size_str, "FILE"])
-                    item.setData(0, Qt.UserRole, ("FILE", full))
-                self.local_tree.addTopLevelItem(item)
-        except Exception as e:
-            self.statusBar().showMessage(f"Error listing local folder: {e}")
-
-    def _on_local_double_click(self, item, col):
-        entry_type, path = item.data(0, Qt.UserRole)
-        if entry_type == 'DIR':
-            self._load_local_folder(path)
+    # ── Progress ──
 
     @staticmethod
     def _format_size(size):
@@ -1113,127 +947,45 @@ class DAPLinkManager(QMainWindow):
         else:
             return f"{size/1024/1024:.1f} MB"
 
-    # ── Upload / Download ──
-
-    def _on_upload(self):
-        if not self._can_use_usb():
-            return
-        files, _ = QFileDialog.getOpenFileNames(self, "选择要上传的文件")
-        if files:
-            self._upload_queue = [(p, self.current_remote_path.rstrip('/') + '/' + os.path.basename(p)) for p in files]
-            self._start_transfer('push', *self._upload_queue.pop(0))
-
-    def _on_download(self):
-        if not self.device.is_connected():
-            return
-        item = self.remote_tree.currentItem()
-        if not item:
-            QMessageBox.information(self, "提示", "请先在设备上选择一个文件。")
-            return
-        entry_type, name = item.data(0, Qt.UserRole)
-        if entry_type != 'FILE':
-            QMessageBox.information(self, "提示", "请选择文件(不是目录)。")
-            return
-
-        save_path, _ = QFileDialog.getSaveFileName(self, "另存为", name)
-        if not save_path:
-            return
-        remote_path = self.current_remote_path.rstrip('/') + '/' + name
-        self._start_transfer('pull', remote_path, save_path)
-
-    def _start_transfer(self, mode, src, dst):
-        self.progress.setVisible(True)
-        self.progress.setValue(0)
-        name = os.path.basename(src if mode == 'push' else dst)
-        direction = "上传" if mode == 'push' else "下载"
-        self.statusBar().showMessage(f"正在{direction} {name} ...")
-
-        worker = TransferWorker(self.device, mode, src, dst)
-        worker.progress.connect(self._transfer_progress)
-        self._start_worker(worker, self._transfer_done)
-
     def _transfer_progress(self, current, total):
         if total > 0:
             pct = current * 100 // total
             self.progress.setValue(pct)
             self.progress.setFormat(f"{self._format_size(current)} / {self._format_size(total)} ({pct}%)")
 
-    def _transfer_done(self, nbytes, error):
-        self.progress.setVisible(False)
-        if error:
-            self._upload_queue.clear()
-            self.statusBar().showMessage(f"传输失败: {error}")
-            QMessageBox.warning(self, "错误", f"传输失败:\n{error}")
-        elif self._upload_queue:
-            self._start_transfer('push', *self._upload_queue.pop(0))
-        else:
-            self.statusBar().showMessage(f"传输完成: {self._format_size(nbytes)}")
-            self._navigate_remote(self.current_remote_path)
+    def _sync_page_buttons(self):
+        active = self.btn_opt_page if self.pages.currentWidget() is self.opt_page else self.btn_main_page
+        active.setChecked(True)
 
-    # ── Mkdir / Delete ──
+    def _show_main_page(self):
+        self.pages.setCurrentWidget(self.main_page)
 
-    def _on_mkdir(self):
-        if not self.device.is_connected():
-            return
-        name, ok = QInputDialog.getText(self, "新建文件夹", "文件夹名称:")
-        if ok and name:
-            path = self.current_remote_path.rstrip('/') + '/' + name
-            self._start_worker(ActionWorker(self.device, 'mkdir', path), self._action_done)
-
-    def _on_delete(self):
-        if not self.device.is_connected():
-            return
-        item = self.remote_tree.currentItem()
-        if not item:
-            return
-        entry_type, name = item.data(0, Qt.UserRole)
-        if name == "..":
-            return
-        reply = QMessageBox.question(self, "确认删除", f"确定删除 '{name}' ？",
-                                     QMessageBox.Yes | QMessageBox.No)
-        if reply == QMessageBox.Yes:
-            path = self.current_remote_path.rstrip('/') + '/' + name
-            self._start_worker(ActionWorker(self.device, 'rm', path), self._action_done)
-
-    def _on_remote_context_menu(self, pos):
-        item = self.remote_tree.itemAt(pos)
-        if not item:
-            return
-        entry_type, name = item.data(0, Qt.UserRole)
-        if name == "..":
-            return
-
-        menu = QApplication.instance().style()  # just use a simple approach
-        from PyQt5.QtWidgets import QMenu
-        menu = QMenu(self)
-        if entry_type == 'FILE':
-            act_download = menu.addAction("下载")
-            act_download.triggered.connect(self._on_download)
-        act_delete = menu.addAction("删除")
-        act_delete.triggered.connect(self._on_delete)
-        menu.exec_(self.remote_tree.viewport().mapToGlobal(pos))
-
-    def _action_done(self, ok, msg):
-        if ok:
-            self.statusBar().showMessage("完成")
-        else:
-            self.statusBar().showMessage(f"错误: {msg}")
-        self._navigate_remote(self.current_remote_path)
+    def _show_opt_page(self):
+        if self.btn_opt_page.isEnabled():
+            self.pages.setCurrentWidget(self.opt_page)
 
     # ── OPT Configuration ──
 
-    def _toggle_opt_panel(self):
-        visible = self.btn_opt_toggle.isChecked()
-        if not visible and self.workspace.isVisible() and not self.opt_scroll.isHidden():
-            self._expanded_sizes = self.workspace.sizes()
-        self.opt_preview_row.setVisible(visible)
-        self.opt_scroll.setVisible(visible)
-        if visible:
-            self.chip_opt_frame.setMaximumHeight(16777215)  # QWIDGETSIZE_MAX
-            self.workspace.setSizes(self._expanded_sizes)
-        else:
-            self.chip_opt_frame.setMaximumHeight(self.chip_opt_frame.sizeHint().height())
-        self.btn_opt_toggle.setText("OPT 配置 ▲" if visible else "OPT 配置 ▼")
+    def _on_reset_opt(self):
+        if self.opt_page.isEnabled():
+            self._build_opt_ui()
+            self.statusBar().showMessage("已恢复当前芯片的 OPT 默认值。")
+
+    def _on_load_opt(self):
+        if not self.opt_page.isEnabled():
+            return
+        file_path, _ = QFileDialog.getOpenFileName(self, "从文件中载入 OPT", "", "OPT BIN (*.bin)")
+        if not file_path:
+            return
+        try:
+            with Path(file_path).open('rb') as source:
+                data = source.read(opt_bin_size(self.current_chip) + 1)
+            values = decode_opt_bin(self.current_chip, data)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "OPT 载入失败", str(exc))
+            return
+        self._build_opt_ui(values)
+        self.statusBar().showMessage(f"已载入 OPT：{Path(file_path).name}")
 
     @staticmethod
     def _valid_name(name, require_bin=False):
@@ -1248,37 +1000,40 @@ class DAPLinkManager(QMainWindow):
         return not require_bin or name.lower().endswith('.bin')
 
     def _on_chip_changed(self, index):
-        self.current_model = self.cmb_chip.itemData(index) or ''
-        if not self.current_model:
-            self.current_chip = None
-            self.chk_opt.setChecked(False)
-            self.btn_opt_toggle.setChecked(False)
-            self._toggle_opt_panel()
-            self._clear_opt_ui()
-            self._update_toolbar_state()
+        model = self.cmb_chip.itemData(index) or ''
+        if model == self.current_model:
             return
-        self.current_chip = self.opt_config.get_chip(self.current_model)
-        self.chk_opt.setChecked(True)
-        self._build_opt_ui()
-        # auto-expand panel when chip selected
-        if not self.opt_scroll.isVisible():
-            self.btn_opt_toggle.setChecked(True)
-            self._toggle_opt_panel()
+        if self.current_chip is not None:
+            self._opt_settings[self.current_model] = (self._current_opt_values(), self.chk_opt.isChecked())
+        self.current_model = model
+        self.current_chip = self.opt_config.get_chip(model)
+        if self.current_chip is None:
+            self.lbl_flash_size.setText("—")
+            self.lbl_opt_model.setText("OPT 配置")
+            self.chk_opt.setChecked(False)
+            self._show_main_page()
+            self._clear_opt_ui()
+        else:
+            capacity = int(self.current_chip['flash_end'], 16) - int(self.current_chip['flash_start'], 16) + 1
+            self.lbl_flash_size.setText(f"{capacity:,} 字节")
+            self.lbl_opt_model.setText(f"OPT 配置  ·  {self.cmb_chip.itemText(index)}")
+            values, include = self._opt_settings.get(model, ({}, True))
+            self.chk_opt.setChecked(include)
+            self._build_opt_ui(values)
         self._update_toolbar_state()
 
     def _clear_opt_ui(self):
         self._opt_widgets.clear()
         self.lbl_opt_preview.clear()
         self.lbl_rdp_state.clear()
-        if self.opt_content:
-            self.opt_content.deleteLater()
         self.opt_content = QWidget()
         self.opt_scroll.setWidget(self.opt_content)
 
-    def _build_opt_ui(self):
+    def _build_opt_ui(self, values=None):
         self._clear_opt_ui()
-        if not self.current_chip:
+        if self.current_chip is None:
             return
+        values = values or {}
 
         layout = QVBoxLayout(self.opt_content)
         layout.setContentsMargins(4, 4, 8, 4)
@@ -1301,7 +1056,9 @@ class DAPLinkManager(QMainWindow):
 
             radio_rows = []
             for row, field in enumerate(w.get('fields', [])):
-                widget = self._build_field_widget(field, grp)
+                value = values.get(field['name'], field.get('default'))
+                widget = self._build_field_widget(field, grp, value)
+                widget.setAccessibleName(field['name'])
                 if hasattr(widget, '_btn_group'):
                     radio_rows.append(widget._btn_group.buttons())
                 widget.setMinimumHeight(self.control_height)
@@ -1364,20 +1121,19 @@ class DAPLinkManager(QMainWindow):
         except Exception:
             pass
 
-    def _build_field_widget(self, field, parent):
+    def _build_field_widget(self, field, parent, selected):
         options = field.get('options', [])
-        default = field.get('default')
 
         if field.get('byte'):
             combo = ScrollSafeCombo(parent)
             combo.setView(QListView())
             combo.setFixedHeight(self.control_height)
-            default_idx = 0
+            selected_idx = 0
             for i, opt in enumerate(options):
                 combo.addItem(opt['label'], opt['value'])
-                if default is not None and opt['value'] == default:
-                    default_idx = i
-            combo.setCurrentIndex(default_idx)
+                if selected == opt['value']:
+                    selected_idx = i
+            combo.setCurrentIndex(selected_idx)
             return combo
 
         if 'bit' in field:
@@ -1393,15 +1149,13 @@ class DAPLinkManager(QMainWindow):
                     radio = QRadioButton(opt['label'], container)
                     group.addButton(radio, opt['value'])
                     hbox.addWidget(radio)
-                    if default is not None and opt['value'] == default:
-                        radio.setChecked(True)
+                    radio.setChecked(opt['value'] == selected)
                 hbox.addStretch()
                 container._btn_group = group
                 return container
             else:
                 cb = QCheckBox(parent)
-                if default is not None:
-                    cb.setChecked(default != 0)
+                cb.setChecked(bool(selected))
                 return cb
 
         return QLabel("", parent)
@@ -1421,11 +1175,14 @@ class DAPLinkManager(QMainWindow):
             return 1 if widget.isChecked() else 0
         return None
 
+    def _current_opt_values(self):
+        return {name: value for name in self._opt_widgets if (value := self._get_field_value(name)) is not None}
+
     def _on_load_program(self):
         if self._usb_busy or self.import_in_progress:
             return
         file_path, _ = QFileDialog.getOpenFileName(
-            self, "从文件载入程序", "", "程序文件 (*.bin *.hex);;BIN (*.bin);;HEX (*.hex)")
+            self, "打开Flash文件", "", "FLASH 程序文件 (*.bin *.hex);;BIN (*.bin);;HEX (*.hex)")
         if not file_path:
             return
         try:
@@ -1434,10 +1191,11 @@ class DAPLinkManager(QMainWindow):
             QMessageBox.warning(self, "载入失败", str(exc))
             return
         self.loaded_program = loaded
-        source = Path(file_path).name
-        short_name = self.lbl_loaded_program.fontMetrics().elidedText(source, Qt.ElideMiddle, 250)
-        self.lbl_loaded_program.setText(f"已载入 {short_name}  ·  {len(loaded.data):,} 字节")
-        self.lbl_loaded_program.setToolTip(f"源文件：{file_path}\n程序名：{loaded.name}\n程序大小：{len(loaded.data):,} 字节")
+        self.lbl_loaded_program.setText(f"文件名：{Path(file_path).name}")
+        self.lbl_loaded_program.setToolTip(f"源文件：{file_path}")
+        self.lbl_flash_used.setText(f"{len(loaded.data):,} 字节")
+        self.lbl_file_checksum.setText(f"0x{sum32(loaded.data):08X}")
+        self._show_main_page()
         self._update_toolbar_state()
 
     def _build_remote_image(self, slot):
@@ -1453,19 +1211,16 @@ class DAPLinkManager(QMainWindow):
         if not self._can_use_usb() or loaded is None or self.current_chip is None:
             return
         algorithm_name = self.opt_config.get_algorithm(self.current_model)
-        slot = self.cmb_image.currentData()
-        image_target = None
-        note_data = b""
+        slot = self._selected_slot()
         scratch = None
         try:
             if not self._valid_name(algorithm_name, require_bin=True):
                 raise ValueError("所选芯片的算法配置无效。")
-            if slot is not None:
-                note_data, record_desc = _note_for_text(self.edit_image_desc.text().strip())
-                image_target = ImageTarget(slot, self.current_model, record_desc)
-                image_target.stage_request(algorithm_name)
-                if not 0 < len(loaded.data) <= IMAGE_FW_MAX:
-                    raise ValueError(f"镜像程序应为 1–{IMAGE_FW_MAX} 字节。")
+            if not 0 < len(loaded.data) <= IMAGE_FW_MAX:
+                raise ValueError(f"镜像程序应为 1–{IMAGE_FW_MAX} 字节。")
+            note_data, record_desc = _note_for_text(self.edit_image_desc.text().strip())
+            image_target = ImageTarget(slot, self.current_model, record_desc)
+            image_target.stage_request(algorithm_name)
             scratch = tempfile.TemporaryDirectory(prefix="nx-writer-", ignore_cleanup_errors=True)
             # The device filename is independent of the private temporary path.
             program_path = Path(scratch.name) / "program.bin"
@@ -1479,8 +1234,6 @@ class DAPLinkManager(QMainWindow):
                                   channel_b=self.chk_channel_b.isChecked(), image_target=image_target,
                                   program_name=loaded.name, note_data=note_data,
                                   display_name=loaded.display_name or loaded.name)
-            if image_target is None and not self._valid_name(worker.program_name, require_bin=True):
-                raise ValueError("普通注入的程序名需为 1–31 个 ASCII 字符的 .bin。")
         except Exception as exc:
             if scratch is not None:
                 scratch.cleanup()
@@ -1503,70 +1256,18 @@ class DAPLinkManager(QMainWindow):
             finished(False, str(exc))
 
     def _build_opt_bytes(self):
-        """按当前 UI 值构造 OPT 二进制（长度 = 配置里定义的 word 范围）。"""
-        chip = self.current_chip
-        words = chip['opt_words']
-
-        addresses = [int(w['address'], 16) for w in words]
-        base_addr = min(addresses)
-        end_addr = max(addresses) + 2
-        # 文件长度按实际定义的 word 生成(MM32G0001 为 10 字节: OPT0~WRP0)。
-        # 算法会按 opt_size(16B) 写入, 但固件已用 0xFF 预填缓冲区,
-        # 超出文件的部分写进去就是"未编程", 安全; 而校验也只比对文件长度,
-        # 不会去读 OPT 区后面那些读不回来的保留字节。
-        total = end_addr - base_addr
-        buf = bytearray([0xFF] * total)
-
-        for w in words:
-            offset = int(w['address'], 16) - base_addr
-            if offset + 2 > total:
-                continue
-
-            byte_fields = [f for f in w.get('fields', []) if f.get('byte')]
-            bit_fields = [f for f in w.get('fields', []) if 'bit' in f]
-
-            if byte_fields:
-                user_val = self._get_field_value(byte_fields[0]['name'])
-                low_byte = user_val if user_val is not None else byte_fields[0].get('default', 0xFF)
-            else:
-                low_byte = 0xFF
-                for f in bit_fields:
-                    user_val = self._get_field_value(f['name'])
-                    if user_val is None:
-                        user_val = f.get('default', 1)
-                    if user_val:
-                        low_byte |= (1 << f['bit'])
-                    else:
-                        low_byte &= ~(1 << f['bit'])
-
-            # 半字格式 = 低字节(值) + 高字节(值的反码)。
-            # 高字节必须严格等于 ~低字节, 芯片会按这个规则校验/规范化:
-            # 实测低字节 0xFF 时, 写 0xFFFF 读回是 0x00FF —— 反码位被纠正为 0x00。
-            # 所以这里统一按反码规则算, 不要特判 0xFF。
-            value = (((~low_byte) & 0xFF) << 8) | low_byte
-            buf[offset:offset + 2] = struct.pack('<H', value)
-
-        return buf
+        return encode_opt_bin(self.current_chip, self._current_opt_values())
 
     def _import_done(self, ok, msg):
         self.progress.setVisible(False)
         quota_result = getattr(self.worker, 'quota_result', None)
         if ok:
-            # 兼容既有完成回调；只有新导入线程保留的已验证校验值才显示。
-            checksum = getattr(self.worker, 'checksum', None)
-            if checksum is not None:
-                self.lbl_checksum.setText(f"Checksum(SUM32): {checksum:08X}")
-            target = getattr(self.worker, 'image_target', None)
-            ready = (f"镜像 {target.slot:03d} 已写入并设为当前镜像。" if target is not None
-                     else "程序已注入，设备已进入烧录界面。")
-            if target is None and self.loaded_program is not None and self.worker.program_name != self.loaded_program.name:
-                ready += f" 设备文件名：{self.worker.program_name}"
+            ready = f"镜像 {self.worker.image_target.slot:03d} 已写入并设为当前镜像。"
             self.statusBar().showMessage(ready + ("烧录次数已重新加载。" if quota_result is not None else ""))
             QMessageBox.information(self, "注入完成", ready + "\n"
                                     "自动模式检测到芯片后开始烧录；手动模式按中键开始。\n"
                                     "本次烧录次数设置已写入烧录器。")
         else:
-            self.lbl_checksum.setText("Checksum(SUM32): --------")  # 导入失败不得保留此前成功值。
             self.statusBar().showMessage(f"注入失败: {msg}")
             QMessageBox.warning(self, "注入失败", msg)
         self._set_import_state(False)

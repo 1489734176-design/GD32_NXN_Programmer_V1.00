@@ -1,0 +1,13 @@
+D:\mym\NXN\6.烧录器\DAPlink\GD32-HID\GD32-HID\tools\.venv\Scripts\python.exe -B -m unittest discover -s D:\mym\NXN\6.烧录器\DAPlink\GD32-HID\GD32-HID\tools\windows_release -v
+test_customer_rejects_every_publisher_module_in_archive_or_pyz (test_release.ArchivePolicyTests.test_customer_rejects_every_publisher_module_in_archive_or_pyz) ... ok
+test_customer_rejects_local_algorithm_and_chip_data (test_release.ArchivePolicyTests.test_customer_rejects_local_algorithm_and_chip_data) ... ok
+test_desktop_roles_require_their_own_firmware_modules (test_release.ArchivePolicyTests.test_desktop_roles_require_their_own_firmware_modules) ... ok
+test_factory_rejects_missing_or_conflicting_update_paths_before_pair_or_reuse (test_release.ArchivePolicyTests.test_factory_rejects_missing_or_conflicting_update_paths_before_pair_or_reuse) ... ok
+test_only_requested_project_data_is_selected (test_release.ArchivePolicyTests.test_only_requested_project_data_is_selected) ... ok
+test_private_files_disallowed_in_both_flavors (test_release.ArchivePolicyTests.test_private_files_disallowed_in_both_flavors) ... ok
+test_standalone_bundle_serves_firmware_without_source_or_site_packages (test_release.ArchivePolicyTests.test_standalone_bundle_serves_firmware_without_source_or_site_packages) ... ok
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.894s
+
+OK

@@ -1,0 +1,43 @@
+{
+  "exe_sha256": "1ad45db772c041bfc3870bcda72ef09efeeaac76e7cfdce9033ff6903295157f",
+  "bytes": 49257958,
+  "pe_subsystem": "WINDOWS_GUI",
+  "carchive_entries": 167,
+  "pyz_modules": 504,
+  "zip_members": 155,
+  "assets": {
+    "nxn_brand.png": "9e90c05448e98674934183ab88f007bd648200fa7675aea1247cfd3df6cb2a14",
+    "chip_config.json": "54a2270d5efa45c26a7da78f9352baef1b9e1fc999329eda3d1ec469a4daecab",
+    "algorithms/MM32G001-OPT_ext.bin": "e57044eef0df86f37b894929260e94e0b990f1f0ff8e9664b11da109a3201012",
+    "algorithms/MM32SPIN0230-OPT_ext.bin": "b64983398d8b2be78aef7254c7d9989b6eb810d399b266b3505d4414dd586160"
+  },
+  "usb_dll_sha256": "698752cd7f4634c36a7e5dd18006ef27b839fd851db571b3991c750351d8bf55",
+  "compared_live_key": false,
+  "paired_bootloader_verified": true,
+  "project_sources": {
+    "daplink_manager.py": "051a2cf3814a1885aba821b13aa4b5f3f178ddefccb574d92cc5b24036d6cf7f",
+    "desktop_qt.py": "bb353884e43feef75478c8bd94fac72313932160ba6c70f321c875fd9252eb01",
+    "firmware_package.py": "050013b3eefb4e9b70c0becf261bbbe1c63d5acd2718daee49e947acc1204a12",
+    "firmware_upgrade.py": "d965d334f58ad482581828d9b75936241a622391c18dbd807f6d0436b8763c5b",
+    "firmware_upload_dialog.py": "5f869e3fc63fb8f99b1eb18979748a587d39a7d18411e7779a82b08efc75bccd",
+    "frozen_smoke.py": "162cab264d28b1f22757e26a158f547a8d68942a418d195ceccf61c93b300bf8",
+    "full_writer.py": "1546653d429b1732d3f7adb07d52ce653eb8501ccb3128cb72f810216112342b",
+    "image_details.py": "0adac9e0b2aa9d2c2d2a3a6b37ea20ddcdf6feb0dc5fe2ba67c4fc55235131e1",
+    "image_reader.py": "93cf9aa0d8322688450c7b7a100b851b6d8ac4b1272896592095502a2abb7993",
+    "image_tool.py": "2b46fe9525934ba11eb5cb857e5a668a0318fd2cf596386f4f79b4c2435a8f50",
+    "local_program.py": "5e51cce771f6bda2734c028b180aac641f3df25938195e64a84dd82b37c1a413",
+    "note_font.py": "23ae062415071e6fa04d900bcf7df5073a530674b2c0aa98306637ff22bf671e",
+    "opt_config.py": "e4bd888eea91eec290219be784df2283bed399d0dc95296302dd1567cf710ae4",
+    "probe_device.py": "6bb7ac6c0722fa3f050896f857e8fbae55fff276de3a14617c853554d534341a",
+    "publisher_disk.py": "253ea4dc143bacf5ca10db4105889f1db379c4fe826aa72368a0d05e610f5201",
+    "publisher_seal.py": "2ffe1795a00106e4fa7eb648333437a5170ba0fa6ae675fa20432ea5b27d08ff",
+    "publisher_secret.py": "57daa14c7464d4a08e3d1c510a794a980f97c47d6a641d3f24b0794192e4fc4d",
+    "remote_image.py": "0e584c09ef2cc44326a6ae8b73c5d0ac259743b6c47af45f578e46c0bcf81a5d",
+    "remote_image_client.py": "1f6094dc4509a306e7b16475d068910fa6d9a5b252dbc35d01969b2b3e41c143",
+    "remote_image_device.py": "256b207e92da80fb2b3fbc255106bb558634041a99e79ebd4ad090fc1fc97259",
+    "remote_image_dialog.py": "bc69b59db88324906d02cb40c9c99cc5b215be16facb778227e75008f011bb77",
+    "remote_image_flow.py": "5ccb116e6d7f0704e271c285d30216b8d8488c80dc20916f79a9ae85b58fcf20",
+    "remote_image_server.py": "20826cc16a86b5b93d7ad123f9360408361c713cd2f4e5b18dc7840e237f0712",
+    "sealed_image.py": "37b01e340b9ac83af88580ee6e20c9e562a417d3e2af804cbb4da1574ffcbac5"
+  }
+}

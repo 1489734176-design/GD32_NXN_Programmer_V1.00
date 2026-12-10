@@ -25,12 +25,12 @@ def _fix_qt_plugin_path():
 
 _fix_qt_plugin_path()
 
-from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
-from PyQt5.QtGui import QFont, QMouseEvent, QPalette, QWheelEvent
+from PyQt5.QtCore import QPoint, QPointF, QRect, Qt
+from PyQt5.QtGui import QFont, QPalette, QWheelEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QGroupBox, QLabel, QSplitter,
-    QStyle, QStyleOptionGroupBox, QWidget,
+    QStyle, QStyleOptionGroupBox, QTreeWidget,
 )
 
 from daplink_manager import DAPLinkManager
@@ -41,28 +41,67 @@ def settle():
     QTest.qWait(40)
 
 
-def check_layout(window):
-    load = window.toolbar.widgetForAction(window.btn_load_program)
-    inject = window.toolbar.widgetForAction(window.btn_inject_program)
-    assert load.isVisibleTo(window.toolbar) and inject.isVisibleTo(window.toolbar)
-    assert load.geometry().right() < inject.x()
-    controls = (window.cmb_chip, window.btn_opt_toggle, window.chk_opt)
-    assert window.cmb_chip.height() == window.btn_opt_toggle.height() == window.control_height
-    assert window.cmb_chip.y() == window.btn_opt_toggle.y()
-    for i, control in enumerate(controls):
-        for other in controls[i + 1:]:
-            assert not control.geometry().intersects(other.geometry())
-        assert window.chip_opt_frame.rect().contains(control.geometry())
+def bounds(widget, window):
+    return QRect(widget.mapTo(window, QPoint()), widget.size())
 
-    for control in controls:
-        assert window.chk_channel_b.y() > control.geometry().bottom()
-    assert window.chk_channel_b.geometry().bottom() < window.chk_quota.y()
-    assert window.chk_quota.geometry().bottom() < window.cmb_image.y()
-    assert window.cmb_image.geometry().center().y() == window.edit_image_desc.geometry().center().y()
-    assert window.cmb_image.geometry().right() < window.edit_image_desc.x()
-    assert window.edit_image_desc.geometry().bottom() < window.opt_scroll.y()
-    assert window.chip_opt_frame.rect().contains(window.opt_scroll.geometry())
-    assert window.centralWidget().rect().contains(window.chip_opt_frame.geometry())
+
+def check_main_layout(window):
+    assert window.pages.currentWidget() is window.main_page
+    assert not window.opt_scroll.isVisible() and not window.lbl_opt_preview.isVisible()
+    assert not window.findChildren(QSplitter) and not window.findChildren(QTreeWidget)
+    actions = [action for action in window.toolbar.actions() if not action.isSeparator()]
+    names = [action.text() for action in actions]
+    assert names == ['🔌 连接', '⏏ 断开', 'U盘', '主界面', '打开Flash文件', 'OPT 配置', '上传升级文件'], names
+    assert window.btn_main_page.isChecked() and not window.btn_opt_page.isChecked()
+    toolbar = [window.toolbar.widgetForAction(action) for action in actions]
+    assert all(button.isVisible() for button in toolbar)
+    assert all(a.geometry().right() < b.x() for a, b in zip(toolbar, toolbar[1:]))
+    assert bounds(window.banner, window).bottom() < bounds(window.toolbar, window).top()
+    assert bounds(window.toolbar, window).bottom() < bounds(window.pages, window).top()
+    assert window.lbl_status_text.font().pointSize() > window.font().pointSize() >= 12
+
+    widgets = (window.cmb_chip, window.chk_channel_b, window.chk_quota, window.cmb_image,
+               window.edit_image_desc, window.data_summary)
+    rows = [bounds(widget, window) for widget in widgets]
+    assert all(below.top() - above.bottom() >= 10 for above, below in zip(rows, rows[1:])), rows
+    summary = window.data_summary.layout()
+    labels = [summary.itemAtPosition(row, 0).widget().text() for row in range(summary.rowCount())]
+    assert labels == ['数据信息', 'FLASH 大小：', '已用 FLASH：', '文件 SUM32：']
+    values = (window.lbl_flash_size, window.lbl_flash_used, window.lbl_file_checksum)
+    assert len({value.x() for value in values}) == 1
+
+    filename = window.lbl_loaded_program
+    file_box = bounds(filename, window)
+    assert filename.alignment() == Qt.AlignCenter and filename.height() >= 42
+    assert bounds(window.main_scroll, window).bottom() < file_box.top()
+    cloud, inject = window.btn_remote_image, window.btn_inject_program
+    assert file_box.bottom() < bounds(inject, window).top()
+    assert file_box.left() == bounds(cloud, window).left() and file_box.right() == bounds(inject, window).right()
+    assert cloud.text() == '云端镜像推取'
+    assert cloud.y() == inject.y() and cloud.geometry().right() < inject.x()
+    assert abs(cloud.width() - inject.width()) <= 1 and cloud.height() == inject.height() >= 48
+    window.progress.show()
+    settle()
+    assert bounds(inject, window).bottom() < bounds(window.progress, window).top()
+    assert window.progress.visibleRegion().contains(window.progress.rect().center())
+    window.main_scroll.ensureWidgetVisible(window.lbl_file_checksum)
+    assert window.lbl_file_checksum.visibleRegion().contains(window.lbl_file_checksum.rect().center())
+    window.progress.hide()
+    window.main_scroll.verticalScrollBar().setValue(0)
+    settle()
+
+
+def check_opt_layout(window):
+    assert window.pages.currentWidget() is window.opt_page
+    assert window.btn_opt_page.text() == 'OPT 配置' and window.btn_main_page.text() == '主界面'
+    assert window.btn_opt_page.isChecked() and not window.btn_main_page.isChecked()
+    assert not any(widget.isVisible() for widget in (window.cmb_chip, window.data_summary, window.lbl_loaded_program,
+                                                     window.btn_remote_image, window.btn_inject_program))
+    assert window.lbl_opt_model.text().endswith(window.cmb_chip.currentText())
+    assert window.chk_opt.isVisible() and window.btn_opt_reset.isVisible() and window.btn_opt_load.isVisible()
+    assert bounds(window.opt_preview_row, window).bottom() < bounds(window.btn_opt_reset, window).top()
+    assert bounds(window.chk_opt, window).bottom() < bounds(window.opt_scroll, window).top()
+    assert window.opt_page.rect().contains(window.opt_scroll.geometry())
     groups = window.opt_content.findChildren(QGroupBox)
     previous_bottom = -1
     for group in groups:
@@ -126,7 +165,7 @@ def check_rpo_wheel(window):
     native = QApplication.platformName() == 'windows'
     for focused, index, delta in ((True, 0, -120), (False, 1, 120)):
         combo.setCurrentIndex(index)
-        (combo if focused else window.cmb_chip).setFocus()
+        (combo if focused else window.btn_opt_load).setFocus()
         window.opt_scroll.ensureWidgetVisible(combo)
         pos = combo.rect().center()
         QTest.mouseMove(combo, pos)
@@ -157,43 +196,19 @@ def check_rpo_wheel(window):
     combo.setCurrentIndex(0)
 
 
-def check_splitters(window):
-    splitters = window.findChildren(QSplitter)
-    assert {s.orientation() for s in splitters} == {Qt.Vertical, Qt.Horizontal}
-    for splitter in splitters:
-        vertical = splitter.orientation() == Qt.Vertical
-        handle = splitter.handle(1)
-        assert handle.cursor().shape() == (Qt.SplitVCursor if vertical else Qt.SplitHCursor)
-        assert handle.isVisible()
-        sizes = splitter.sizes()
-        pos = handle.rect().center()
-        end = handle.mapToGlobal(pos) + (QPoint(0, 24) if vertical else QPoint(24, 0))
-        QTest.mousePress(handle, Qt.LeftButton, pos=pos)
-        move = QMouseEvent(QEvent.MouseMove, QPointF(handle.mapFromGlobal(end)), QPointF(end),
-                           Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
-        QApplication.sendEvent(handle, move)
-        QTest.mouseRelease(handle, Qt.LeftButton, pos=handle.mapFromGlobal(end))
-        settle()
-        first, second = splitter.sizes()
-        assert first > sizes[0] and second < sizes[1], (sizes, splitter.sizes())
-        splitter.setSizes(sizes)
-        settle()
-
-
 def check_brand_and_quota(window):
     assert window.windowTitle() == 'NX Writer'
     labels = [label.text() for label in window.banner.findChildren(QLabel)]
     assert 'NX Writer' in labels and not any('CMSIS' in text for text in labels)
     assert not window.windowIcon().pixmap(32, 32).isNull()
     assert [window.cmb_chip.itemText(i) for i in range(1, window.cmb_chip.count())] == ['NX32F001T', 'NX32F002TS']
-    assert all('算法' not in w.text() for w in window.chip_opt_frame.findChildren(QLabel))
-    for control in (window.chk_quota, window.spin_quota, window.cmb_image, window.edit_image_desc):
-        assert window.chip_opt_frame.isAncestorOf(control)
-    assert window.cmb_image.count() == 101 and window.cmb_image.currentData() is None
-    assert not window.edit_image_desc.isEnabled()
-    for slot in (0, 99):
+    assert all('算法' not in w.text() for w in window.main_page.findChildren(QLabel))
+    assert window.cmb_image.count() == 100 and window.cmb_image.currentData() == 0
+    assert window.edit_image_desc.isEnabled()
+    for slot in (0, 85, 99):
         window.cmb_image.setCurrentIndex(window.cmb_image.findData(slot))
-        assert window.cmb_image.currentText() == f'{slot:03d}' and window.edit_image_desc.isEnabled()
+        assert window.cmb_image.currentText() == f'{slot:03d}'
+        assert window.btn_inject_program.text() == f'下载到 {slot:03d} 号镜像'
     window.cmb_image.setCurrentIndex(0)
     assert not window.device.is_connected() and window.chk_quota.isEnabled()
     assert not window.chk_quota.isChecked() and not window.spin_quota.isEnabled()
@@ -284,29 +299,37 @@ def run_checks(app, screenshots):
                 assert window.current_model == model and window.current_chip == window.opt_config.get_chip(model)
                 settle()
                 assert window.width() == width and window.height() == height
-                check_layout(window)
+                check_main_layout(window)
+                open_opt = window.toolbar.widgetForAction(window.btn_opt_page)
+                open_main = window.toolbar.widgetForAction(window.btn_main_page)
+                header = window.banner.geometry(), window.toolbar.geometry()
+                open_main.click()
+                assert window.pages.currentWidget() is window.main_page and open_main.isChecked()
+                open_opt.click()
+                open_opt.click()  # Clicking the active page does not deselect it or return home.
+                settle()
+                assert open_opt.isChecked() and not open_main.isChecked()
+                assert header == (window.banner.geometry(), window.toolbar.geometry())
+                check_opt_layout(window)
                 if width == 1000:
                     check_rpo_wheel(window)
-                    check_splitters(window)
                     check_preview(window)
-                    window._build_opt_ui()
+                    window.btn_opt_reset.click()
                     settle()
                     if screenshots:
-                        window.grab().save(str(screenshots / f'{model}.png'))
-                        window.opt_scroll.verticalScrollBar().setValue(170)
-                        settle()
-                        window.grab().save(str(screenshots / f'{model}-fields.png'))
-                    window.opt_scroll.verticalScrollBar().setValue(0)
+                        window.grab().save(str(screenshots / f'{model}-opt.png'))
                     combo = window._opt_widgets['RPO']
                     window.opt_scroll.ensureWidgetVisible(combo)
                     settle()
                     check_popup(combo, screenshots, f'{model}-opt-popup')
-                window.btn_opt_toggle.click()
+                    window.btn_opt_reset.click()
+                open_main.click()
                 settle()
-                assert not window.opt_scroll.isVisible() and not window.lbl_opt_preview.isVisible()
-                window.btn_opt_toggle.click()
-                settle()
-                assert window.opt_scroll.isVisible() and window.lbl_opt_preview.isVisible()
+                assert window.pages.currentWidget() is window.main_page and window.cmb_chip.isVisible()
+                assert open_main.isChecked() and not open_opt.isChecked()
+                assert header == (window.banner.geometry(), window.toolbar.geometry())
+                if screenshots and width == 1000:
+                    window.grab().save(str(screenshots / f'{model}-main.png'))
         window.cmb_chip.setCurrentIndex(1)
         settle()
         check_popup(window.cmb_chip, screenshots, 'chip-popup')
@@ -314,12 +337,12 @@ def run_checks(app, screenshots):
         settle()
         assert not window._opt_widgets
         assert not window.lbl_opt_preview.isVisible() and not window.lbl_opt_preview.text()
-        assert not window.btn_opt_toggle.isEnabled()
+        assert not window.btn_opt_page.isEnabled() and window.btn_main_page.isChecked()
         assert not window.device.is_connected()
-        print(f'PASS {len(models)} chips x 3 window sizes; aligned controls, titles, rows and scrolling')
-        print('PASS pinned, live OPT bytes at the last register, defaults, expand/collapse and chip switching')
+        print(f'PASS {len(models)} chips x 3 window sizes; main row order, bottom actions, shared header and toolbar')
+        print('PASS dedicated OPT page, pinned preview, last register, defaults and chip switching')
         print('PASS chip/OPT popup colors, mouse selection and keyboard navigation')
-        print('PASS RPO wheel safety, both splitter drags, radio columns, channel row, offline quota and branding')
+        print('PASS RPO wheel safety, no file browser, default slot 000, radio columns and offline quota')
         print(f'Qt platform: {app.platformName()}, device pixel ratio: {window.devicePixelRatioF()}')
         if screenshots:
             print(f'Screenshots: {screenshots}')

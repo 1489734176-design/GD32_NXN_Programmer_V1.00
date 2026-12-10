@@ -229,7 +229,7 @@ class HostReconnectTests(unittest.TestCase):
         window = host.DAPLinkManager()
         try:
             window.btn_connect.trigger()
-            self.until(lambda: window.btn_upload.isEnabled() and window.remote_tree.topLevelItemCount())
+            self.until(window._can_use_usb)
             window.cmb_chip.setCurrentText('NX32F002TS')
             window.cmb_image.setCurrentText('006')
             note = ' Board/rev.B (003) #19 '  # 23 printable bytes, including surrounding spaces.
@@ -249,8 +249,11 @@ class HostReconnectTests(unittest.TestCase):
                     patch.object(host.QMessageBox, 'information') as done, \
                     patch.object(host.QMessageBox, 'warning') as warning:
                 window.btn_load_program.trigger()
+                self.assertEqual(window.lbl_loaded_program.text(), f'文件名：{hex_file.name}')
+                self.assertEqual(window.lbl_flash_used.text(), '3 字节')
+                self.assertEqual(window.lbl_file_checksum.text(), '0x00000145')
                 hex_file.unlink()
-                window.btn_inject_program.trigger()
+                window.btn_inject_program.click()
                 self.until(lambda: not window._usb_busy)
                 picker.assert_called_once()
                 self.assertFalse(warning.called, warning.call_args)
@@ -260,7 +263,7 @@ class HostReconnectTests(unittest.TestCase):
             self.assertEqual(self.usb.files[b'0:/download/bin/006_demo.bin'], b'\x12\xff\x34')
             self.assertEqual(self.usb.files[b'0:/download/bin/006_demo_opt.bin'], opt)
             self.assertTrue(self.usb.files[b'0:/download/note/006.bin'].startswith(b'NXNF'))
-            self.assertIn('00000145', window.lbl_checksum.text())
+            self.assertEqual(window.lbl_file_checksum.text(), '0x00000145')
             self.assertEqual(self.usb.images[6][1][1], 15)
             self.assertEqual(self.usb.requests(host.CMD_SET_BURN_QUOTA)[0][1:6], b'\x01' + struct.pack('<I', 39))
             self.assertEqual(self.bin.read_bytes(), original_bin)
@@ -276,24 +279,26 @@ class HostReconnectTests(unittest.TestCase):
         window = host.DAPLinkManager()
         try:
             window.btn_connect.trigger()
-            self.until(lambda: window.btn_upload.isEnabled() and window.remote_tree.topLevelItemCount())
+            self.until(window._can_use_usb)
             window.cmb_chip.setCurrentText('NX32F002TS')
             with patch.object(QFileDialog, 'getOpenFileName', return_value=(str(source), '')), \
                     patch.object(host.QMessageBox, 'information'), \
                     patch.object(host.QMessageBox, 'warning') as warning:
                 window.btn_load_program.trigger()
-                for slot in (None, 6):
+                for slot in (0, 6):
                     with self.subTest(slot=slot):
-                        if slot is not None:
-                            window.cmb_image.setCurrentText(f'{slot:03d}')
+                        if slot == 6:
+                            window.cmb_image.setCurrentText('006')
                             window.edit_image_desc.setText('自定义备注')
+                        self.assertEqual(window.cmb_image.currentData(), slot)
+                        self.assertEqual(window.btn_inject_program.text(), f'下载到 {slot:03d} 号镜像')
                         self.usb.packets.clear()
-                        window.btn_inject_program.trigger()
+                        window.btn_inject_program.click()
                         self.until(lambda: not window._usb_busy)
                         self.assertFalse(warning.called, warning.call_args)
                         prepare = self.usb.requests(host.CMD_PREPARE_DOWNLOAD)[-1]
                         physical = prepare[6:]
-                        prefix = b'' if slot is None else f'{slot:03d}_'.encode('ascii')
+                        prefix = f'{slot:03d}_'.encode('ascii')
                         self.assertRegex(physical, b'^' + prefix + rb'fw_[0-9a-f]{16}\.bin$')
                         self.assertEqual(self.usb.files[b'0:/download/bin/' + physical], source.read_bytes())
                         self.assertIn(b'0:/download/bin/' + physical[:-4] + b'_opt.bin', self.usb.files)
@@ -304,11 +309,11 @@ class HostReconnectTests(unittest.TestCase):
                         self.assertEqual(bank[12:16], prepare[2:6])
                         self.assertEqual(bank[16:64].split(b'\0', 1)[0].decode('gbk'), source.name)
                         commands = [packet[0] for _, packet in self.usb.packets]
-                        first_stage = host.CMD_STAGE_ALGORITHM if slot is None else CMD_STAGE_IMAGE
                         writes = self.usb.requests(host.CMD_OPEN_WRITE)
                         self.assertEqual(writes[0][5:], bank_path)
-                        self.assertLess(commands.index(host.CMD_OPEN_WRITE), commands.index(first_stage))
-                        if slot is not None:
+                        self.assertLess(commands.index(host.CMD_OPEN_WRITE), commands.index(CMD_STAGE_IMAGE))
+                        self.assertEqual(self.usb.images[slot][1], prepare)
+                        if slot == 6:
                             note = self.usb.files[b'0:/download/note/006.bin']
                             self.assertEqual(note[12:46].split(b'\0', 1)[0].decode('gbk'), '自定义备注')
         finally:
@@ -349,7 +354,7 @@ class HostReconnectTests(unittest.TestCase):
                 window.btn_load_program.trigger()
             window.cmb_chip.setCurrentIndex(1)
             window.btn_connect.trigger()
-            self.until(lambda: window.btn_inject_program.isEnabled() and window.remote_tree.topLevelItemCount() == 1)
+            self.until(window.btn_inject_program.isEnabled)
             window.chk_quota.setChecked(True)
             window.spin_quota.setValue(63)
             window.cmb_image.setCurrentIndex(window.cmb_image.findData(0))
@@ -357,10 +362,10 @@ class HostReconnectTests(unittest.TestCase):
             self.usb.powered = False
             self.until(lambda: not window.device.is_connected() and not window.btn_inject_program.isEnabled())
             self.assertTrue(window.btn_load_program.isEnabled())
-            self.assertEqual(window.remote_tree.topLevelItemCount(), 0)
+            self.assertEqual(window.lbl_status_text.text(), '等待烧录器重新连接…')
             self.usb.generation += 1
             self.usb.powered = True
-            self.until(lambda: window.btn_upload.isEnabled() and window.remote_tree.topLevelItemCount() == 1)
+            self.until(window.btn_inject_program.isEnabled)
             self.assertTrue(window.chk_quota.isChecked())
             self.assertEqual(window.spin_quota.value(), 63)
             self.assertEqual(window.cmb_image.currentData(), 0)
@@ -369,8 +374,9 @@ class HostReconnectTests(unittest.TestCase):
             self.assertFalse(self.usb.requests(host.CMD_IMAGE_GET_RECORD))
 
             self.usb.hold_command = host.CMD_WRITE_DATA
-            with patch.object(QFileDialog, 'getOpenFileNames', return_value=([str(self.bin)], '')):
-                window.btn_upload.trigger()
+            information = self.enterContext(patch.object(host.QMessageBox, 'information'))
+            warning = self.enterContext(patch.object(host.QMessageBox, 'warning'))
+            window.btn_inject_program.click()
             self.until(self.usb.held.is_set)
             probes = len(self.usb.requests(host.CMD_GET_STATUS))
             ticks = QSignalSpy(window._connection_timer.timeout)
@@ -378,7 +384,9 @@ class HostReconnectTests(unittest.TestCase):
             self.assertEqual(len(self.usb.requests(host.CMD_GET_STATUS)), probes)
             self.assertFalse(window.btn_inject_program.isEnabled())
             self.usb.release.set()
-            self.until(lambda: window.btn_disconnect.isEnabled() and window.btn_upload.isEnabled())
+            self.until(lambda: window.btn_disconnect.isEnabled() and window.btn_inject_program.isEnabled())
+            self.assertFalse(warning.called, warning.call_args)
+            self.assertIn('000', information.call_args.args[2])
             window.btn_disconnect.trigger()
             attempts = self.discovery.call_count
             QTest.qWait(150)
