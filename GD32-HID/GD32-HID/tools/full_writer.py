@@ -1,4 +1,4 @@
-"""NX Writer with opt-in local mirror hosting. Run with python full_writer.py."""
+"""Full NX Writer with publisher maintenance and opt-in local mirror hosting."""
 import ipaddress
 import sqlite3
 import sys
@@ -8,9 +8,10 @@ from PyQt5.QtCore import QThread, pyqtSignal
 from PyQt5.QtNetwork import QAbstractSocket, QNetworkInterface
 from PyQt5.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel,
-    QPushButton, QVBoxLayout,
+    QPushButton, QVBoxLayout, QMessageBox,
 )
 
+import publisher_wipe
 import remote_image_client
 from remote_image_server import LOOPBACK, SERVICE_PORT, ImageStore, load_or_create_key
 from remote_image_server import MirrorServer as _MirrorServer
@@ -153,12 +154,75 @@ class _ServiceDialog(QDialog):
             self.worker.wait()
 
 
+class _StorageWipeWorker(QThread):
+    log = pyqtSignal(str)
+    finished = pyqtSignal(bool, str)
+
+    def __init__(self, device, identity):
+        super().__init__()
+        self.device, self.identity = device, identity
+
+    def run(self):
+        try:
+            publisher_wipe.wipe_storage(self.device, self.identity, self.log.emit)
+        except Exception as exc:
+            self.finished.emit(False, str(exc) or type(exc).__name__)
+        else:
+            self.finished.emit(True, '已校验空镜像表、次数账本和存储目录。开机 Logo 已恢复并回读校验。')
+
+
 class FullWriter(DAPLinkManager):
     def __init__(self):
         super().__init__()
         self.service_dialog = _ServiceDialog(self)
         self.menuBar().addAction('镜像服务', self._show_service)
+        self.wipe_action = self.menuBar().addAction('清空烧录器存储', self._on_wipe_storage)
+        self._update_toolbar_state()
         QApplication.instance().aboutToQuit.connect(self.service_dialog.shutdown)
+
+    def _update_toolbar_state(self):
+        super()._update_toolbar_state()
+        if hasattr(self, 'wipe_action'):  # The base constructor also updates the toolbar.
+            self.wipe_action.setEnabled(self._connection_job is None and self._can_use_usb())
+
+    def _on_wipe_storage(self):
+        if self._connection_job is not None or not self._can_use_usb():
+            return
+        identity = self.device.identity
+        try:
+            serial = publisher_wipe.serial_for_confirmation(identity)
+        except publisher_wipe.WipeError as exc:
+            QMessageBox.warning(self, '无法清空', str(exc))
+            return
+        answer = QMessageBox.warning(
+            self, '清空烧录器存储',
+            f'确认清空序列号为 {serial} 的烧录器吗？\n\n'
+            '将永久删除全部镜像、算法、OPT、显示文件、烧录次数和当前选择，'
+            '重新格式化存储并恢复默认开机 Logo。此操作不可撤销。\n'
+            '请确认连接的是目标烧录器，并保持供电直至校验完成。',
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        if self._connection_job is not None or not self._can_use_usb() or self.device.identity != identity:
+            QMessageBox.warning(self, '未执行清空', '确认期间连接已改变，请重新连接并确认目标烧录器。')
+            return
+        worker = _StorageWipeWorker(self.device, identity)
+        worker.log.connect(self.statusBar().showMessage)
+        try:
+            self._start_worker(worker, self._wipe_done)
+        except Exception as exc:
+            self._wipe_done(False, str(exc))
+
+    def _wipe_done(self, ok, message):
+        if self.device.is_connected():
+            self._show_connected()
+        else:
+            self._show_offline('等待烧录器重新连接…')
+        self.statusBar().showMessage(message)
+        if ok:
+            QMessageBox.information(self, '清空完成', message)
+        else:
+            QMessageBox.warning(self, '清空烧录器存储', message)
 
     def _show_service(self):
         self.service_dialog.show()

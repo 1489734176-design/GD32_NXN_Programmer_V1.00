@@ -1,4 +1,4 @@
-/* Publisher-only maintenance disk authorization. Nothing in the filesystem
+/* Publisher-only maintenance disk and storage wipe authorization. Nothing in the filesystem
  * or backup domain is accepted as a credential. */
 #include "maintenance_auth.h"
 #include "main.h"
@@ -12,7 +12,7 @@
 #define LOG_START 0x0803F000UL
 #define LOG_PAGE  2048U
 #define LOG_END   (LOG_START + 2U * LOG_PAGE)
-static uint8_t challenge[32];
+static uint8_t challenge[32], wipe_accepted;
 static uint32_t generation, sequence, next_slot;
 static TickType_t issued;
 static volatile uint8_t outstanding;
@@ -76,6 +76,7 @@ uint8_t maintenance_challenge(uint8_t nonce[32])
     uint32_t material[7], current = session;
     quota_sha256_ctx_t hash;
     outstanding = 0;
+    wipe_accepted = 0;
     if(!secure_image_ready() || !next_counter()) return 0;
     burn_quota_device_id(material);
     issued = xTaskGetTickCount();
@@ -92,9 +93,9 @@ uint8_t maintenance_challenge(uint8_t nonce[32])
     return current == session;
 }
 
-uint8_t maintenance_authorize(const uint8_t proof[32])
+/* Each action has its own HMAC domain, so a proof for one never authorizes another. */
+static uint8_t authorize(const char *domain, uint32_t domain_len, const uint8_t proof[32])
 {
-    static const char domain[] = "NX Writer maintenance disk v1";
     uint8_t key[32], tag[32], valid;
     quota_auth_ctx_t ctx;
     uint8_t active = outstanding;
@@ -102,9 +103,29 @@ uint8_t maintenance_authorize(const uint8_t proof[32])
     if(!active || session != issued_session ||
        (TickType_t)(xTaskGetTickCount() - issued) >= pdMS_TO_TICKS(10000U) || !secure_device_key(key)) return 0;
     quota_hmac_init(&ctx, key, sizeof(key)); wipe(key, sizeof(key));
-    quota_auth_update(&ctx, domain, sizeof(domain) - 1U);
+    quota_auth_update(&ctx, domain, domain_len);
     quota_auth_update(&ctx, challenge, sizeof(challenge));
     quota_hmac_final(&ctx, tag); wipe(&ctx, sizeof(ctx));
     valid = quota_auth_equal(tag, proof, sizeof(tag)); wipe(tag, sizeof(tag));
     return valid && session == issued_session && consume_counter() && session == issued_session;
+}
+
+uint8_t maintenance_authorize(const uint8_t proof[32])
+{
+    static const char domain[] = "NX Writer maintenance disk v1";
+    return authorize(domain, sizeof(domain) - 1U, proof);
+}
+
+uint8_t maintenance_authorize_wipe(const uint8_t proof[32])
+{
+    static const char domain[] = "NX Writer storage wipe v1";
+    wipe_accepted = authorize(domain, sizeof(domain) - 1U, proof);
+    return wipe_accepted;
+}
+
+const uint8_t *maintenance_wipe_receipt(void)
+{
+    /* Once accepted the USB service rejects further commands until reset.
+     * The expected USB disconnect must not clear this public completion token. */
+    return wipe_accepted ? challenge : NULL;
 }

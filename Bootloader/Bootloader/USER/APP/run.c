@@ -146,7 +146,7 @@ boot_mode_t start_up(void)
 	MSC_LED_OFF;
 	HID_LED_OFF;
 
-#if !defined(NX_USB_AUTH_UPDATE) && !defined(NX_RAW_BIN_UPDATE)
+#if NX_USB_DISK
 	if (disk_request && !sealed_update_pending() && app_image_valid()) {
 		/* A live reference keeps the complete NUL-terminated capability in Flash. */
 		static const char marker[] = "NXBL-PRIVATE-MSC1";

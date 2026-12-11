@@ -9,9 +9,12 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import daplink_manager as host
+import image_tool as table
+import probe_device as wire
+from note_font import NAME_DIR, build_filename
+from test_host_reconnect import SimulatedUSB, TEST_KEY, assert_sealed_install
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QFileDialog, QMessageBox
-from test_host_reconnect import SimulatedUSB
 
 
 class ProgramStagingTests(unittest.TestCase):
@@ -24,8 +27,9 @@ class ProgramStagingTests(unittest.TestCase):
         self.file = self.directory / "试制 board.bin"
         self.file.write_bytes(b"abc")
         self.usb = SimulatedUSB()
-        self.discovery = self.enterContext(patch.object(host.usb.core, "find", side_effect=self.usb.find))
-        self.enterContext(patch.object(host.usb.util, "dispose_resources"))
+        self.discovery = self.enterContext(patch.object(wire.usb.core, "find", side_effect=self.usb.find))
+        self.enterContext(patch.object(wire.usb.util, "dispose_resources"))
+        self.enterContext(patch("publisher_secret.load_sealing_key", return_value=TEST_KEY))
         self.warning = self.enterContext(patch.object(QMessageBox, "warning"))
         self.information = self.enterContext(patch.object(QMessageBox, "information"))
         self.window = host.DAPLinkManager()
@@ -63,7 +67,7 @@ class ProgramStagingTests(unittest.TestCase):
         self.discovery.assert_not_called()
         self.assertEqual(list(self.directory.iterdir()), [self.file])
 
-    def test_default_slot_zero_uses_cached_bytes_and_settings_only_in_temp_files(self):
+    def test_default_slot_zero_seals_cached_bytes_and_settings_in_memory(self):
         window = self.window
         self.assertEqual(window.cmb_image.currentText(), '000')
         self.assertEqual(window.btn_inject_program.text(), '下载到 000 号镜像')
@@ -73,32 +77,21 @@ class ProgramStagingTests(unittest.TestCase):
         window.chk_quota.setChecked(True)
         window.spin_quota.setValue(19)
         window.chk_channel_b.setChecked(True)
-        opt = bytes(window._build_opt_bytes())
+        image = window._build_remote_image(0)
         self.file.unlink()
         window.btn_connect.trigger()
         self.until(window.btn_inject_program.isEnabled)
-        written_files = []
-        original = window.device.push
-
-        def record(local_path, remote_path, callback=None):
-            path = Path(local_path)
-            written_files.append((path, path.read_bytes(), remote_path))
-            return original(local_path, remote_path, callback)
-
-        with patch.object(window.device, "push", side_effect=record), \
+        with patch.object(window.device, "push", side_effect=AssertionError("不应从临时文件上传")), \
+                patch.object(tempfile, "TemporaryDirectory", side_effect=AssertionError("不应暂存明文")), \
                 patch.object(QFileDialog, "getOpenFileName", side_effect=AssertionError("重复选择文件")):
             window.btn_inject_program.click()
             self.until(lambda: not window.import_in_progress)
         self.assertFalse(self.warning.called, self.warning.call_args)
-        self.assertEqual([contents for _, contents, _ in written_files], [b"abc", opt])
-        self.assertEqual(written_files[1][2], written_files[0][2][:-4] + "_opt.bin")
-        self.assertFalse(any(path.parent.exists() for path, _, _ in written_files))
+        rec = assert_sealed_install(self, self.usb, image)
+        self.assertEqual(self.usb.storage.files[NAME_DIR + rec['bin']], build_filename(self.file.name, table.sum32(b'abc')))
+        self.assertEqual(self.usb.requests(wire.CMD_SET_BURN_QUOTA),
+                         [bytes([wire.CMD_SET_BURN_QUOTA, 1, 19, 0, 0, 0]) + rec['bin'].encode('ascii')])
         self.assertEqual(list(self.directory.iterdir()), [])
-        self.assertEqual(self.usb.requests(host.CMD_SET_BURN_QUOTA)[0][1:6], b"\x01\x13\x00\x00\x00")
-        prepare = self.usb.requests(host.CMD_PREPARE_DOWNLOAD)[-1]
-        self.assertEqual(prepare[1], 15)
-        self.assertTrue(prepare[6:].startswith(b'000_'))
-        self.assertEqual(self.usb.images[0][1], prepare)
         self.assertEqual(window.loaded_program.data, b"abc")
 
     def test_remote_actions_open_without_a_program_and_build_only_on_publish(self):
@@ -133,8 +126,8 @@ class ProgramStagingTests(unittest.TestCase):
         window.btn_inject_program.click()
         self.until(lambda: not window.import_in_progress)
         self.assertFalse(self.warning.called, self.warning.call_args)
-        prepare, = self.usb.requests(host.CMD_PREPARE_DOWNLOAD)
-        self.assertEqual(int.from_bytes(prepare[2:6], 'little'), 0x126)
+        committed = assert_sealed_install(self, self.usb, window._build_remote_image(0))
+        self.assertEqual(self.usb.storage.files[NAME_DIR + committed['bin']], build_filename(self.file.name, 0x126))
         other = self.directory / "different.bin"
         other.write_bytes(b"\xff")
         self.load(other)
@@ -160,39 +153,31 @@ class ProgramStagingTests(unittest.TestCase):
                 window.btn_inject_program.click()
                 self.until(lambda: not window.import_in_progress)
                 self.assertFalse(self.warning.called, self.warning.call_args)
-                writes = self.usb.requests(host.CMD_OPEN_WRITE)
-                main, opt = [p.rsplit(b"/", 1)[-1] for p in writes if p[5:].startswith(b"0:/download/bin/")]
-                self.assertTrue(main.startswith(f'{slot:03d}_'.encode('ascii')))
-                self.assertEqual(main.count(b"."), 1)
-                self.assertEqual(opt, main[:-4] + b"_opt.bin")
-                self.assertLessEqual(len(opt), 32)
-                self.assertEqual(self.usb.requests(host.CMD_SET_BURN_QUOTA)[0][6:], main)
-                self.assertEqual(self.usb.images[slot][1][6:], main)
+                rec = assert_sealed_install(self, self.usb, window._build_remote_image(slot))
+                self.assertLessEqual(len(table.opt_name_for(rec['bin'])), 32)
+                self.assertEqual(self.usb.requests(wire.CMD_SET_BURN_QUOTA)[0][6:], rec['bin'].encode('ascii'))
                 self.assertEqual(source.read_bytes(), b"data")
                 self.assertIn(f'镜像 {slot:03d}', self.information.call_args.args[2])
-        self.assertEqual(set(self.usb.images), {0, 85, 99})
+        self.assertEqual({i for i in range(table.IMAGE_SLOTS) if self.usb.record(i)['valid']}, {0, 85, 99})
 
-    def test_failed_worker_start_releases_temporary_inputs_and_allows_retry(self):
+    def test_failed_worker_start_leaves_no_writes_and_allows_retry(self):
         window = self.window
         self.load(self.file)
         window.cmb_chip.setCurrentText("NX32F002TS")
         window.btn_connect.trigger()
         self.until(window.btn_inject_program.isEnabled)
-        paths = []
-
-        def fail_start(worker):
-            paths.extend((worker.program_path, worker.opt_path))
-            raise OSError("无法启动线程")
-
-        with patch.object(host.ImportWorker, "start", fail_start):
+        with patch.object(host.LocalImageWorker, "start", side_effect=OSError("无法启动线程")):
             window._on_inject_program()
-        self.assertTrue(self.warning.called)
+        self.warning.assert_called_once()
+        self.assertIn('无法启动线程', self.warning.call_args.args[2])
         self.assertTrue(window.btn_inject_program.isEnabled())
-        self.assertTrue(paths)
-        self.assertFalse(any(path.parent.exists() for path in paths))
+        self.assertFalse(window._usb_busy or window.import_in_progress)
+        self.assertFalse(self.usb.requests(wire.CMD_OPEN_WRITE))
+        self.warning.reset_mock()
         window.btn_inject_program.click()
         self.until(lambda: not window.import_in_progress)
-        self.assertEqual(len(self.usb.requests(host.CMD_PREPARE_DOWNLOAD)), 1)
+        self.warning.assert_not_called()
+        self.assertEqual(len(self.usb.requests(table.CMD_IMAGE_COMMIT)), 1)
 
     def test_opt_import_updates_preview_and_fields_without_writing_to_device(self):
         window = self.window
@@ -276,7 +261,7 @@ class ProgramStagingTests(unittest.TestCase):
         self.load(self.file)
         window.cmb_chip.setCurrentText("NX32F001T")
         window.cmb_image.setCurrentText("099")
-        self.usb.hold_command = host.CMD_GET_STATUS
+        self.usb.hold_command = wire.CMD_GET_STATUS
         window.btn_connect.trigger()
         self.until(self.usb.held.is_set)
         try:

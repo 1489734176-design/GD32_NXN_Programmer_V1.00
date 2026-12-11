@@ -17,6 +17,7 @@ DOWNLOAD = "0:/download/"
 BIN = DOWNLOAD + "bin/"
 ALGO = DOWNLOAD + "firmware/"
 STAGE = DOWNLOAD + "stg.dat"
+NAME_DIR = DOWNLOAD + "name/"  # Display-only NXFN banks, keyed by the physical BIN name.
 CHANNEL_SET = 0x08
 CHANNEL_B = 0x10
 # The firmware copies both reserved bytes unchanged. Old/locally created
@@ -302,8 +303,8 @@ def preflight(device, slot, info):
     _prepare(device, slot, info)
 
 
-def _push(device, path, data):
-    sent = device.push_bytes(path, data)
+def _push(device, path, data, callback=None):
+    sent = device.push_bytes(path, data) if callback is None else device.push_bytes(path, data, callback)
     if sent != len(data) or device.file_size(path) != len(data):
         raise RuntimeError(f"设备文件写入不完整：{path}")
 
@@ -321,7 +322,7 @@ def _commit(device, previous, slot, records):
     return seq
 
 
-def _restore(device, info, original, slot, new_record, created):
+def _restore(device, info, original, slot, new_record, created, note_undo):
     # A lost acknowledgment can mean the new bank is already active. Only
     # roll it back when its exact record and sequence prove this was our commit.
     state = _image_info(device, slot)
@@ -332,22 +333,26 @@ def _restore(device, info, original, slot, new_record, created):
                 or any(_record(device, i) != raw for i, raw in enumerate(expected))):
             raise RuntimeError("镜像表已被修改，请在烧录器上核对当前镜像")
         _commit(device, state["seq"], info["current"], original)
-    if info["current"] == IMAGE_ID_NONE:
-        # ABORT would re-arm the bank's saved slot when a manual file had
-        # been active. Cancel the transfer, persist the cleared selection,
-        # and leave any manual task for the operator to select again.
-        device.stage_algorithm("")
-        for path in (*created, STAGE):
+    def undo_files(paths):
+        for path in paths:
             if device.file_size(path) is not None:
                 device.rm(path)
+        if note_undo is not None:
+            path, data = note_undo
+            _push(device, path, data)
+            if data and _read(device, path, len(data)) != data:
+                raise RuntimeError("未能恢复原镜像的烧录说明")
+
+    if info["current"] == IMAGE_ID_NONE:
+        # With no prior selection, clean up without re-arming the bank's saved slot.
+        device.stage_algorithm("")
+        undo_files((*created, STAGE))
         if _image_info(device, slot)["current"] != IMAGE_ID_NONE:
             raise RuntimeError("无法确认设备已清空当前镜像选择")
         return
     device.image_abort()  # Close a possibly interrupted upload before unlink.
     try:
-        for path in created:
-            if device.file_size(path) is not None:
-                device.rm(path)
+        undo_files(created)
     finally:
         result = device.image_abort()
         if result["detail"] or result["current"] != info["current"]:
@@ -371,7 +376,8 @@ def _obsolete_paths(old, records):
     # algorithms and ordinary firmware names may also serve the manual picker.
     entries = [unpack_record(raw) for raw in records]
     live = {path for entry in entries for path in _paths(entry).values()}
-    old_label = _paths(unpack_record(old)).get("display_name")
+    old_paths = _paths(unpack_record(old))
+    old_label = old_paths.get("display_name")
     for path in _owned_paths(old):
         directory, name = path.rsplit("/", 1)
         generated = (r"rimg-a-[0-9a-f]{12}(?:-[0-9a-f]{1,2})?\.bin"
@@ -381,6 +387,8 @@ def _obsolete_paths(old, records):
         if (path not in live and (path == old_label or re.fullmatch(generated, name)) and
                 not any(p.startswith(directory + "/") and "~" in p for p in live)):
             yield path
+            if path == old_paths.get("program"):
+                yield NAME_DIR + name  # The filename bank of a reclaimed BIN.
 
 
 def _confirm(device, slot, seq, record, name, balance, program_name):
@@ -396,8 +404,12 @@ def _confirm(device, slot, seq, record, name, balance, program_name):
         raise CommittedImageError(f"镜像已写入，无法确认最终状态。请在烧录器核对当前选择：{exc}") from exc
 
 
-def install_image(device, slot, image, *, sealed_info=None):
-    """Apply a claimed package. Never reconnect or retry a lost USB write."""
+def install_image(device, slot, image, *, sealed_info=None, name_bank=None, progress=None):
+    """Apply a claimed package. Never reconnect or retry a lost USB write.
+
+    name_bank is an optional NXFN display bank for the physical BIN, and
+    progress(sent, total) reports the bytes of the image files written so far.
+    """
     summary = sealed_info if sealed_info is not None else image.summary()
     info, old, algo, name, files = _prepare(device, slot, summary)
     flags = IMAGE_REC_VALID | IMAGE_REC_SUM
@@ -422,7 +434,10 @@ def install_image(device, slot, image, *, sealed_info=None):
     if owned:
         records[slot] = records[slot][:-2] + bytes((_OWNER_TAG, owned))
     created = []
+    note_undo = None  # Unlike program assets, the slot's note path is shared by revisions.
     started = False
+    total = sum(f.size for f in files if f.upload)
+    done = 0
     try:
         for file in files:
             if file.upload:
@@ -444,22 +459,45 @@ def install_image(device, slot, image, *, sealed_info=None):
                     data = image.assets[file.kind]
                 else:
                     data = getattr(image, file.kind)
-                _push(device, file.path, data)
+                callback = None if progress is None else (lambda sent, _, base=done: progress(base + sent, total))
+                _push(device, file.path, data, callback)
+                done += len(data)
+                if progress is not None:
+                    progress(done, total)
                 if _read(device, file.path, file.size) != data:
                     raise RuntimeError(f"设备文件回读校验失败：{file.path}")
-        note = summary.get("note")
         note_path = f"{DOWNLOAD}note/{slot:03d}.bin"
-        if note:
-            data = note_payload(note)
+        note = note_payload(summary["note"]) if summary.get("note") else None
+        size = device.file_size(note_path)
+        previous_note = None if size is None else (_read(device, note_path, NOTE_MAX_BYTES) if size else b"")
+        if previous_note != note:
+            if previous_note is None:
+                created.append(note_path)
+            else:
+                note_undo = (note_path, previous_note)
+            if note is None:
+                device.rm(note_path)
+            else:
+                try:
+                    device.mkdir(DOWNLOAD + "note/")
+                except Exception:
+                    pass
+                _push(device, note_path, note)
+                if _read(device, note_path, len(note)) != note:
+                    raise RuntimeError("设备备注回读校验失败")
+        # The firmware shows the bank only for this BIN and its plaintext SUM32.
+        name_path = (NAME_DIR + name).lower()
+        if name_bank:
             try:
-                device.mkdir(DOWNLOAD + "note/")
+                device.mkdir(NAME_DIR)
             except Exception:
                 pass
-            _push(device, note_path, data)
-            if _read(device, note_path, len(data)) != data:
-                raise RuntimeError("设备备注回读校验失败")
-        elif device.file_size(note_path) is not None:
-            device.rm(note_path)
+            created.append(name_path)
+            _push(device, name_path, name_bank)
+            if _read(device, name_path, len(name_bank)) != name_bank:
+                raise RuntimeError("设备固件文件名回读校验失败")
+        elif device.file_size(name_path) is not None:
+            device.rm(name_path)
         device.set_burn_quota(*balance, name)
         seq = _commit(device, info["seq"], slot, records)
     except Exception as error:
@@ -468,7 +506,7 @@ def install_image(device, slot, image, *, sealed_info=None):
         manual_hint = "；若原先使用手动文件，请在烧录器上重新选择。" if info["current"] == IMAGE_ID_NONE else ""
         if device.is_connected():
             try:
-                _restore(device, info, old, slot, records[slot], created)
+                _restore(device, info, old, slot, records[slot], created, note_undo)
             except Exception as recovery_error:
                 raise RuntimeError(f"{error}；恢复设备时出错：{recovery_error}{manual_hint}") from error
         if manual_hint:

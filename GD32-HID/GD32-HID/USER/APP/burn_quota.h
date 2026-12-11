@@ -15,6 +15,8 @@ typedef struct { uint32_t total, used; uint8_t known; } burn_quota_stats_t;
 void burn_quota_init(void);
 /* 只在启动时调用：旧全局额度归属最后保存的固件；无可恢复文件时清除归属。 */
 uint8_t burn_quota_migrate_legacy(const uint8_t *name);
+/* 清空存储后调用：擦除两页并写入有效的空账本（文件系统须已挂载）。 */
+uint8_t burn_quota_format(void);
 /* 主任务中选择固件；先保存原额度再切换，空名仅隐藏当前额度。 */
 uint8_t burn_quota_select(const uint8_t *name);
 uint8_t burn_quota_enabled(void);

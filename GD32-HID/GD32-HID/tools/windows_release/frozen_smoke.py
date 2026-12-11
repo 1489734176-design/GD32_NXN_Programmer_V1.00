@@ -65,8 +65,8 @@ def launch(start, expected_class):
                         raise RuntimeError(f'Expected one shown {expected_class}; got {len(matches)}')
                     window, = matches
                     if expected_class == 'CustomerWriter':
-                        if hasattr(window, 'btn_disk'):
-                            raise RuntimeError('Publisher disk action in customer window')
+                        if hasattr(window, 'btn_disk') or hasattr(window, 'wipe_action'):
+                            raise RuntimeError('Publisher maintenance action in customer window')
                         controls = ('address', 'slot', 'code', 'query', 'pull', 'upgrade', 'details', 'log')
                         for name in controls:
                             getattr(window, name)
@@ -80,6 +80,10 @@ def launch(start, expected_class):
                     if expected_class == 'FullWriter':
                         if window.btn_disk not in window.toolbar.actions() or window.btn_disk.text() != 'U盘':
                             raise RuntimeError('Missing publisher disk action')
+                        if (window.wipe_action not in window.menuBar().actions() or
+                                window.wipe_action.text() != '清空烧录器存储' or
+                                window.wipe_action in window.toolbar.actions()):
+                            raise RuntimeError('Missing full-only storage maintenance menu action')
                         if window.btn_firmware_upload not in window.toolbar.actions():
                             raise RuntimeError('Missing firmware upload action')
                         from publisher_secret import load_sealing_key
@@ -89,9 +93,9 @@ def launch(start, expected_class):
                         algos = sorted(algorithm_dir.glob('*.bin'))
                         if not chips or not algos:
                             raise RuntimeError('Missing full-writer chip data')
-                        assets.extend([config, *algos])
+                        assets.extend([config, root / 'boot_logo.bin', *algos])
                         record['chips'] = sorted(chips)
-                    elif config.exists() or algorithm_dir.exists():
+                    elif config.exists() or algorithm_dir.exists() or (root / 'boot_logo.bin').exists():
                         raise RuntimeError('Client extracted full-writer chip data')
                     record.update(platform=platform, window=type(window).__name__, title=window.windowTitle(),
                                   brand_size=[image.width(), image.height()],

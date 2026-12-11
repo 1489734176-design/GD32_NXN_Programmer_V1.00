@@ -33,6 +33,7 @@ OF SUCH DAMAGE.
 */
 
 #include "gd32f10x_it.h"
+#include "run.h"
 #include "usbd_lld_int.h"
 #include "usbd_lld_core.h"				
 
@@ -140,10 +141,12 @@ void PendSV_Handler(void)
     \param[out] none
     \retval     none
 */
+#if NX_USB_DISK
 void USBD_LP_CAN0_RX0_IRQHandler (void)
 {
     usbd_isr();
 }
+#endif
 
 /*!
     \brief      this function handles EXTI14_15_IRQ Handler.

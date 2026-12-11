@@ -12,6 +12,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import daplink_manager as host
+import probe_device
 from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QDialog, QLineEdit, QMessageBox, QPushButton
@@ -389,11 +390,11 @@ class DeviceFileReadTests(unittest.TestCase):
 
         def reply(request):
             self.commands.append(request[0])
-            if request[0] == host.CMD_OPEN_READ:
+            if request[0] == probe_device.CMD_OPEN_READ:
                 return opened
-            if request[0] == host.CMD_CLOSE_FILE:
+            if request[0] == probe_device.CMD_CLOSE_FILE:
                 return closed
-            self.assertEqual(request[0], host.CMD_READ_DATA)
+            self.assertEqual(request[0], probe_device.CMD_READ_DATA)
             return next(packets, b"\x01")
 
         self.device._send_cmd = reply
@@ -405,7 +406,7 @@ class DeviceFileReadTests(unittest.TestCase):
                 self.simulate(b"\x00" + struct.pack("<I", len(data)), replies)
                 self.assertEqual(self.device.pull("0:/test", self.output), len(data))
                 self.assertEqual(self.output.read_bytes(), data)
-                self.assertEqual(self.commands[-1], host.CMD_CLOSE_FILE)
+                self.assertEqual(self.commands[-1], probe_device.CMD_CLOSE_FILE)
 
     def test_malformed_busy_or_truncated_reads_abort_once_and_keep_original_download(self):
         for reply in (b"", b"\x01", b"\x02", b"\x00", b"\x03", b"\x03a", b"\x00abc", b"\x80ab"):
@@ -414,7 +415,7 @@ class DeviceFileReadTests(unittest.TestCase):
                 self.simulate(b"\x00\x02\x00\x00\x00", [reply])
                 with self.assertRaises(RuntimeError):
                     self.device.pull("0:/test", self.output)
-                self.assertEqual(self.commands, [host.CMD_OPEN_READ, host.CMD_READ_DATA, host.CMD_CLOSE_FILE])
+                self.assertEqual(self.commands, [probe_device.CMD_OPEN_READ, probe_device.CMD_READ_DATA, probe_device.CMD_CLOSE_FILE])
                 self.assertEqual(self.output.read_bytes(), b"keep")
 
     def test_bad_open_lengths_release_handle_and_size_never_reports_busy_as_absent(self):
@@ -424,7 +425,7 @@ class DeviceFileReadTests(unittest.TestCase):
                     self.simulate(opened)
                     with self.assertRaises(RuntimeError):
                         operation("0:/test")
-                    self.assertEqual(self.commands, [host.CMD_OPEN_READ, host.CMD_CLOSE_FILE])
+                    self.assertEqual(self.commands, [probe_device.CMD_OPEN_READ, probe_device.CMD_CLOSE_FILE])
         for opened in (b"", b"\x02", b"\x91"):
             with self.subTest(opened=opened):
                 self.simulate(opened)

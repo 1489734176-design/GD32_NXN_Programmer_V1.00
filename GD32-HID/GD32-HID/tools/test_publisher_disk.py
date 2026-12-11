@@ -47,6 +47,14 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(self.device.identity, ("serial", SERIAL.lower()))
         self.explore.assert_called_once_with(TARGET)
 
+    def test_factory_build_without_disk_is_reported_without_open(self):
+        self.device._send_cmd.side_effect = [b"\x01\x01"]
+        with self.assertRaisesRegex(disk.DiskError, "出厂版 Bootloader 不提供U盘"):
+            disk.open_disk(self.device)
+        self.device._send_cmd.assert_called_once_with(disk.CHALLENGE)
+        self.device.disconnect.assert_not_called()
+        self.explore.assert_not_called()
+
     def test_refuses_busy_unsupported_short_overlong_or_lost_ack(self):
         for stage in (0, 1):
             for bad in (b"", b"\x01", b"\x02", bytes(2), bytes(32), bytes(34), OSError("lost ACK")):

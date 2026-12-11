@@ -25,23 +25,12 @@ static volatile uint8_t file_request_busy;
 /* Incremented on every USB endpoint event; used to detect a host that stopped reading. */
 static volatile uint32_t custombulk_events;
 
+/* Import session for sealed assets (STAGE_ALGORITHM). The plaintext PREPARE
+ * (0x0C) and numbered STAGE_IMAGE (0x16) imports are retired: a burnable image
+ * is only ever an authenticated sealed bank record committed by IMAGE_COMMIT. */
 static uint8_t staged_algorithm[CB_MAX_NAME + 1];
-/* image_staged is cleared on USB reset; only the main task touches the record bytes. */
-static volatile uint8_t image_staged;
-static image_record_t staged_image;
-static uint8_t prepare_algorithm[CB_MAX_NAME + 1];
-static uint8_t prepare_program[CB_MAX_NAME + 1];
-static uint8_t prepare_opt_required;
-static uint8_t prepare_channel_b;
-/* 主BIN按字节累加SUM32；已准备的值供LCD提交时读取。 */
-static uint8_t prepare_has_checksum;
-static uint32_t prepare_expected_checksum;
-static uint32_t prepared_checksum;
 /* 变更事件由主任务消费；只读及mkdir不使LCD校验值失效。 */
 static volatile uint8_t files_changed_pending;
-static volatile uint8_t prepare_request_pending;
-static volatile uint8_t prepare_response_pending;
-static volatile uint8_t prepare_complete_pending;
 static volatile uint8_t quota_request_pending;
 static uint8_t quota_request_enabled;
 static uint32_t quota_request_remaining;
@@ -68,7 +57,7 @@ static uint8_t quota_import_consumed;
 #define FW_BOOT_SCAN_END    0xBF40UL /* Bootloader code ends before its key records */
 enum { FW_REJECT_NOT_MAIN = 1, FW_REJECT_BOOTLOADER, FW_REJECT_KEY, FW_REJECT_PACKAGE,
        FW_REJECT_STORAGE, FW_REJECT_SESSION };
-enum { REBOOT_INSTALL = 1, REBOOT_DISK = 2 };
+enum { REBOOT_INSTALL = 1, REBOOT_DISK = 2, REBOOT_WIPE = 3 };
 static volatile uint8_t reboot_request;
 
 /* Forward declarations */
@@ -80,16 +69,6 @@ static void custombulk_data_out(usb_dev *udev, uint8_t ep_num);
 
 static void process_command(usb_dev *udev, uint8_t *buf, uint16_t len);
 static void send_response(usb_dev *udev, uint8_t status, uint8_t *data, uint16_t data_len);
-
-static uint8_t valid_quota_name(uint8_t *name, uint16_t len);
-
-/* Numbered imports may only write their own slot-qualified BIN / OPT basename. */
-static uint8_t image_program_name(uint8_t *name, uint16_t len)
-{
-    uint8_t slot = staged_image.id;
-    return (uint8_t)(len > 4U && valid_quota_name(name, len) && name[0] == '0' &&
-                     name[1] == '0' + slot / 10U && name[2] == '0' + slot % 10U && name[3] == '_');
-}
 
 /* strnlen replacement for ARM Compiler V5 */
 static uint16_t safe_strnlen(const char *s, uint16_t max)
@@ -136,12 +115,6 @@ static uint8_t custombulk_init(usb_dev *udev, uint8_t config_index)
     custombulk_reset(); /* 重新枚举也延后清理旧会话文件，不能在USB中断中关闭。 */
     memset(&cb_handler, 0, sizeof(cb_handler));
     memset(staged_algorithm, 0, sizeof(staged_algorithm));
-    memset(prepare_algorithm, 0, sizeof(prepare_algorithm));
-    memset(prepare_program, 0, sizeof(prepare_program));
-    prepare_opt_required = 0;
-    prepare_request_pending = 0;
-    prepare_response_pending = 0;
-    prepare_complete_pending = 0;
     quota_request_pending = 0;
     memset(quota_request_program, 0, sizeof(quota_request_program));
 
@@ -181,12 +154,7 @@ static void custombulk_data_in(usb_dev *udev, uint8_t ep_num)
 {
     custombulk_events++;
     cb_handler.transfer_active = 0; /* 应答结束后才允许启动下一次目标烧录。 */
-    /* IN transfer complete - response sent */
-    if (prepare_response_pending) {
-        prepare_response_pending = 0;
-        prepare_complete_pending = 1;
-    }
-    /* Re-arm OUT endpoint to receive next command */
+    /* IN transfer complete - re-arm OUT endpoint to receive next command */
     usbd_ep_recev(udev, CUSTOMBULK_OUT_EP, cb_handler.rx_buf, CUSTOMBULK_OUT_PACKET);
 }
 
@@ -238,17 +206,13 @@ void custombulk_reset(void)
         app_data.bin_name[0] = 0;
         files_changed_pending = 1; /* 中断导入时清选择，普通完成会话重连保留LCD值。 */
     }
-    prepared_checksum = 0;
-    image_staged = 0;
-    prepare_expected_checksum = 0; prepare_has_checksum = 0; /* 未完成上传不可继续自动烧录旧选择所指向的残缺文件。 */
     file_cleanup_pending = 1; file_request_pending = 0;
     cb_handler.transfer_active = 0;
-    prepare_request_pending = 0; prepare_response_pending = 0;
-    prepare_complete_pending = 0; quota_request_pending = 0;
+    quota_request_pending = 0;
     quota_request_reimport = quota_import_consumed = 0;
     quota_import_program[0] = quota_write_program[0] = 0;
     memset(quota_request_program, 0, sizeof(quota_request_program));
-    staged_algorithm[0] = 0; prepare_algorithm[0] = 0; prepare_program[0] = 0;
+    staged_algorithm[0] = 0;
     oled.Refresh_flag = 1;
 }
 
@@ -274,8 +238,7 @@ void custombulk_file_service(usb_dev *udev)
 uint8_t custombulk_is_busy(void)
 {
     return cb_handler.file_opened || cb_handler.transfer_active || file_request_pending ||
-           file_cleanup_pending || staged_algorithm[0] || prepare_request_pending ||
-           prepare_response_pending || prepare_complete_pending || quota_request_pending ||
+           file_cleanup_pending || staged_algorithm[0] || quota_request_pending ||
            reboot_request;
 }
 
@@ -290,12 +253,6 @@ uint32_t custombulk_event_count(void)
  * receive commands again. Only called from the main task. */
 void custombulk_recover_session(usb_dev *udev)
 {
-    /* An unrelated IN acknowledgement must not apply an abandoned image. */
-    if(image_staged) {
-        image_staged = 0; staged_algorithm[0] = 0;
-        prepare_request_pending = prepare_response_pending = prepare_complete_pending = 0;
-        files_changed_pending = 1; app_data.bin_name[0] = 0;
-    }
     if(cb_fd.obj.fs) f_close(&cb_fd);
     cb_handler.file_opened = 0;
     cb_handler.transfer_active = 0;
@@ -319,13 +276,7 @@ void custombulk_service_stale(usb_dev *udev, uint32_t idle_ms)
         if(cb_handler.file_opened == 2)
         {
             /* An abandoned upload may be a truncated file: never burn it. */
-            image_staged = 0;
             staged_algorithm[0] = 0;
-            prepare_algorithm[0] = 0;
-            prepare_program[0] = 0;
-            prepare_request_pending = 0;
-            prepare_response_pending = 0;
-            prepare_complete_pending = 0;
             quota_request_pending = 0;
             app_data.bin_name[0] = 0;
             files_changed_pending = 1;
@@ -392,10 +343,6 @@ static void cmd_open_write(usb_dev *udev, uint8_t *buf, uint16_t len)
         return;
     }
     path[path_len] = '\0';
-    if(image_staged && (path_len <= 16U || memcmp(path, "0:/download/bin/", 16U) ||
-       !image_program_name(path + 16U, path_len - 16U) || !file_size || file_size > IMAGE_FW_MAX)) {
-        send_response(udev, STATUS_ERR, NULL, 0); return;
-    }
     if (fw_update_path(path) || image_bank_path(path)) { send_response(udev, STATUS_ERR, NULL, 0); return; }
 
 
@@ -486,8 +433,8 @@ static void cmd_close_file(usb_dev *udev)
         if (cb_handler.file_opened)
             f_close(&cb_fd);
         if(writing) {
-            /* 未传够声明长度的文件不可prepare，即使随后已能正常读回也必须重新导入。 */
-            image_staged = 0; staged_algorithm[0] = 0; app_data.bin_name[0] = 0;
+            /* 未传够声明长度的文件不可提交，即使随后已能正常读回也必须重新导入。 */
+            staged_algorithm[0] = 0; app_data.bin_name[0] = 0;
             files_changed_pending = 1; oled.Refresh_flag = 1;
         }
         cb_handler.file_opened = 0;
@@ -502,7 +449,7 @@ static void cmd_close_file(usb_dev *udev)
     quota_write_program[0] = 0;
     if(writing && res != FR_OK) {
         /* CLOSE失败说明上传未可靠落盘；清会话与旧校验值，禁止故障恢复后误提交。 */
-        image_staged = 0; staged_algorithm[0] = 0; app_data.bin_name[0] = 0;
+        staged_algorithm[0] = 0; app_data.bin_name[0] = 0;
         files_changed_pending = 1; oled.Refresh_flag = 1;
     }
     cb_handler.file_opened = 0;
@@ -685,268 +632,38 @@ static uint8_t valid_file_name(uint8_t *name, uint16_t len)
     return 1;
 }
 
-static uint8_t file_available(const uint8_t *path)
-{
-    FIL check_fd;
-    FRESULT res;
-
-    res = f_open(&check_fd, (const TCHAR *)path, FA_READ);
-    if (res != FR_OK)
-        return 0;
-    res = f_close(&check_fd);
-    return (res == FR_OK);
-}
-
-static uint8_t make_opt_name(const uint8_t *program, uint8_t *opt_name)
-{
-    uint16_t len = strlen((const char *)program);
-    uint16_t base_len = len;
-    uint16_t i;
-
-    for (i = 0; i < len; i++) {
-        if (program[i] == '.') {
-            base_len = i;
-            break;
-        }
-    }
-    if (base_len + 8 >= 64)
-        return 0;
-    memcpy(opt_name, program, base_len);
-    memcpy(&opt_name[base_len], "_opt.bin", 8);
-    opt_name[base_len + 8] = '\0';
-    return 1;
-}
-
-/* CMD_STAGE_IMAGE: [cmd][slot][algorithm]\0[chip]\0[desc], no trailing NUL.
- * Older hosts still stage/cancel with CMD_STAGE_ALGORITHM and never select a slot. */
+/* STAGE_ALGORITHM [algorithm]: open an import session for sealed assets and
+ * block auto burns until IMAGE_COMMIT/ABORT. An empty name cancels it. */
 static void cmd_stage_algorithm(usb_dev *udev, uint8_t *buf, uint16_t len)
 {
-    uint8_t *name = buf + 1, *chip = NULL, *desc = NULL, *sep;
-    uint16_t name_len = len - 1U, chip_len = 0, desc_len = 0, i;
-    uint8_t numbered = (uint8_t)(buf[0] == CMD_STAGE_IMAGE);
+    uint8_t *name = buf + 1;
+    uint16_t name_len = len - 1U;
     uint32_t mask;
-    if(!numbered && len == 1U)
+    if(len == 1U)
     {
         if(!app_selection_invalidate() || file_cleanup_pending) {
             send_response(udev, STATUS_ERR, NULL, 0); return;
         }
         if(cb_handler.file_opened) f_close(&cb_fd);
-        cb_handler.file_opened = 0; staged_algorithm[0] = 0; image_staged = 0;
-        prepare_request_pending = 0; prepare_response_pending = 0; prepare_complete_pending = 0;
-        prepare_has_checksum = 0; prepare_expected_checksum = 0; prepared_checksum = 0;
+        cb_handler.file_opened = 0; staged_algorithm[0] = 0;
         files_changed_pending = 1; app_data.bin_name[0] = 0; oled.Refresh_flag = 1;
         send_response(udev, STATUS_OK, NULL, 0); return;
     }
-    if(numbered) {
-        if(len < 6U || len > CUSTOMBULK_OUT_PACKET || buf[1] >= IMAGE_SLOTS || image_store_fault()) goto invalid;
-        name = buf + 2;
-        sep = memchr(name, 0, len - 2U);
-        if(!sep) goto invalid;
-        name_len = (uint16_t)(sep - name);
-        chip = sep + 1;
-        sep = memchr(chip, 0, (size_t)(buf + len - chip));
-        if(!sep) goto invalid;
-        chip_len = (uint16_t)(sep - chip);
-        desc = sep + 1;
-        desc_len = (uint16_t)(buf + len - desc);
-        if(!valid_quota_name(name, name_len) || !chip_len || chip_len >= sizeof(staged_image.chip) ||
-           desc_len >= sizeof(staged_image.desc)) goto invalid;
-        for(i = 0; i < chip_len; i++) if(chip[i] < ' ' || chip[i] > 0x7eU) goto invalid;
-        for(i = 0; i < desc_len; i++) if(desc[i] < ' ' || desc[i] > 0x7eU) goto invalid;
+    if(!valid_file_name(name, name_len) || !app_selection_invalidate() || file_cleanup_pending) {
+        send_response(udev, STATUS_ERR, NULL, 0); return;
     }
-    if(!valid_file_name(name, name_len)) goto invalid;
-    if(prepare_request_pending || prepare_response_pending || prepare_complete_pending ||
-       (numbered && (g_programming_active || cb_handler.file_opened))) {
-        send_response(udev, STATUS_BUSY, NULL, 0); return;
-    }
-    if(!app_selection_invalidate() || file_cleanup_pending) goto invalid;
     mask = __get_PRIMASK(); __disable_irq();
     if(!file_cleanup_pending) {
-        if(!staged_algorithm[0] || numbered != image_staged || (numbered && buf[1] != staged_image.id)) {
+        if(!staged_algorithm[0]) {
             quota_import_program[0] = quota_write_program[0] = 0;
             quota_import_consumed = 0;
         }
         memcpy(staged_algorithm, name, name_len);
         staged_algorithm[name_len] = 0;
-        if(numbered) {
-            memset(&staged_image, 0, sizeof(staged_image));
-            staged_image.id = buf[1];
-            memcpy(staged_image.algo, name, name_len);
-            memcpy(staged_image.chip, chip, chip_len);
-            memcpy(staged_image.desc, desc, desc_len);
-        }
-        image_staged = numbered;
         files_changed_pending = 1;
         send_response(udev, STATUS_OK, NULL, 0);
     }
     __set_PRIMASK(mask);
-    return;
-invalid:
-    send_response(udev, STATUS_ERR, NULL, 0);
-}
-
-/* PREPARE_DOWNLOAD: flags bit0=OPT，bit1=携带期望SUM32。
- * bit1置位时[2..5]为LE32，文件名从6开始；否则旧格式文件名从2开始。
- * 成功应答为[STATUS_OK][SUM32 LE32]，旧上位机可忽略追加的四字节。 */
-static void cmd_prepare_download(usb_dev *udev, uint8_t *buf, uint16_t len)
-{
-    uint16_t name_offset, name_len;
-    if (len < 3 || (buf[1] & (uint8_t)~15U) != 0 ||
-        ((buf[1] & 8U) != 0) != image_staged) {
-        send_response(udev, STATUS_ERR, NULL, 0);
-        return;
-    }
-    name_offset = (buf[1] & 2U) ? 6U : 2U;
-    if (len <= name_offset || !valid_file_name(&buf[name_offset], len - name_offset) ||
-        (image_staged && (!(buf[1] & 2U) || !image_program_name(buf + name_offset, len - name_offset))) ||
-        staged_algorithm[0] == '\0' || prepare_request_pending ||
-        prepare_response_pending || prepare_complete_pending) {
-        send_response(udev, STATUS_ERR, NULL, 0);
-        return;
-    }
-    /* 必须等待成功CLOSE，不能对仍在上传的文件重复打开并误提交。 */
-    if (g_programming_active || cb_handler.file_opened) {
-        send_response(udev, STATUS_BUSY, NULL, 0);
-        return;
-    }
-    name_len = len - name_offset;
-    memcpy(prepare_algorithm, staged_algorithm, sizeof(prepare_algorithm));
-    memcpy(prepare_program, &buf[name_offset], name_len);
-    prepare_program[name_len] = '\0';
-    prepare_opt_required = buf[1] & 1U;
-    prepare_channel_b = (buf[1] & 4U) ? 1U : 0U;
-    prepare_has_checksum = (buf[1] & 2U) ? 1U : 0U;
-    prepare_expected_checksum = prepare_has_checksum ?
-        (uint32_t)buf[2] | ((uint32_t)buf[3] << 8) |
-        ((uint32_t)buf[4] << 16) | ((uint32_t)buf[5] << 24) : 0U;
-    prepare_request_pending = 1;
-}
-
-/* 局部FIL和64字节栈缓冲回读主BIN；不复用烧录/OPT工作区或USB文件对象。
- * USB复位只标记清理，所有读/关闭仍由当前主任务完成。 */
-static uint8_t file_sum32(const uint8_t *path, uint32_t *checksum)
-{
-    FIL sum_fd;
-    uint8_t buffer[64];
-    UINT br, request, i;
-    FRESULT res;
-    uint32_t size, done = 0, sum = 0;
-    if (file_cleanup_pending || f_open(&sum_fd, (const TCHAR *)path, FA_READ) != FR_OK)
-        return 0;
-    size = f_size(&sum_fd);
-    while (!file_cleanup_pending && done < size) {
-        request = (size - done > sizeof(buffer)) ? sizeof(buffer) : (UINT)(size - done);
-        res = f_read(&sum_fd, buffer, request, &br);
-        if (file_cleanup_pending || res != FR_OK || br != request)
-            break; /* FR_OK也可能短读，残缺固件不能接受。 */
-        for (i = 0; i < br; i++) sum += buffer[i]; /* uint32按模2^32溢出。 */
-        done += br;
-    }
-    res = f_close(&sum_fd); /* 成功open后的每条出口恰好close一次。 */
-    if (file_cleanup_pending || res != FR_OK || !size || done != size)
-        return 0;
-    *checksum = sum;
-    return 1;
-}
-
-/* 主任务检查算法/OPT存在并回读主固件，成功后才排队确认应答。 */
-void custombulk_prepare_service(usb_dev *udev)
-{
-    uint8_t algorithm[CB_MAX_NAME + 1];
-    uint8_t program[CB_MAX_NAME + 1];
-    uint8_t opt_name[64];
-    uint8_t path[80], response[4];
-    uint8_t status = STATUS_ERR;
-    uint32_t checksum, irq_mask;
-    if (!prepare_request_pending)
-        return;
-    prepare_request_pending = 0;
-    memcpy(algorithm, prepare_algorithm, sizeof(algorithm));
-    memcpy(program, prepare_program, sizeof(program));
-    if (g_programming_active || cb_handler.file_opened) {
-        status = STATUS_BUSY;
-        goto prepare_error;
-    }
-    if(image_staged) {
-        staged_image.flags = IMAGE_REC_FLAG_VALID | IMAGE_REC_FLAG_SUM | IMAGE_REC_FLAG_CHANNEL_SET |
-                             (prepare_opt_required ? IMAGE_REC_FLAG_OPT : 0U) |
-                             (prepare_channel_b ? IMAGE_REC_FLAG_CHANNEL_B : 0U);
-        strcpy(staged_image.bin, (const char *)program);
-        staged_image.checksum = prepare_expected_checksum;
-        if(image_validate_record(&staged_image, &checksum) != IMG_OK || file_cleanup_pending ||
-           !image_staged || !image_store_upsert(&staged_image)) goto prepare_error;
-    } else {
-        strcpy((char *)path, "0:/download/firmware/");
-        strcat((char *)path, (char *)algorithm);
-        if (file_cleanup_pending || !file_available(path))
-            goto prepare_error;
-        strcpy((char *)path, "0:/download/bin/");
-        strcat((char *)path, (char *)program);
-        if (!file_sum32(path, &checksum))
-            goto prepare_error;
-        if (prepare_has_checksum && checksum != prepare_expected_checksum)
-            goto prepare_error;
-        if (prepare_opt_required) {
-            if (!make_opt_name(program, opt_name))
-                goto prepare_error;
-            strcpy((char *)path, "0:/download/bin/");
-            strcat((char *)path, (char *)opt_name);
-            if (file_cleanup_pending || !file_available(path))
-                goto prepare_error;
-        }
-    }
-    response[0] = (uint8_t)checksum; response[1] = (uint8_t)(checksum >> 8);
-    response[2] = (uint8_t)(checksum >> 16); response[3] = (uint8_t)(checksum >> 24);
-    /* 最后有效性判断、置pending和排队应答不可被reset插入；临界区没有FatFs。 */
-    irq_mask = __get_PRIMASK(); __disable_irq();
-    if (!file_cleanup_pending && staged_algorithm[0]) {
-        prepared_checksum = checksum;
-        prepare_response_pending = 1;
-        send_response(udev, STATUS_OK, response, sizeof(response));
-    }
-    __set_PRIMASK(irq_mask);
-    return;
-prepare_error:
-    irq_mask = __get_PRIMASK(); __disable_irq();
-    if (!file_cleanup_pending) {
-        image_staged = 0;
-        staged_algorithm[0] = '\0'; prepare_algorithm[0] = '\0'; prepare_program[0] = '\0';
-        prepare_response_pending = 0; prepare_complete_pending = 0;
-        prepare_has_checksum = 0; prepare_expected_checksum = 0;
-        app_data.bin_name[0] = 0; files_changed_pending = 1; oled.Refresh_flag = 1;
-        send_response(udev, status, NULL, 0); /* 复位后不发旧应答或重新置busy。 */
-    }
-    __set_PRIMASK(irq_mask);
-}
-
-/* 消费已确认的上位机导入请求，向界面提供算法名、固件名和OPT开关。 */
-uint8_t custombulk_take_prepare_complete(uint8_t *algorithm_name,
-                                         uint8_t *program_name,
-                                         uint8_t *opt_required,
-                                         uint8_t *channel_b, uint8_t *image_id)
-{
-    if (!prepare_complete_pending)
-        return 0;
-
-    prepare_complete_pending = 0;
-    memcpy(algorithm_name, prepare_algorithm, sizeof(prepare_algorithm));
-    memcpy(program_name, prepare_program, sizeof(prepare_program));
-    *opt_required = prepare_opt_required;
-    *image_id = image_staged ? staged_image.id : IMAGE_ID_NONE;
-    image_staged = 0;
-    *channel_b = prepare_channel_b;
-    prepare_channel_b = 0;
-    staged_algorithm[0] = '\0';
-    prepare_algorithm[0] = '\0';
-    prepare_program[0] = '\0';
-    prepare_opt_required = 0;
-    return 1;
-}
-
-/* take_prepare_complete保留原三参数；run.c提交文件名时读取确认的SUM32。 */
-uint32_t custombulk_prepared_checksum(void)
-{
-    return prepared_checksum;
 }
 
 /* 消费一次文件变更事件，兼容调用者已处于短临界区。 */
@@ -994,8 +711,7 @@ static void cmd_burn_quota(usb_dev *udev, uint8_t *buf, uint16_t len)
     uint32_t remaining = 0;
     uint16_t name_offset, name_len;
     uint8_t *program;
-    if(g_programming_active || cb_handler.file_opened || prepare_request_pending ||
-       prepare_response_pending || prepare_complete_pending || quota_request_pending) {
+    if(g_programming_active || cb_handler.file_opened || quota_request_pending) {
         send_response(udev, STATUS_BUSY, NULL, 0);
         return;
     }
@@ -1011,8 +727,7 @@ static void cmd_burn_quota(usb_dev *udev, uint8_t *buf, uint16_t len)
         while(name_len < sizeof(app_data.bin_name) && program[name_len]) name_len++;
     }
     if((name_len && !valid_quota_name(program, name_len)) ||
-       (!name_len && buf[0] == CMD_SET_BURN_QUOTA) ||
-       (image_staged && buf[0] == CMD_SET_BURN_QUOTA && !image_program_name(program, name_len))) {
+       (!name_len && buf[0] == CMD_SET_BURN_QUOTA)) {
         send_response(udev, STATUS_ERR, NULL, 0);
         return;
     }
@@ -1075,11 +790,13 @@ void custombulk_quota_service(usb_dev *udev)
             }
             oled.Refresh_flag = 1;
         }
-        enabled = burn_quota_enabled(); fault = burn_quota_fault();
+        enabled = burn_quota_enabled();
         remaining = burn_quota_remaining();
     } else if(cmd == CMD_SET_BURN_QUOTA) {
         result = BURN_QUOTA_STORAGE; /* Defend against a lost/empty filename. */
     }
+    /* An empty selection has no balance, but must not mask a blank/bad ledger. */
+    fault = burn_quota_fault();
     response[0] = 2; response[1] = enabled; response[2] = fault;
     response[3] = (uint8_t)remaining; response[4] = (uint8_t)(remaining >> 8);
     response[5] = (uint8_t)(remaining >> 16); response[6] = (uint8_t)(remaining >> 24);
@@ -1093,16 +810,7 @@ void custombulk_quota_service(usb_dev *udev)
  * SPI flash access are allowed. Responses fit the 63-byte data limit. */
 static void image_clear_import_session(void)
 {
-    image_staged = 0;
     staged_algorithm[0] = 0;
-    prepare_algorithm[0] = 0;
-    prepare_program[0] = 0;
-    prepare_opt_required = 0;
-    prepare_request_pending = 0;
-    prepare_response_pending = 0;
-    prepare_complete_pending = 0;
-    prepare_has_checksum = 0;
-    prepare_expected_checksum = 0;
     quota_import_program[0] = 0;
     quota_write_program[0] = 0;
     quota_import_consumed = 0;
@@ -1257,17 +965,16 @@ static uint8_t bootloader_supports_sealed_update(void)
 
 static uint8_t fw_import_idle(void)
 {
-    return (uint8_t)(!cb_handler.file_opened && !staged_algorithm[0] && !image_staged &&
-                     !prepare_request_pending && !prepare_response_pending &&
-                     !prepare_complete_pending && !quota_request_pending);
+    return (uint8_t)(!cb_handler.file_opened && !staged_algorithm[0] && !quota_request_pending);
 }
 
-/* File service runs under the same mutex as channel burn admission. */
+/* File service runs under the same mutex as channel burn admission.
+ * A factory Bootloader (NX_USB_DISK=0) has no capability marker: [ERR][1]. */
 static void cmd_maintenance(usb_dev *udev, const uint8_t *buf, uint16_t len)
 {
     static const char capability[] = "NXBL-PRIVATE-MSC1";
     static uint8_t supported;
-    uint8_t nonce[32];
+    uint8_t nonce[32], reason = 1U;
     uint32_t i;
     const uint8_t *boot = (const uint8_t *)0x08000000UL;
     if(!fw_import_idle() || !app_fw_update_ready()) {
@@ -1279,11 +986,36 @@ static void cmd_maintenance(usb_dev *udev, const uint8_t *buf, uint16_t len)
             if(!memcmp(boot + i, capability, sizeof(capability))) { supported = 1; break; }
         }
     }
-    if(supported && buf[0] == CMD_DISK_CHALLENGE && len == 1U && maintenance_challenge(nonce)) {
+    if(!supported) {
+        maintenance_invalidate();
+        send_response(udev, STATUS_ERR, &reason, 1); return;
+    }
+    if(buf[0] == CMD_DISK_CHALLENGE && len == 1U && maintenance_challenge(nonce)) {
         send_response(udev, STATUS_OK, nonce, sizeof(nonce)); return;
     }
-    if(supported && buf[0] == CMD_DISK_OPEN && len == 33U && maintenance_authorize(buf+1)) {
+    if(buf[0] == CMD_DISK_OPEN && len == 33U && maintenance_authorize(buf+1)) {
         reboot_request = REBOOT_DISK;
+        send_response(udev, STATUS_OK, NULL, 0); return;
+    }
+    maintenance_invalidate();
+    send_response(udev, STATUS_ERR, NULL, 0);
+}
+
+/* Storage wipe: WIPE_CHALLENGE -> [nonce:32]; WIPE_EXECUTE [HMAC:32] -> OK, then
+ * the main task erases the SPI Flash, rebuilds the filesystem and resets.
+ * Uses its own HMAC domain and does not depend on the USB disk capability. */
+static void cmd_wipe(usb_dev *udev, const uint8_t *buf, uint16_t len)
+{
+    uint8_t nonce[32];
+    if(!fw_import_idle() || !app_storage_wipe_ready()) {
+        maintenance_invalidate();
+        send_response(udev, STATUS_BUSY, NULL, 0); return;
+    }
+    if(buf[0] == CMD_WIPE_CHALLENGE && len == 1U && maintenance_challenge(nonce)) {
+        send_response(udev, STATUS_OK, nonce, sizeof(nonce)); return;
+    }
+    if(buf[0] == CMD_WIPE_EXECUTE && len == 33U && maintenance_authorize_wipe(buf + 1)) {
+        reboot_request = REBOOT_WIPE;
         send_response(udev, STATUS_OK, NULL, 0); return;
     }
     maintenance_invalidate();
@@ -1386,6 +1118,11 @@ uint8_t custombulk_disk_requested(void)
     return reboot_request == REBOOT_DISK;
 }
 
+uint8_t custombulk_wipe_requested(void)
+{
+    return reboot_request == REBOOT_WIPE;
+}
+
 uint8_t custombulk_reboot_requested(void)
 {
     return reboot_request;
@@ -1442,12 +1179,8 @@ static void process_command(usb_dev *udev, uint8_t *buf, uint16_t len)
     case CMD_RENAME:
         cmd_rename(udev, buf, len);
         break;
-    case CMD_STAGE_IMAGE:
     case CMD_STAGE_ALGORITHM:
         cmd_stage_algorithm(udev, buf, len);
-        break;
-    case CMD_PREPARE_DOWNLOAD:
-        cmd_prepare_download(udev, buf, len);
         break;
     case CMD_GET_BURN_QUOTA:
     case CMD_SET_BURN_QUOTA:
@@ -1474,6 +1207,9 @@ static void process_command(usb_dev *udev, uint8_t *buf, uint16_t len)
     case CMD_DISK_CHALLENGE:
     case CMD_DISK_OPEN:
         cmd_maintenance(udev, buf, len); break;
+    case CMD_WIPE_CHALLENGE:
+    case CMD_WIPE_EXECUTE:
+        cmd_wipe(udev, buf, len); break;
     case CMD_FW_UPDATE_STATE:
         cmd_fw_update_state(udev);
         break;

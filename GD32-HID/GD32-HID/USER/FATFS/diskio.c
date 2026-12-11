@@ -140,7 +140,7 @@ DRESULT disk_ioctl (
 		        res = RES_OK;
 		        break;	 
 		    case GET_BLOCK_SIZE:
-		        *(WORD*)buff = FLASH_BLOCK_SIZE;
+		        *(DWORD*)buff = FLASH_BLOCK_SIZE;
 		        res = RES_OK;
 		        break;	 
 		    case GET_SECTOR_COUNT:

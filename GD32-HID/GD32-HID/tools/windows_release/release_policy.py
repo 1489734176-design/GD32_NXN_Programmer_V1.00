@@ -8,10 +8,10 @@ BOOTLOADER_NAME = 'NX-Bootloader.bin'
 SEAL_MODULE = '_nx_release_seal'
 CUSTOMER_EXCLUDES = ('daplink_manager', 'full_writer', 'remote_image_server',
                      'remote_image_client', 'remote_image_dialog', 'firmware_upload_dialog',
-                     'publisher_disk', 'publisher_seal', 'publisher_secret', SEAL_MODULE)
+                     'publisher_disk', 'publisher_wipe', 'publisher_seal', 'publisher_secret', SEAL_MODULE)
 REQUIRED = {'full': {'full_writer', 'remote_image_server', 'remote_image_client', 'daplink_manager',
                      'publisher_seal', 'publisher_secret', 'firmware_upload_dialog',
-                     'firmware_package', 'publisher_disk'},
+                     'firmware_package', 'publisher_disk', 'publisher_wipe'},
             'customer': {'customer_writer', 'image_reader', 'probe_device', 'sealed_image',
                          'firmware_upgrade', 'firmware_package'}}
 DLL = 'libusb_package/libusb-1.0.dll'
@@ -32,12 +32,12 @@ def write_server_bundle(tools, destination):
 
 def check_factory_bootloader(code):
     """Inspect the compiled code area, not the key record or project defines."""
-    for marker in (b'NXBL-PRIVATE-MSC1\0', b'NXBL-SEALED-UPD1\0',
-                   b'0:/update/DAPlink.nxu\0', b'0:/update/result.txt\0'):
+    for marker in (b'NXBL-SEALED-UPD1\0', b'0:/update/DAPlink.nxu\0', b'0:/update/result.txt\0'):
         if marker not in code:
             raise ValueError(f'Factory bootloader missing sealed-update support: {marker!r}')
-    if b'0:/update/DAPlink.bin\0' in code or b'NXBL-USB-UPD1\0' in code:
-        raise ValueError('Factory bootloader contains a raw or legacy USB update path')
+    for forbidden in (b'NXBL-PRIVATE-MSC1\0', b'0:/update/DAPlink.bin\0', b'NXBL-USB-UPD1\0'):
+        if forbidden in code:
+            raise ValueError(f'Factory bootloader contains a maintenance disk or legacy update path: {forbidden!r}')
 
 
 def project_assets(root, role):
@@ -47,7 +47,7 @@ def project_assets(root, role):
         algos = sorted((root / 'algorithms').glob('*.bin'))
         if not algos:
             raise ValueError('Missing algorithms/*.bin')
-        names.extend(['chip_config.json', *(p.relative_to(root).as_posix() for p in algos)])
+        names.extend(['chip_config.json', 'boot_logo.bin', *(p.relative_to(root).as_posix() for p in algos)])
     for name in names:
         path = root / name
         if not path.is_file() or path.resolve() != path or not path.stat().st_size:
@@ -58,10 +58,11 @@ def project_assets(root, role):
 def check_names(names, role):
     for name in names:
         path = PurePosixPath(name.replace('\\', '/').lower())
-        if role == 'customer' and (path.name == 'chip_config.json' or 'algorithms' in path.parts):
+        if role == 'customer' and (path.name in ('chip_config.json', 'boot_logo.bin') or 'algorithms' in path.parts):
             raise ValueError(f'Full-only asset in customer bundle: {name}')
         if ('.remote_image_service' in path.parts or path.name.startswith('.env')
-                or re.fullmatch(r'nx-bootloader(?:-fleet|-template)?\.bin', path.name)
+                or re.fullmatch(r'nx-bootloader(?:-[\w-]+)?\.bin', path.name)
+                or path.name in ('daplink.bin', 'daplink-usbdisk.bin')
                 or re.search(r'\.(key|pem|p12|pfx|db|sqlite3?)(-(wal|shm|journal))?$', path.name)):
             raise ValueError(f'Private data in bundle: {name}')
         if role == 'customer' and any(component in CUSTOMER_EXCLUDES for part in path.parts

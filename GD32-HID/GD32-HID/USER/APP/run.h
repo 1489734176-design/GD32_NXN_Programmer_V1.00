@@ -54,6 +54,8 @@ uint8_t image_apply(uint8_t id);
 /* 烧录器固件升级只在待机主界面进行：不在固件/镜像列表和烧录耗时页，也没有烧录。
  * 返回 - 1=可以接收升级包，0=不在主界面或正在烧录 */
 uint8_t app_fw_update_ready(void);
+/* A wipe may repair a bad selection journal, but never interrupt programming. */
+uint8_t app_storage_wipe_ready(void);
 /* 在线仿真专用部分：宏为0时不编译；离线SWD/OPT及WinUSB传输继续保留。 */
 #if DAP_ONLINE_ENABLE
 extern EventGroupHandle_t  EventGroupHandle;

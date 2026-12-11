@@ -105,6 +105,11 @@ void GD25QXX_Erase_Chip(void);
  * Dst_Addr - 扇区号（不是字节地址），内部乘以4096换算
  * 返回     - 无 */
 void GD25QXX_Erase_Sector(uint32_t Dst_Addr);
+/* 擦除一个64KB块，等待时让出CPU。
+ * addr       - 块起始字节地址，须64KB对齐
+ * timeout_ms - 等待完成的最长时间
+ * 返回       - 1=完成，0=忙超时 */
+uint8_t GD25QXX_Erase_Block64(uint32_t addr, uint32_t timeout_ms);
 /* 轮询状态寄存器1的BUSY位直到空闲，无超时保护。
  * 返回 - 无 */
 uint8_t GD25QXX_Wait_Busy(void);

@@ -34,19 +34,24 @@ OF SUCH DAMAGE.
 
 #include "main.h"
 
-usb_dev usb_hid;
+#if NX_USB_DISK
+static usb_dev usb_hid;
 extern volatile uint8_t usbd_msc_eject_requested;
+#endif
 
 int main(void)
 {
     boot_mode_t mode;
     rcu_config();
     mode = start_up();
+#if NX_USB_DISK
     if (mode == BOOT_MAINTENANCE_DISK) {
         nvic_config();
         usbd_init(&usb_hid, &msc_desc, &msc_class);
         usbd_connect(&usb_hid);
-    } else if (mode == BOOT_APP) {
+    }
+#endif
+    if (mode == BOOT_APP) {
         run();
     }
 
@@ -61,6 +66,7 @@ int main(void)
 				POWER_OFF;
 				NVIC_SystemReset();
 			}
+#if NX_USB_DISK
 			if(mode == BOOT_MAINTENANCE_DISK && usbd_msc_eject_requested)
 			{
 				/* The handoff was consumed. Restart into the normal sealed updater. */
@@ -69,6 +75,7 @@ int main(void)
 				delay_ms(100);
 				NVIC_SystemReset();
 			}
+#endif
 				
     }
 }

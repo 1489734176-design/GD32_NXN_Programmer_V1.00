@@ -105,7 +105,7 @@ class MemoryProbe:
             data = data[:-1]
         return data
 
-    def push_bytes(self, remote, data):
+    def push_bytes(self, remote, data, callback=None):
         self.current = 255  # Opening any file for write invalidates the live selection.
         self.written.append(remote.lower())
         self.files[remote.lower()] = data
@@ -115,6 +115,9 @@ class MemoryProbe:
         if (self.staged_algorithm and not self.import_consumed and self.import_program is None
                 and remote.startswith(BIN) and 0 < len(remote[len(BIN):]) <= 31):
             self.import_program = remote[len(BIN):].lower()
+        if callback:
+            for offset in range(0, len(data), 56):
+                callback(min(offset + 56, len(data)), len(data))
         return len(data)
 
     def rm(self, path):
@@ -297,6 +300,50 @@ class DeviceTests(unittest.TestCase):
         self.assertEqual(target.files[DOWNLOAD + "readme.bin.nam"], b"manual file")
         self.assertEqual(self.usb.export_image(target, 9).program_name, "007_Demo.bin")
 
+    def test_sealed_filename_bank_progress_and_replacement(self):
+        from uuid import uuid4
+        from note_font import NAME_DIR, build_filename
+        from publisher_seal import seal_image
+        from sealed_image import SealedImage
+
+        image = self.usb.export_image(self.source, 7)
+        target = MemoryProbe()
+        target.add_image(1, program="keep.bin")
+        bank = build_filename("demo.v1.bin", sum(image.program))
+
+        def install(bank):
+            data, receipt = seal_image(image, bytes(range(32)), uuid4())
+            sealed = SealedImage.decode(data, receipt)
+            updates = []
+            self.usb.install_image(target, 7, sealed, sealed_info=receipt, name_bank=bank,
+                                   progress=lambda sent, total: updates.append((sent, total)))
+            total = sum(map(len, sealed.assets.values())) + len(image.program_name)
+            self.assertTrue(updates)
+            self.assertEqual(updates[-1], (total, total))
+            self.assertEqual(updates, sorted(updates))
+            self.assertTrue(all(0 < n <= t == total for n, t in updates))
+            rec = unpack_record(target.records[7])
+            self.assertEqual(target.files[BIN + rec['bin']], sealed.assets['program'])
+            self.assertEqual(target.files[ALG + rec['algo']], sealed.assets['algorithm'])
+            self.assertEqual(target.files[BIN + rec['bin'][:-4] + '_opt.bin'], sealed.assets['opt'])
+            return NAME_DIR + rec['bin']
+
+        previous = install(bank)
+        self.assertEqual(target.files[previous], bank)
+        self.assertEqual(bank[:4], b'NXFN')
+        self.assertEqual(struct.unpack_from('<I', bank, 12)[0], sum(image.program))
+        # A partial display write must not retire the old slot or its filename.
+        target.fail_push = NAME_DIR
+        with self.assertRaisesRegex(OSError, 'interruption'):
+            install(bank)
+        self.assertEqual([p for p in target.files if p.startswith(NAME_DIR)], [previous])
+        self.assertEqual(target.current, 7)
+        target.fail_push = None
+        new = install(None)
+        self.assertNotIn(previous, target.files)
+        self.assertNotIn(new, target.files)
+        self.assertEqual(target.current, 7)
+
     def test_partial_name_write_rolls_back_files_selection_and_history(self):
         target = MemoryProbe()
         target.add_image(7)
@@ -425,6 +472,26 @@ class DeviceTests(unittest.TestCase):
                 self.assertEqual(target.records[7], old_record)
                 self.assertEqual(target.current, 7)
                 self.assertEqual(self.usb.export_image(target, 7), old_image)
+
+    def test_failed_replacement_restores_previous_slot_note(self):
+        for before, after in ((b'NXNFbefore', b'NXNFafter'), (None, b'NXNFcreated'),
+                              (b'NXNFdeleted', None)):
+            with self.subTest(before=before, after=after):
+                target = MemoryProbe()
+                target.add_image(7)
+                target.saved = target.current = 7
+                path = DOWNLOAD + 'note/007.bin'
+                if before is not None:
+                    target.files[path] = before
+                image = replace(self.usb.export_image(self.source, 7), note=after)
+                def reject_quota(*_):
+                    self.assertEqual(target.files.get(path), after)
+                    raise RuntimeError('quota rejected')
+                target.set_burn_quota = reject_quota
+                with self.assertRaisesRegex(RuntimeError, 'quota rejected'):
+                    self.usb.install_image(target, 7, image)
+                self.assertEqual(target.files.get(path), before)
+                self.assertEqual(target.current, 7)
 
     def test_lost_commit_reply_keeps_committed_assets(self):
         image = self.usb.export_image(self.source, 7)

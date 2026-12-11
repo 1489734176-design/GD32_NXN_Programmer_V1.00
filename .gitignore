@@ -38,12 +38,19 @@ NX-Bootloader.bin
 /Bootloader/Bootloader/DAPlink/MDK-ARM/DAPlink.bin
 /Bootloader/Bootloader/DAPlink/MDK-ARM/DAPlink.template.bin
 /Bootloader/Bootloader/DAPlink/MDK-ARM/.DAPlink.bin.*
+/Bootloader/Bootloader/DAPlink/MDK-ARM/DAPlink-USBDISK*.bin
+/Bootloader/Bootloader/DAPlink/MDK-ARM/.DAPlink-USBDISK.bin.*
+/Bootloader/Bootloader/DAPlink/MDK-ARM/GD32F10X_OBJ_USBDISK/
+/Bootloader/Bootloader/DAPlink/MDK-ARM/GD32F10X_EVAL_USBDISK/
 _nx_release_seal.py
 /output/nx-push-encrypted-image-release/
 /output/nx-unbound-image-release/
 /output/nx-usb-upgrade-release/
 /output/nx-raw-usb-dev-release/
 /output/nx-firmware-upgrade-*/
+# Local authorized publisher EXE and station-only paired bootloaders (not customer files).
+/output/nx-writer-sealed-storage-*/
+/工位私有/
 
 # ===== 资料目录下的 Keil 编译中间产物 =====
 资料/**/Objects/

@@ -13,8 +13,11 @@ def find_key_source(output):
     configured = os.environ.get("NX_PUBLISHER_BOOTLOADER")
     if configured:
         return Path(configured).expanduser()
-    if output.is_file() and output.stat().st_size == BOOT_REGION_SIZE:
-        return output
+    # Both Keil targets use the factory target's existing pair. Never seed a
+    # new build from a stale DAPlink-USBDISK.bin (it may belong to another fleet).
+    factory = output.with_name("DAPlink.bin") if output.name.lower() == "daplink-usbdisk.bin" else output
+    if factory.is_file() and factory.stat().st_size == BOOT_REGION_SIZE:
+        return factory
     local = output.with_name("NX-Bootloader.bin")
     if local.is_file():
         return local

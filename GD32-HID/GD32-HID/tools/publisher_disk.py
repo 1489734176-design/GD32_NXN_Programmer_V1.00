@@ -9,7 +9,7 @@ from uuid import UUID
 
 from firmware_upgrade import (BOOT_PID, BOOT_VID, _windows_descriptor, _windows_volume,
                               programmer_volumes)
-from probe_device import STATUS_BUSY, STATUS_OK
+from probe_device import STATUS_BUSY, STATUS_ERR, STATUS_OK
 from publisher_secret import load_sealing_key
 
 
@@ -31,6 +31,8 @@ def _request(device, cmd, size):
     reply = device._send_cmd(cmd)
     if reply == bytes([STATUS_BUSY]):
         raise DiskError("烧录器正忙，请回到主界面并结束传输后重试。")
+    if reply == bytes([STATUS_ERR, 1]):
+        raise DiskError("出厂版 Bootloader 不提供U盘。")
     if len(reply) != 1 + size or reply[0] != STATUS_OK:
         if cmd == CHALLENGE:
             raise DiskError("烧录器未返回有效的U盘认证挑战，请检查固件版本并回到主界面。")

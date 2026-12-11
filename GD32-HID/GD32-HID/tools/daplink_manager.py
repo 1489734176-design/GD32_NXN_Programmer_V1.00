@@ -13,9 +13,8 @@ Requires: PyQt5, pyusb, libusb-package
 
 import sys
 import os
-import tempfile
-from hashlib import sha256
 from pathlib import Path
+from uuid import uuid4
 
 from desktop_qt import _fix_qt_plugin_path
 _fix_qt_plugin_path()
@@ -37,22 +36,8 @@ from PyQt5.QtGui import QIcon, QFont, QPixmap, QPainter, QColor
 from opt_config import OptConfig, CHIP_DISPLAY_NAMES, decode_opt_bin, encode_opt_bin, opt_bin_size
 from local_program import LoadedProgram
 import publisher_disk
-from image_tool import (
-    CMD_IMAGE_INFO, CMD_IMAGE_COMMIT, CMD_IMAGE_ABORT, CMD_QUOTA_PEEK,
-    CMD_GET_FREE, CMD_IMAGE_GET_RECORD, IMAGE_TIMEOUT, IMAGE_RECORD_SIZE,
-    IMAGE_SLOTS, IMAGE_FW_MAX, IMAGE_ID_NONE, IMAGE_CAP_DISPLAY_NAME, ImageCommitError, ImageTarget,
-    display_program_name, unique_firmware_name, opt_name_for, sum32,
-)
-
-from probe_device import (
-    DAPLinkDevice,
-    VID, PID, CUSTOMBULK_INTERFACE, EP_OUT, EP_IN,
-    PACKET_SIZE, MAX_DATA, TIMEOUT, BURN_QUOTA_MAX, PREPARE_TIMEOUT,
-    CMD_LIST_DIR, CMD_OPEN_WRITE, CMD_WRITE_DATA, CMD_CLOSE_FILE, CMD_OPEN_READ,
-    CMD_READ_DATA, CMD_DELETE_FILE, CMD_MKDIR, CMD_GET_STATUS, CMD_RENAME,
-    CMD_STAGE_ALGORITHM, CMD_PREPARE_DOWNLOAD, CMD_GET_BURN_QUOTA, CMD_SET_BURN_QUOTA, STATUS_OK,
-    STATUS_ERR, STATUS_BUSY, STATUS_EOF,
-)
+from image_tool import IMAGE_SLOTS, display_program_name, sum32
+from probe_device import BURN_QUOTA_MAX, DAPLinkDevice
 
 # ─── Worker Threads ─────────────────────────────────────────────────────────────
 
@@ -106,166 +91,46 @@ def _note_for_text(text):
     return bank, ascii_fallback(text)
 
 
-class ImportWorker(QThread):
-    """上传程序与可选OPT，重新加载本次次数设置后提交离线烧录准备。"""
-    progress = pyqtSignal(str, int, int)  # step_name, current, total
+class LocalImageWorker(QThread):
+    """Seal the local snapshot in memory; only the display metadata travels in plaintext."""
+    progress = pyqtSignal(int, int)
     log = pyqtSignal(str)
     finished = pyqtSignal(bool, str)
 
-    def __init__(self, device, program_path, algorithm_name, opt_path=None, quota_setting=None, channel_b=False,
-                 image_target=None, *, program_name=None, note_data=None, display_name=None):
+    def __init__(self, device, slot, image, display_name):
         super().__init__()
-        self.image_target = image_target
-        self.note_data = note_data
         self.device = device
-        self.program_path = program_path
+        self.slot = slot
+        self.image = image
         self.display_name = display_name
-        self.program_name = program_name or os.path.basename(program_path)
-        if display_name and not display_name.isascii():
-            # Distinct Chinese basenames must not share the sanitized fallback
-            # filename (and thus the same OPT file and quota record).
-            self.program_name = self._display_alias(display_name)
-        if image_target is None and opt_path is not None:
-            self.program_name = self._ordinary_opt_program_name(self.program_name)
-        if image_target is None and display_name and len(self.program_name) > 31:
-            self.program_name = self._display_alias(display_name)
-        self.algorithm_name = algorithm_name
-        self.opt_path = opt_path
-        self.channel_b = bool(channel_b)
-        self.checksum = None  # 只保留设备确认的校验值。
-        # 主界面传入本次导入的次数快照，后台线程不读取控件；None兼容旧的独立调用。
-        self.quota_setting = tuple(quota_setting) if quota_setting is not None else None
-        self.quota_result = None  # 只保存设备确认成功的次数，供上位机显示实际已写入的值。
-        self.quota_error = ""  # 区分次数加载失败与程序上传失败，避免错误提示误导用户。
+        self.installed = None
 
-    @staticmethod
-    def _ordinary_opt_program_name(name):
-        # PREPARE stops at the first dot, while the runtime uses the last.
-        # FF_MAX_LFN=32 leaves 24 characters before "_opt.bin".
-        stem = os.path.splitext(name)[0]
-        if "." not in stem and len(stem) <= 24 and not stem.lower().endswith("_opt"):
-            return name
-        # FatFs treats case variants as the same file. Keep distinct revisions
-        # and long stems from collapsing to the same name when shortening them.
-        digest = sha256(name.lower().encode("utf-8")).hexdigest()[:10]
-        prefix = stem.replace(".", "_")[:13].strip(" _-") or "fw"
-        return f"{prefix}_{digest}.bin"
-
-    @staticmethod
-    def _display_alias(name):
-        digest = sha256(name.casefold().encode("utf-8")).hexdigest()[:16]
-        return f"fw_{digest}.bin"
-
-    def _sync_display_file(self, directory, basename, data, label):
-        """Update display metadata before STAGE_IMAGE locks writes to the BIN directory."""
-        path = directory + basename
-        if data:
-            try:
-                self.device.mkdir(directory)
-            except Exception:
-                pass
-            self.log.emit(f"正在上传{label}")
-            if self.device.push_bytes(path, data) != len(data):
-                raise RuntimeError(f"{label}上传不完整")
-        elif self.device.file_size(path) is not None:
-            self.device.rm(path)
-
-    # 后台导入固件、算法和可选OPT文件，确认准备完成后设备转入离线烧录。
     def run(self):
-        self.checksum = None  # 每次导入开始清除此前结果，失败不能沿用旧校验值。
-        self.quota_result = None
-        self.quota_error = ""
-        session_started = False
         try:
-            # Reopening is safe here, never after a file or quota write has started.
-            prog_name = self.program_name
-            if self.image_target is not None:
-                if not 0 < os.path.getsize(self.program_path) <= IMAGE_FW_MAX:
-                    raise ValueError(f"镜像固件不能为空，且不能超过 {IMAGE_FW_MAX // 1024} KB。")
-                prog_name = unique_firmware_name(self.image_target.slot, base_hint=prog_name)
-            # SUM32 binds the display metadata to the same payload verified by PREPARE.
-            expected_checksum = 0
-            with open(self.program_path, 'rb') as program_file:
-                for chunk in iter(lambda: program_file.read(65536), b''):
-                    expected_checksum = (expected_checksum + sum(chunk)) & 0xFFFFFFFF
-            name_data = b""
-            if self.display_name is not None:
-                from note_font import NAME_DIR, build_filename
-                fallback = (display_program_name(self.image_target.slot, prog_name)
-                            if self.image_target is not None else prog_name)
-                if self.display_name != fallback:
-                    name_data = build_filename(self.display_name, expected_checksum)
             self.device.ensure_connection()
-            self.device.get_burn_quota()
-            if self.display_name is not None:
-                self._sync_display_file(NAME_DIR, prog_name, name_data, "固件文件名")
-            if self.image_target is not None:
-                self._sync_display_file("0:/download/note/", f"{self.image_target.slot:03d}.bin",
-                                        self.note_data, "烧录说明")
-                self._stage()
-                session_started = True
-            try:
-                self.device.mkdir("0:/download/bin/")
-            except Exception:
-                pass
+            self.device.check_sealed_image_support()
+            if self.device.get_burn_quota()["fault"]:
+                raise RuntimeError("设备烧录次数账本异常，请先执行「清空烧录器存储」")
 
-            if self.image_target is None:
-                session_started = True
-                self._stage()
-            self.log.emit("Uploading program: " + prog_name)
-            written = self.device.push(
-                self.program_path,
-                "0:/download/bin/" + prog_name,
-                self._cb)
-            if written != os.path.getsize(self.program_path):
-                raise RuntimeError(f"Program upload incomplete: {written} bytes")
+            from publisher_seal import seal_image
+            from publisher_secret import load_sealing_key
+            from remote_image_device import install_image
+            from sealed_image import SealedImage
 
-            opt_required = self.opt_path is not None
-            if opt_required:
-                opt_name = opt_name_for(prog_name)
-                self.log.emit("Uploading OPT: " + opt_name)
-                written = self.device.push(
-                    self.opt_path,
-                    "0:/download/bin/" + opt_name,
-                    self._cb)
-                if written != os.path.getsize(self.opt_path):
-                    raise RuntimeError(f"OPT upload incomplete: {written} bytes")
-
-            self.log.emit("正在确认烧录准备")
-            self._stage()
-            if self.quota_setting is not None:
-                # 暂存算法仍锁住自动烧录；必须先成功写入次数，再发0x0C最终提交指令。
-                # 用最终上传的主BIN文件名指定次数，暂存期间设备当前选择已清空。
-                self.log.emit("正在重新加载该固件烧录次数：" + prog_name)
-                try:
-                    self.quota_result = self.device.set_burn_quota(*self.quota_setting, program_name=prog_name)
-                except Exception as exc:
-                    self.quota_error = str(exc)
-                    raise RuntimeError("烧录次数重新加载失败：" + str(exc)) from exc
-                remaining_text = f"{self.quota_result['remaining']:03d}次" if self.quota_result['enabled'] else "不限"
-                self.log.emit("该固件烧录次数已重新加载：" + remaining_text)
-            self.checksum = self.device.prepare_download(
-                prog_name, opt_required, checksum=expected_checksum,
-                channel_b=self.channel_b, image=self.image_target is not None)
-            self.log.emit(f"Checksum(SUM32): {self.checksum:08X}")  # 已由设备确认，按8位大写十六进制显示。
-            self.finished.emit(True, "Device ready for offline programming")
-        except Exception as e:
-            # 导入失败取消暂存，恢复设备待机；断线时取消失败交由设备断线清理。
-            if session_started:
-                try:
-                    self.device.stage_algorithm("")
-                except Exception:
-                    pass
-            self.finished.emit(False, str(e))
-
-    def _stage(self):
-        if self.image_target is None:
-            self.device.stage_algorithm(self.algorithm_name)
+            self.log.emit(f"正在加密镜像 {self.slot:03d}…")
+            package, summary = seal_image(self.image, load_sealing_key(), uuid4())
+            sealed = SealedImage.decode(package, summary)
+            bank = None
+            if self.display_name != display_program_name(self.slot, self.image.program_name):
+                from note_font import build_filename
+                bank = build_filename(self.display_name, sum32(self.image.program))
+            self.log.emit(f"正在写入并校验加密镜像 {self.slot:03d}…")
+            self.installed = install_image(self.device, self.slot, sealed, sealed_info=summary,
+                                           name_bank=bank, progress=self.progress.emit)
+        except Exception as exc:
+            self.finished.emit(False, str(exc) or type(exc).__name__)
         else:
-            self.device.stage_image(self.image_target, self.algorithm_name)
-
-    def _cb(self, cur, total):
-        self.progress.emit("", cur, total)
+            self.finished.emit(True, self.installed.warning or "")
 
 
 # ─── Main Window ───────────────────────────────────────────────────────────────
@@ -987,18 +852,6 @@ class DAPLinkManager(QMainWindow):
         self._build_opt_ui(values)
         self.statusBar().showMessage(f"已载入 OPT：{Path(file_path).name}")
 
-    @staticmethod
-    def _valid_name(name, require_bin=False):
-        try:
-            encoded = name.encode('ascii')
-        except UnicodeEncodeError:
-            return False
-        if not 1 <= len(encoded) <= 31:
-            return False
-        if name in ('.', '..') or any(c in name for c in '/\\:'):
-            return False
-        return not require_bin or name.lower().endswith('.bin')
-
     def _on_chip_changed(self, index):
         model = self.cmb_chip.itemData(index) or ''
         if model == self.current_model:
@@ -1210,63 +1063,39 @@ class DAPLinkManager(QMainWindow):
         loaded = self.loaded_program
         if not self._can_use_usb() or loaded is None or self.current_chip is None:
             return
-        algorithm_name = self.opt_config.get_algorithm(self.current_model)
         slot = self._selected_slot()
-        scratch = None
         try:
-            if not self._valid_name(algorithm_name, require_bin=True):
-                raise ValueError("所选芯片的算法配置无效。")
-            if not 0 < len(loaded.data) <= IMAGE_FW_MAX:
-                raise ValueError(f"镜像程序应为 1–{IMAGE_FW_MAX} 字节。")
-            note_data, record_desc = _note_for_text(self.edit_image_desc.text().strip())
-            image_target = ImageTarget(slot, self.current_model, record_desc)
-            image_target.stage_request(algorithm_name)
-            scratch = tempfile.TemporaryDirectory(prefix="nx-writer-", ignore_cleanup_errors=True)
-            # The device filename is independent of the private temporary path.
-            program_path = Path(scratch.name) / "program.bin"
-            program_path.write_bytes(loaded.data)
-            opt_path = None
-            if self.chk_opt.isChecked():
-                opt_path = Path(scratch.name) / "options.bin"
-                opt_path.write_bytes(self._build_opt_bytes())
-            worker = ImportWorker(self.device, program_path, algorithm_name, opt_path,
-                                  quota_setting=(self.chk_quota.isChecked(), self.spin_quota.value()),
-                                  channel_b=self.chk_channel_b.isChecked(), image_target=image_target,
-                                  program_name=loaded.name, note_data=note_data,
-                                  display_name=loaded.display_name or loaded.name)
+            worker = LocalImageWorker(self.device, slot, self._build_remote_image(slot),
+                                      loaded.display_name or loaded.name)
         except Exception as exc:
-            if scratch is not None:
-                scratch.cleanup()
             QMessageBox.warning(self, "无法注入程序", str(exc))
             return
 
-        def finished(ok, message):
-            scratch.cleanup()  # _worker_done 已等待本次线程退出。
-            self._import_done(ok, message)
-
         self.progress.setVisible(True)
         self.progress.setValue(0)
-        self.statusBar().showMessage("正在注入烧录器…")
+        self.statusBar().showMessage("正在检查烧录器…")
         self._set_import_state(True)
-        worker.progress.connect(lambda step, cur, total: self._transfer_progress(cur, total))
-        worker.log.connect(lambda msg: self.statusBar().showMessage(msg))
+        worker.progress.connect(self._transfer_progress)
+        worker.log.connect(self.statusBar().showMessage)
         try:
-            self._start_worker(worker, finished)
+            self._start_worker(worker, self._import_done)
         except Exception as exc:
-            finished(False, str(exc))
+            self._import_done(False, str(exc))
 
     def _build_opt_bytes(self):
         return encode_opt_bin(self.current_chip, self._current_opt_values())
 
     def _import_done(self, ok, msg):
         self.progress.setVisible(False)
-        quota_result = getattr(self.worker, 'quota_result', None)
         if ok:
-            ready = f"镜像 {self.worker.image_target.slot:03d} 已写入并设为当前镜像。"
-            self.statusBar().showMessage(ready + ("烧录次数已重新加载。" if quota_result is not None else ""))
-            QMessageBox.information(self, "注入完成", ready + "\n"
-                                    "自动模式检测到芯片后开始烧录；手动模式按中键开始。\n"
-                                    "本次烧录次数设置已写入烧录器。")
+            ready = f"加密镜像 {self.worker.slot:03d} 已写入并设为当前镜像。"
+            self.statusBar().showMessage(ready + msg)
+            if msg:
+                QMessageBox.warning(self, "注入完成，清理未完成", ready + "\n" + msg)
+            else:
+                QMessageBox.information(self, "注入完成", ready + "\n"
+                                        "自动模式检测到芯片后开始烧录；手动模式按中键开始。\n"
+                                        "本次烧录次数设置已写入烧录器。")
         else:
             self.statusBar().showMessage(f"注入失败: {msg}")
             QMessageBox.warning(self, "注入失败", msg)

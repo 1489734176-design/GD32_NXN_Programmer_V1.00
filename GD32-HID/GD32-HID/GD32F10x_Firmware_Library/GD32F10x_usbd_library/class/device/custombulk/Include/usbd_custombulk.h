@@ -26,7 +26,7 @@
 #define CMD_GET_STATUS              0x09U
 #define CMD_RENAME                  0x0AU
 #define CMD_STAGE_ALGORITHM         0x0BU
-#define CMD_PREPARE_DOWNLOAD        0x0CU
+/* 0x0C PREPARE_DOWNLOAD and 0x16 STAGE_IMAGE (plaintext imports) are retired. */
 #define CMD_GET_BURN_QUOTA          0x0DU
 #define CMD_SET_BURN_QUOTA          0x0EU
 #define CMD_IMAGE_INFO            0x0FU
@@ -36,7 +36,6 @@
 #define CMD_QUOTA_PEEK            0x13U
 #define CMD_GET_FREE              0x14U
 #define CMD_IMAGE_GET_RECORD      0x15U
-#define CMD_STAGE_IMAGE           0x16U
 #define CMD_SEALED_IMAGE_READY    0x1AU
 /* Programmer firmware upgrade (sealed DAPlink.nxu installed by the Bootloader). */
 #define CMD_FW_UPDATE_STATE       0x1BU
@@ -44,6 +43,9 @@
 #define CMD_FW_UPDATE_COMMIT      0x1DU
 #define CMD_DISK_CHALLENGE        0x1EU
 #define CMD_DISK_OPEN             0x1FU
+/* Authenticated storage wipe (full NX Writer only). */
+#define CMD_WIPE_CHALLENGE        0x20U
+#define CMD_WIPE_EXECUTE          0x21U
 
 /* Response status codes */
 #define STATUS_OK                   0x00U
@@ -79,24 +81,15 @@ uint32_t custombulk_event_count(void);
 void custombulk_recover_session(usb_dev *udev);
 void custombulk_service_stale(usb_dev *udev, uint32_t idle_ms);
 
-/* Process deferred prepare requests from the application task. */
-/* 在主任务中完成文件检查和导入确认，避免USB中断中执行耗时文件操作。 */
-void custombulk_prepare_service(usb_dev *udev);
 /* 在主任务中保存/读取次数，返回版本、开关、异常标志和剩余值；避免USB中断中擦写Flash。 */
 void custombulk_quota_service(usb_dev *udev);
-/* 消费已确认的上位机导入请求，向界面提供算法名、固件名和OPT开关。 */
-uint8_t custombulk_take_prepare_complete(uint8_t *algorithm_name,
-                                         uint8_t *program_name,
-                                         uint8_t *opt_required,
-                                         uint8_t *channel_b, uint8_t *image_id);
-
-/* 成功准备的主固件SUM32，保持到下一成功prepare、reset或取消；值0也合法。 */
-uint32_t custombulk_prepared_checksum(void);
 /* 主任务消费文件变更标记使LCD旧值失效；只读和mkdir不产生标记。 */
 uint8_t custombulk_take_files_changed(void);
 /* 1 after FW_UPDATE_COMMIT accepted a package: the main task must restart into the Bootloader. */
 uint8_t custombulk_reboot_requested(void);
 uint8_t custombulk_disk_requested(void);
+/* 1 after an authorized WIPE_EXECUTE: the main task erases storage, then resets. */
+uint8_t custombulk_wipe_requested(void);
 uint8_t custombulk_fw_update_busy(void);
 /* 1 once the COMMIT reply has been read by the host. */
 uint8_t custombulk_fw_update_reboot_ready(void);

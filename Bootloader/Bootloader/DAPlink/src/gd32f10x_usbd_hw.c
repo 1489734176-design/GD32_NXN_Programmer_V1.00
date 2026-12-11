@@ -33,6 +33,7 @@ OF SUCH DAMAGE.
 */
 
 #include "usbd_hw.h"
+#include "run.h"
 
 /*!
     \brief      configure the different system clocks
@@ -45,8 +46,10 @@ static uint32_t fac_ms=0;
 
 void rcu_config (void)
 {
+#if NX_USB_DISK
     rcu_usb_clock_config(RCU_CKUSB_CKPLL_DIV2);
     rcu_periph_clock_enable(RCU_USBD);
+#endif
 		rcu_apb1_clock_config(RCU_APB1_CKAHB_DIV2);
 		rcu_apb2_clock_config(RCU_APB2_CKAHB_DIV1);
 		rcu_periph_clock_enable(RCU_GPIOB);

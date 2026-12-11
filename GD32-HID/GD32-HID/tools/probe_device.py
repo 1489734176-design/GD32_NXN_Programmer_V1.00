@@ -13,8 +13,7 @@ import libusb_package
 from image_tool import (
     CMD_IMAGE_INFO, CMD_IMAGE_COMMIT, CMD_IMAGE_ABORT, CMD_QUOTA_PEEK,
     CMD_GET_FREE, CMD_IMAGE_GET_RECORD, CMD_SEALED_IMAGE_READY, IMAGE_TIMEOUT, IMAGE_RECORD_SIZE,
-    IMAGE_SLOTS, IMAGE_FW_MAX, IMAGE_ID_NONE, IMAGE_CAP_DISPLAY_NAME, ImageCommitError, ImageTarget,
-    unique_firmware_name, opt_name_for,
+    IMAGE_SLOTS, IMAGE_ID_NONE, IMAGE_CAP_DISPLAY_NAME, ImageCommitError,
 )
 
 # ─── USB Protocol Constants ────────────────────────────────────────────────────
@@ -28,7 +27,6 @@ PACKET_SIZE = 64
 MAX_DATA = 56
 TIMEOUT = 5000
 BURN_QUOTA_MAX = 100000  # 次数输入、设备响应和控件共用同一上限。
-PREPARE_TIMEOUT = 30000  # 设备需要回读主BIN计算SUM32，大文件准备响应允许等待30秒。
 
 CMD_LIST_DIR    = 0x01
 CMD_OPEN_WRITE  = 0x02
@@ -41,7 +39,6 @@ CMD_MKDIR       = 0x08
 CMD_GET_STATUS  = 0x09
 CMD_RENAME      = 0x0A
 CMD_STAGE_ALGORITHM = 0x0B
-CMD_PREPARE_DOWNLOAD = 0x0C
 CMD_GET_BURN_QUOTA = 0x0D
 CMD_SET_BURN_QUOTA = 0x0E
 
@@ -188,9 +185,7 @@ class DAPLinkDevice:
         with self._command_lock:
             if not self.is_connected():
                 raise ConnectionError("设备未连接")
-            if cmd_data and cmd_data[0] == CMD_PREPARE_DOWNLOAD:
-                response_timeout = PREPARE_TIMEOUT
-            elif cmd_data and cmd_data[0] in (CMD_IMAGE_COMMIT, CMD_IMAGE_ABORT):
+            if cmd_data and cmd_data[0] in (CMD_IMAGE_COMMIT, CMD_IMAGE_ABORT):
                 response_timeout = IMAGE_TIMEOUT
             else:
                 response_timeout = timeout
@@ -246,7 +241,7 @@ class DAPLinkDevice:
             raise RuntimeError(f"Incomplete write: {sent}/{file_size} bytes")
         return sent
 
-    def push_bytes(self, remote_path, data: bytes) -> int:
+    def push_bytes(self, remote_path, data: bytes, callback=None) -> int:
         """Write a buffer and return its byte count only after CLOSE is confirmed."""
         payload = memoryview(data).cast('B')
         request = (bytes([CMD_OPEN_WRITE]) + struct.pack('<I', len(payload)) +
@@ -262,6 +257,8 @@ class DAPLinkDevice:
                     chunk = payload[offset:offset + MAX_DATA]
                     if self._send_cmd(bytes([CMD_WRITE_DATA]) + chunk) != bytes([STATUS_OK]):
                         raise RuntimeError(f"Write error at {offset}")
+                    if callback:
+                        callback(offset + len(chunk), len(payload))
         return len(payload)
 
     @contextmanager
@@ -306,45 +303,6 @@ class DAPLinkDevice:
         resp = self._send_cmd(bytes([CMD_STAGE_ALGORITHM]) + algorithm_name.encode('ascii'))
         if not resp or resp[0] != STATUS_OK:
             raise RuntimeError("烧录器未接受当前芯片配置，请检查设备状态。")
-
-    def stage_image(self, target, algorithm_name):
-        resp = self._send_cmd(target.stage_request(algorithm_name))
-        if resp == bytes([STATUS_BUSY]):
-            raise RuntimeError("设备正忙，暂不能导入镜像。")
-        if resp != bytes([STATUS_OK]):
-            raise RuntimeError("设备未接受指定镜像号。请确认烧录器固件已更新。")
-
-    def prepare_download(self, program_name, opt_required, checksum=None, channel_b=False, image=False):
-        if not program_name or len(program_name.encode('ascii')) > 31:
-            raise ValueError("Program filename must be 1-31 ASCII characters")
-        flags = 1 if opt_required else 0
-        if channel_b:
-            flags |= 4
-        if image:
-            flags |= 8  # 必须提交之前暂存的单槽镜像，不能退化为普通导入。
-        checksum_data = b''
-        if checksum is not None:
-            # 校验值0也是有效值，不能用真假判断；只接受无符号32位整数。
-            if type(checksum) is not int or not 0 <= checksum <= 0xFFFFFFFF:
-                raise ValueError("Checksum(SUM32) 必须为 0–FFFFFFFF 的整数。")
-            flags |= 2
-            checksum_data = struct.pack('<I', checksum)
-        resp = self._send_cmd(bytes([CMD_PREPARE_DOWNLOAD, flags]) + checksum_data + program_name.encode('ascii'))
-        if not resp:
-            raise RuntimeError("设备准备响应为空，无法确认 Checksum(SUM32)。")
-        if resp[0] == STATUS_BUSY:
-            raise RuntimeError("设备正在传输或烧录，请完成后再导入。")
-        if resp[0] != STATUS_OK:
-            raise RuntimeError("设备拒绝导入准备，请检查程序、算法、OPT文件和 Checksum(SUM32)。")
-        # 旧调用允许旧固件仅返回OK；请求校验时必须收到完整5字节及匹配的值。
-        if len(resp) == 1 and checksum is None:
-            return None
-        if len(resp) != 5:
-            raise RuntimeError("设备未返回完整 Checksum(SUM32)，请更新固件后重试。")
-        actual_checksum = struct.unpack('<I', resp[1:5])[0]
-        if checksum is not None and actual_checksum != checksum:
-            raise RuntimeError(f"Checksum(SUM32) 不一致：上位机 {checksum:08X}，设备 {actual_checksum:08X}。")
-        return actual_checksum
 
     @staticmethod
     # 验证设备次数响应的状态、版本、长度与范围，返回启用/异常/剩余次数字段。

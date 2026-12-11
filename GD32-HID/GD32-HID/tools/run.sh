@@ -16,4 +16,4 @@ fi
 export QT_PLUGIN_PATH="$(pwd)/.venv/Lib/site-packages/PyQt5/Qt5/plugins"
 export QT_QPA_PLATFORM_PLUGIN_PATH="$(pwd)/.venv/Lib/site-packages/PyQt5/Qt5/plugins/platforms"
 
-.venv/Scripts/python.exe daplink_manager.py
+.venv/Scripts/python.exe full_writer.py

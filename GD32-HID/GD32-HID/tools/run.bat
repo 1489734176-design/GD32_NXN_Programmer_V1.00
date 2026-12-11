@@ -20,4 +20,4 @@ REM 显式指定 Unicode 真实路径来规避。
 set "QT_PLUGIN_PATH=%~dp0.venv\Lib\site-packages\PyQt5\Qt5\plugins"
 set "QT_QPA_PLATFORM_PLUGIN_PATH=%~dp0.venv\Lib\site-packages\PyQt5\Qt5\plugins\platforms"
 
-".venv\Scripts\pythonw.exe" daplink_manager.py
+".venv\Scripts\pythonw.exe" full_writer.py

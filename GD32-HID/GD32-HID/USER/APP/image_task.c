@@ -89,7 +89,7 @@ static uint8_t bank_valid(uint32_t addr, image_bank_header_t *h, uint32_t *crc_o
 
 static uint8_t record_usable(const image_record_t *r)
 {
-    if(!(r->flags & IMAGE_REC_FLAG_VALID)) return 0;
+    if(!(r->flags & IMAGE_REC_FLAG_VALID) || !(r->flags & IMAGE_REC_FLAG_SEALED)) return 0;
     if(!r->algo[0] || !r->bin[0]) return 0;
     if(!memchr(r->algo, 0, sizeof(r->algo))) return 0;
     if(!memchr(r->bin, 0, sizeof(r->bin))) return 0;
@@ -308,29 +308,6 @@ uint8_t image_store_upsert(const image_record_t *rec)
     return write_selection(rec->id, rec);
 }
 
-uint8_t image_store_migrate_from_selection(const program_selection_t *sel)
-{
-    image_record_t rec;
-    if(g_valid) return 1;
-    if(!sel || !sel->algorithm_name[0] || !sel->program_name[0]) return 0;
-    memset(&rec, 0, sizeof(rec));
-    rec.id = 0U;
-    rec.flags = IMAGE_REC_FLAG_VALID;
-    if(sel->opt_enabled) rec.flags |= IMAGE_REC_FLAG_OPT;
-    if(sel->checksum_valid)
-    {
-        rec.flags |= IMAGE_REC_FLAG_SUM;
-        rec.checksum = sel->checksum;
-    }
-    memcpy(rec.algo, sel->algorithm_name, sizeof(rec.algo));
-    memcpy(rec.bin, sel->program_name, sizeof(rec.bin));
-    rec.algo[sizeof(rec.algo) - 1U] = 0;
-    rec.bin[sizeof(rec.bin) - 1U] = 0;
-    memcpy(rec.desc, "IMAGE 000", 9U);
-
-    return image_store_upsert(&rec);
-}
-
 uint8_t image_store_set_current(uint8_t id)
 {
     image_record_t rec;
@@ -398,12 +375,11 @@ uint8_t image_store_commit_from_file(FIL *fil, uint32_t expected_seq,
         if(f_lseek(fil, off) != FR_OK ||
            f_read(fil, &rec, sizeof(rec), &br) != FR_OK || br != sizeof(rec))
         { if(detail) *detail = 2; return 0; }
-        if(rec.flags & IMAGE_REC_FLAG_SEALED)
-        {
-            result = rec.id == hdr.current ? image_validate_record(&rec, NULL) : IMG_ERR_FMT;
-            if(result != IMG_OK)
-            { if(detail) *detail = 7U; return 0; }
-        }
+        /* Only a sealed record can become current; plaintext imports are retired. */
+        result = (rec.flags & IMAGE_REC_FLAG_SEALED) && rec.id == hdr.current ?
+                 image_validate_record(&rec, NULL) : IMG_ERR_FMT;
+        if(result != IMG_OK)
+        { if(detail) *detail = 7U; return 0; }
     }
 
     target = (g_valid && g_active_addr == IMAGE_BANK_A_ADDR) ? IMAGE_BANK_B_ADDR : IMAGE_BANK_A_ADDR;

@@ -209,6 +209,21 @@ storage_error:
     return BURN_QUOTA_STORAGE;
 }
 
+/* Storage wipe: discard every internal record and start a valid, empty ledger
+ * (no selected name, empty catalog). The filesystem must already be mounted. */
+uint8_t burn_quota_format(void)
+{
+    static const uint8_t empty[BURN_QUOTA_NAME_SIZE];
+    burn_quota_catalog_t catalog;
+    burn_quota_stats_t stats;
+    if(quota_reserved) return BURN_QUOTA_BUSY;
+    if(!erase_page(0) || !erase_page(1)) { quota_fault = 1; return BURN_QUOTA_STORAGE; }
+    burn_quota_init();
+    memset(&catalog, 0, sizeof(catalog));
+    memset(&stats, 0, sizeof(stats));
+    return append(empty, 0, 0, &catalog, &stats, 1);
+}
+
 uint8_t burn_quota_migrate_legacy(const uint8_t *name)
 {
     uint8_t normalized[BURN_QUOTA_NAME_SIZE];

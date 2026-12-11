@@ -292,6 +292,32 @@ void GD25QXX_Erase_Sector(uint32_t Dst_Addr)
     GD25QXX_Wait_Busy();   				    //等待擦除完成
 }  
 
+/* 擦除一个64KB块；等待期间让出CPU，供清空存储逐块显示进度。
+ * addr       - 块起始字节地址，须64KB对齐
+ * timeout_ms - 等待擦除完成的最长时间
+ * 返回       - 1=完成，0=忙超时 */
+uint8_t GD25QXX_Erase_Block64(uint32_t addr, uint32_t timeout_ms)
+{
+    TickType_t start;
+    if(addr & 0xFFFFU) return 0U;
+    if(!GD25QXX_Wait_Busy()) return 0U;
+    GD25QXX_Write_Enable();
+    GD25QXX_CS_LOW;
+    SPI_ReadWriteByte(GD25X_BlockErase);
+    if(gd25qxx.gd25qxx_type == GD25Q256) SPI_ReadWriteByte((uint8_t)(addr >> 24));
+    SPI_ReadWriteByte((uint8_t)(addr >> 16));
+    SPI_ReadWriteByte((uint8_t)(addr >> 8));
+    SPI_ReadWriteByte((uint8_t)addr);
+    GD25QXX_CS_HIGH;
+    start = xTaskGetTickCount();
+    while(GD25QXX_ReadSR(1) & 0x01U)
+    {
+        if((TickType_t)(xTaskGetTickCount() - start) >= pdMS_TO_TICKS(timeout_ms)) return 0U;
+        vTaskDelay(1);
+    }
+    return 1U;
+}
+
 /* 轮询状态寄存器1的BUSY位，直到芯片空闲；带超时，避免SPI/Flash异常时主任务永久卡死。
  * 返回 - 1=空闲，0=超时 */
 uint8_t GD25QXX_Wait_Busy(void)

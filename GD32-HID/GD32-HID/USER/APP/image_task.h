@@ -94,8 +94,6 @@ uint8_t image_store_read_record(uint8_t id, image_record_t *out);
 /* 按算法/固件/OPT/SUM 匹配唯一记录；多义时优先当前镜像。返回 1 表示唯一匹配。 */
 uint8_t image_store_find_match(const uint8_t *algo, const uint8_t *bin, uint8_t opt,
                                uint32_t checksum, uint8_t checksum_valid, uint8_t *id_out);
-/* 首次升级迁移：无有效表时把当前选择写成镜像 000。返回 1 表示迁移/已有表成功。 */
-uint8_t image_store_migrate_from_selection(const program_selection_t *sel);
 /* 设备端切换当前镜像：把活动 bank 复制到另一份并更新 current/seq。返回 1 成功。 */
 uint8_t image_store_set_current(uint8_t id);
 

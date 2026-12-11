@@ -1,6 +1,6 @@
-"""Exercise the production bootloader main() from a supplied Keil AXF, without building it.
+"""Exercise the bootloader main() from a supplied Keil AXF, without accessing hardware.
 
-Usage: python -B test_private_boot.py path/to/Bootloader.axf  (requires unicorn)
+Usage: python -B test_private_boot.py FACTORY.axf  (or --debug-disk DEBUG.axf; requires unicorn)
 """
 import argparse
 from pathlib import Path
@@ -19,7 +19,8 @@ BLANK, VALID = (0xFFFFFFFF, 0xFFFFFFFF), (0x2000C000, APP + 0x101)
 
 
 class Boot:
-    def __init__(self, image):
+    def __init__(self, image, debug_disk):
+        self.debug_disk = debug_disk
         self.device = f = Firmware(image)
         self.uc = uc = f.uc
         for page in (0x40006000, 0x40007000, 0x40010000, 0x40011000, 0x40021000):
@@ -29,10 +30,12 @@ class Boot:
         assert uc.reg_read(f.regs.UC_ARM_REG_PC) == (f.symbols["main"] & ~1)
         self.start_regs = uc.context_save()
         self.start_ram = bytes(uc.mem_read(0x20000000, 0xC000))
-        for name in ("rcu_config", "nvic_config", "pwr_init", "GD25QXX_Init", "OLED_Init",
-                     "led_init", "key_init", "OLED_Refresh", "OLED_Clear", "OLED_ShowString",
-                     "delay_ms", "rcu_all_reset_flag_clear", "f_mount", "f_stat", "sealed_update_apply",
-                     "sealed_update_finish", "usbd_core_reset", "serial_string_get", "usbd_dp_pullup", "iap_load_app"):
+        stubs = ("rcu_config", "pwr_init", "GD25QXX_Init", "OLED_Init", "led_init", "key_init",
+                 "OLED_Refresh", "OLED_Clear", "OLED_ShowString", "delay_ms", "rcu_all_reset_flag_clear",
+                 "f_mount", "f_stat", "sealed_update_apply", "sealed_update_finish", "iap_load_app")
+        if debug_disk:
+            stubs += ("nvic_config", "usbd_core_reset", "serial_string_get", "usbd_dp_pullup")
+        for name in stubs:
             address = f.symbols[name] & ~1
             uc.hook_add(UC_HOOK_CODE, self.stub, name, begin=address, end=address)
         uc.hook_add(UC_HOOK_MEM_WRITE, self.reset, begin=0xE000ED0C, end=0xE000ED0F)
@@ -82,7 +85,8 @@ class Boot:
         uc.mem_write(0x40010808, struct.pack("<I", 2))  # SW2 held throughout, SW3 released
         uc.context_restore(self.start_regs)
         uc.mem_write(0x20000000, self.start_ram)
-        uc.mem_write(f.symbols["usbd_msc_eject_requested"], bytes([eject]))
+        if self.debug_disk:
+            uc.mem_write(f.symbols["usbd_msc_eject_requested"], bytes([eject]))
         uc.emu_start(f.symbols["main"] | 1, f.STOP, count=100_000)
         assert self.outcome == expected, (cause, token, expected, self.trace, self.text)
         assert all(uc.mem_read(a, 2) == bytes(2) for a in (DATA8, DATA9))
@@ -92,33 +96,46 @@ class Boot:
             assert (b"UPDATE INCOMPLETE" if pending else b"NO VALID APP") in self.text
 
 
-def check(axf):
+def check(axf, debug_disk=False):
     image = read_axf(axf)
     flash = b"".join(blob for addr, blob in image[0] if 0x08000000 <= addr < APP)
-    assert b"NXBL-PRIVATE-MSC1\0" in flash, "not a private-MSC production bootloader"
-    assert b"0:/update/DAPlink.bin\0" not in flash, "raw updater in production bootloader"
-    b = Boot(image)
+    assert (b"NXBL-PRIVATE-MSC1\0" in flash) == debug_disk, "unexpected disk capability"
+    assert b"NXBL-SEALED-UPD1\0" in flash
+    assert b"0:/update/DAPlink.bin\0" not in flash and b"NXBL-USB-UPD1\0" not in flash
+    for symbol in ("usbd_init", "usbd_isr", "msc_class", "msc_desc", "usbd_msc_eject_requested"):
+        assert (symbol in image[1]) == debug_disk, (symbol, debug_disk)
+    b = Boot(image, debug_disk)
     for cause in (0, PIN, POWER, FWDGT, WWDGT, LOW, SOFT | PIN, SOFT | POWER, SOFT | FWDGT):
         b.boot(cause, "app", token=TOKEN)
         b.boot(SOFT, "app")  # retained words from a rejected request must not work
     for token in ((0, 0), (TOKEN[0], 0), (0, TOKEN[1]), TOKEN[::-1]):
         b.boot(SOFT, "app", token=token)
-    b.boot(SOFT, "disk", token=TOKEN)
-    assert "f_mount" not in b.trace
+    b.boot(SOFT, "disk" if debug_disk else "app", token=TOKEN)
+    assert ("f_mount" not in b.trace) == debug_disk
     b.boot(SOFT, "app")
     for vector in (BLANK, (0x2000BFFF, APP + 1), (VALID[0], APP), (VALID[0], 0x0803D001)):
         b.boot(SOFT, "stopped", token=TOKEN, vectors=vector)
     b.boot(SOFT, "stopped", token=TOKEN, pending=True)
     b.boot(POWER, "app", vectors=BLANK, pending=True, staged=True)
     assert "sealed_update_finish" in b.trace
-    b.boot(SOFT, "reset", token=TOKEN, eject=True)
-    assert b.trace.index("connect") < b.trace.index("disconnect", b.trace.index("connect") + 1)
+    if debug_disk:
+        b.boot(SOFT, "reset", token=TOKEN, eject=True)
+        assert b.trace.index("connect") < b.trace.index("disconnect", b.trace.index("connect") + 1)
     b.boot(SOFT, "app", staged=True)
     assert "sealed_update_finish" in b.trace
+    # Exercise the linked sealed-updater gate on both targets using an unpaired
+    # AXF, not a factory key. No option status can turn a missing pair valid.
+    f = b.device
+    f.uc.mem_map(0x40022000, 0x1000)
+    for options, error in ((0, 6), (1, 7), (2, 8), (3, 7)):  # RDP off, OBERR, no key, OBERR
+        f.uc.mem_write(0x4002201C, struct.pack('<I', options))
+        assert f.call_symbol('read_fleet_key', f.SNAPSHOT) == error
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("axf", type=Path)
-    check(parser.parse_args().axf)
-    print("Private boot entry, sealed retry and eject policy passed")
+    parser.add_argument("--debug-disk", action="store_true", help="expect the authenticated debug disk")
+    args = parser.parse_args()
+    check(args.axf, args.debug_disk)
+    print("Boot entry, sealed retry and disk policy passed:", "debug" if args.debug_disk else "factory")

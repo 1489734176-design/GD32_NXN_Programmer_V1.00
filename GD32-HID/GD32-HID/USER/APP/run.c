@@ -7,6 +7,7 @@
 #include "DAP_config.h"
 #include "usbd_custombulk.h"
 #include "maintenance_handoff.h"
+#include "maintenance_auth.h"
 #include "burn_quota.h"
 #include "burn_time.h"
 #include "selection_store.h"
@@ -67,10 +68,8 @@ EventGroupHandle_t  EventGroupHandle;
 extern void DAP_Thread (void *argument);
 #endif
 extern void DAP_Setup(void);
-/* 离线选择页：芯片型号只读，手动选择固件或开始烧录；长按右键切换自动与手动。 */
+/* 离线选择页：芯片型号只读，手动选择镜像或开始烧录；长按右键切换自动与手动。 */
 void mode2(void);
-/* 手动固件列表：左右上下移动，中键确认，长中取消。 */
-void mode3(void);
 /* 统一烧录流程：先检查额度并开启RAM会话，完整成功才扣一次；失败或中断不扣。 */
 void mode4(void);
 /* 显示USB连接CON/DIS、电池图标和电量；按用户要求连接状态保留英文缩写。 */
@@ -137,11 +136,7 @@ static uint8_t g_selection_save_failed;
 static uint8_t g_ui_ready, g_ui_percent, g_ui_state;
 #define FILE_LIST_ROWS 12U
 static char g_file_list[FILE_LIST_ROWS][32];
-static uint32_t g_file_count, g_file_index, g_file_first;
-static uint8_t g_file_list_ready, g_file_visible;
-static const char *g_file_error;
-static const char *g_file_footer_drawn;
-/* 镜像页使用独立索引/分页状态，行文本复用g_file_list（mode3/mode5互斥）。 */
+/* 镜像页的索引/分页状态；当前页的行文本缓存在g_file_list。 */
 static uint8_t g_image_list_ready, g_image_index, g_image_first, g_image_visible;
 static const char *g_image_footer_drawn;
 static char g_image_error[20];
@@ -149,7 +144,6 @@ static void draw_main(void);
 static void show_counts(void);
 static void reset_feedback(void);
 static void finish_burn_ui(void);
-static uint8_t select_firmware(const char *name);
 static void fs_lock(void);
 static void fs_unlock(void);
 
@@ -175,7 +169,7 @@ static uint8_t save_program_selection(void)
 {
     program_selection_t selection;
     /* 次数请求可临时查看别的固件，进入界面/烧录前必须重新绑定实际选择。
-     * 在主任务且USB空闲时进行账本I/O，不放入prepare的关中断区。 */
+     * 在主任务且USB空闲时进行账本I/O，不放入关中断区。 */
     if(custombulk_is_busy() || g_programming_active) return 0;
     if(burn_quota_select(app_data.bin_name) != BURN_QUOTA_OK) return 0;
     if(!g_selection_dirty) return !g_selection_save_failed;
@@ -213,96 +207,17 @@ uint8_t app_selection_invalidate(void)
     return 1;
 }
 
-/* 上电恢复选择并核对文件。复用已有工作缓冲区，校验不限于首个4KB。 */
-/* Reject an encrypted program selected through the ordinary BIN path. */
-static FRESULT open_raw_program(FIL *file, const char *path)
-{
-    char header[4];
-    UINT got;
-    FRESULT result = f_open(file, path, FA_READ);
-    if(result != FR_OK) return result;
-    result = f_read(file, header, sizeof(header), &got);
-    if(result == FR_OK && got == sizeof(header) &&
-       (!memcmp(header, SEALED_MAGIC, sizeof(header)) ||
-        !memcmp(header, SEALED_LEGACY_V1_MAGIC, sizeof(header)) ||
-        !memcmp(header, SEALED_LEGACY_V2_MAGIC, sizeof(header)) ||
-        !memcmp(header, SEALED_LEGACY_V3_MAGIC, sizeof(header))))
-        result = FR_DENIED;
-    if(result == FR_OK) result = f_lseek(file, 0);
-    if(result != FR_OK) f_close(file);
-    return result;
-}
-
+/* 上电只恢复加密镜像：start_page 从镜像表 current 取记录并经认证读取校验。
+ * 旧版保存的明文选择不再恢复；标记待保存，用空选择覆盖它。 */
 static void restore_program_selection(void)
 {
     program_selection_t selection;
-    const image_record_t *current;
-    char path[64];
-    uint32_t size, done, request, read_count, checksum;
-    uint8_t ret;
-    uint16_t base_len;
-    const char *dot;
     if(!selection_store_load(&selection))
     {
         g_selection_save_failed = selection_store_fault();
         return;
     }
-    /* Let start_page apply a sealed bank record using the authenticated reader. */
-    current = image_store_current_record();
-    if(current && (current->flags & IMAGE_REC_FLAG_SEALED) &&
-       !strcmp(current->bin, (const char *)selection.program_name) &&
-       !strcmp(current->algo, (const char *)selection.algorithm_name)) return;
-    memcpy(app_data.firmware_name, selection.algorithm_name, sizeof(app_data.firmware_name));
-    memcpy(app_data.bin_name, selection.program_name, sizeof(app_data.bin_name));
-    app_data.opt_enable = selection.opt_enabled;
-    g_program_checksum = selection.checksum;
-    g_program_checksum_valid = selection.checksum_valid;
-    if(!app_data.bin_name[0]) return;
-    if(!app_data.firmware_name[0]) goto invalid_selection;
-    sprintf(path, "0:/download/firmware/%s", app_data.firmware_name);
-    if(f_open(&fd, path, FA_READ) != FR_OK) goto invalid_selection;
-    size = f_size(&fd);
-    ret = f_close(&fd);
-    if(!size || ret != FR_OK) goto invalid_selection;
-    sprintf(path, "0:/download/bin/%s", app_data.bin_name);
-    if(open_raw_program(&fd, path) != FR_OK) goto invalid_selection;
-    size = f_size(&fd); done = 0; checksum = 0; ret = FR_OK;
-    if(g_program_checksum_valid)
-    {
-        while(done < size)
-        {
-            request = size - done;
-            if(request > sizeof(DATA_BUFFER)) request = sizeof(DATA_BUFFER);
-            ret = f_read(&fd, DATA_BUFFER, request, &read_count);
-            if(ret != FR_OK || read_count != request) break;
-            for(base_len = 0; base_len < read_count; base_len++) checksum += DATA_BUFFER[base_len];
-            done += read_count;
-        }
-    }
-    if(f_close(&fd) != FR_OK) ret = FR_DISK_ERR;
-    if(!size || ret != FR_OK ||
-       (g_program_checksum_valid && (done != size || checksum != g_program_checksum))) goto invalid_selection;
-    if(app_data.opt_enable)
-    {
-        /* 与实际烧录相同：按最后一个扩展名生成OPT，无扩展名时用默认文件。 */
-        dot = strrchr((const char *)app_data.bin_name, '.');
-        if(dot && dot - (const char *)app_data.bin_name < 30)
-        {
-            base_len = (uint16_t)(dot - (const char *)app_data.bin_name);
-            sprintf(path, "0:/download/bin/%.*s_opt.bin", (int)base_len, app_data.bin_name);
-        }
-        else strcpy(path, "0:/download/bin/default_opt.bin");
-        if(f_open(&fd, path, FA_READ) != FR_OK) goto invalid_selection;
-        size = f_size(&fd);
-        ret = f_close(&fd);
-        if(!size || ret != FR_OK) goto invalid_selection;
-    }
-    return;
-invalid_selection:
-    app_data.bin_name[0] = 0;
-    app_data.opt_enable = 0;
-    g_program_checksum_valid = 0;
-    mark_selection_dirty();
+    if(selection.program_name[0] || selection.algorithm_name[0]) mark_selection_dirty();
 }
 
 /* 固件被改写、取消或更换后清除旧校验值；下次只刷新Checksum文字行。
@@ -310,7 +225,6 @@ invalid_selection:
 static void invalidate_program_checksum(void)
 {
     g_program_checksum_valid = 0;
-    g_file_list_ready = 0; /* USB更改目录后，下次浏览重新枚举。 */
     mark_selection_dirty();
     reset_feedback();
     oled.Refresh_flag = 1;
@@ -340,18 +254,16 @@ static void show_checksum(uint16_t y)
     UI_FieldColor(3, 80, y, 152, 16, text, 16, 1, LCD_YELLOW);
 }
 
-/* 由已提交的算法文件名反查芯片型号，仅用于显示，不读取或更改目标芯片。
- * 算法由上位机固定配套并通过已有导入事务提交；旧名/未知名不能误标为已知芯片。
- * 返回 - 芯片型号；空选择显示“未选择”，未知旧算法显示“未知”（GBK字节）。 */
+/* The sealed algorithm has a generated basename. Display the chip identity
+ * from the selected image record, never by guessing from that basename. */
 static const char *selected_chip_name(void)
 {
-    if(!app_data.firmware_name[0])
-        return "\xCE\xB4\xD1\xA1\xD4\xF1"; /* 显示文字：未选择 */
-    if(!strcmp((const char *)app_data.firmware_name, "MM32G001-OPT_ext.bin"))
-        return "NX32F001T";
-    if(!strcmp((const char *)app_data.firmware_name, "MM32SPIN0230-OPT_ext.bin"))
-        return "NX32F002TS";
-    return "\xCE\xB4\xD6\xAA"; /* 显示文字：未知 */
+    const image_record_t *rec = image_store_current_record();
+    if(!app_data.firmware_name[0] || !rec)
+        return "\xCE\xB4\xD1\xA1\xD4\xF1"; /* 未选择 */
+    if(!strncmp(rec->chip, "MM32G0001A", sizeof(rec->chip))) return "NX32F001T";
+    if(!strncmp(rec->chip, "MM32SPIN0230", sizeof(rec->chip))) return "NX32F002TS";
+    return "\xCE\xB4\xD6\xAA"; /* 未知 */
 }
 
 /* 芯片型号同一行显示，英文冒号后紧接黄色型号（标题宽72像素）。 */
@@ -420,12 +332,14 @@ static const char *firmware_display_name(void)
     const char *name = (const char *)app_data.bin_name;
     const image_record_t *rec = image_store_current_record();
     uint8_t id = image_store_current();
+    /* NXFN bank first: it carries the source name, Chinese included. The .nam
+     * file of a sealed image keeps only the ASCII name and is the fallback. */
+    if(g_filename_valid && g_program_checksum_valid &&
+       g_filename.program_sum == g_program_checksum && !strcmp(name, g_filename_program))
+        return g_filename.text;
     if(rec && (rec->flags & IMAGE_REC_FLAG_DISPLAY_NAME) &&
        g_image_program_name[0] && !strcmp(name, rec->bin))
         name = g_image_program_name;
-    else if(g_filename_valid && g_program_checksum_valid &&
-            g_filename.program_sum == g_program_checksum && !strcmp(name, g_filename_program))
-        return g_filename.text;
     if(id < IMAGE_SLOTS && name[0] == (char)('0' + id / 100U) &&
        name[1] == (char)('0' + (id / 10U) % 10U) &&
        name[2] == (char)('0' + id % 10U) && name[3] == '_')
@@ -591,40 +505,7 @@ static const char *note_display_text(void)
 }
 
 static uint8_t g_image_rdp; /* 1 = current image has read protection enabled */
-static volatile uint8_t g_image_rdp_dirty; /* refresh after an import completes */
-
-/* Read the first OPT half-word from the file the burn will use:
- * 0xA5 means read protection disabled, any other value means enabled. */
-static uint8_t opt_file_rdp_on(const char *bin)
-{
-    char opt[40], full[80];
-    const char *dot;
-    FIL fd;
-    uint8_t head[2];
-    UINT br = 0;
-    if(!bin || !bin[0]) return 0;
-    dot = strrchr(bin, '.');
-    if(dot && (dot - bin) < (int)(sizeof(opt) - 9))
-    {
-        uint32_t prefix = (uint32_t)(dot - bin);
-        memcpy(opt, bin, prefix);
-        opt[prefix] = 0;
-        strcat(opt, "_opt.bin");
-    }
-    else strcpy(opt, "default_opt.bin");
-    sprintf(full, "0:/download/bin/%s", opt);
-    if(f_open(&fd, full, FA_READ) != FR_OK) return 0;
-    if(f_read(&fd, head, 2, &br) != FR_OK || br != 2) { f_close(&fd); return 0; }
-    f_close(&fd);
-    return (uint8_t)(head[0] != 0xA5U);
-}
-
-static void refresh_image_rdp(void)
-{
-    g_image_rdp = app_data.opt_enable ?
-                  opt_file_rdp_on((const char *)app_data.bin_name) : 0U;
-}
-
+static void refresh_image_rdp(void);
 
 /* 主界面镜像号：有效时显示 000-099，加密镜像追加 *；无表/无当前显示 ---。 */
 static void show_image_fields(void)
@@ -680,7 +561,6 @@ static void draw_main(void)
     show_checksum(128);
     show_counts();
     UI_FieldColor(10, 0, 48, 8, 16, !g_auto_en && app_data.head == 3 ? ">" : "", 16, 1, LCD_YELLOW);
-    UI_FieldColor(7, 0, 148, 8, 16, !g_auto_en && app_data.head == 1 ? ">" : "", 16, 1, LCD_YELLOW);
     UI_FieldColor(8, 0, 248, 8, 16, g_auto_en || app_data.head == 2 ? ">" : "", 16, 1, LCD_YELLOW);
     show_top(0);
     UI_ProgressStatus(80, 268, 152, g_ui_percent, g_ui_state, g_last_status, 0);
@@ -721,105 +601,6 @@ static void finish_burn_ui(void)
     buzzer_beep(0, g_burn_ok ? 1 : 2);
 }
 
-/* 列表排除目录、OPT数据和无法安全存入选择记录的文件名。 */
-static uint8_t selectable_firmware(const char *name, uint8_t attr)
-{
-    unsigned int i, n = strlen(name);
-    char tail[9];
-    if((attr & AM_DIR) || !n || n >= sizeof(app_data.bin_name)) return 0;
-    for(i = 0; i < n; i++) if((uint8_t)name[i] >= 0x7F || (uint8_t)name[i] < 0x20) return 0;
-    if(n >= 8)
-    {
-        for(i = 0; i < 8; i++) { char ch = name[n - 8 + i]; tail[i] = ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : ch; }
-        tail[8] = 0;
-        if(!strcmp(tail, "_opt.bin")) return 0;
-    }
-    return 1;
-}
-
-/* 仅确认候选时读取SUM32/OPT，全部成功才提交；错误不破坏旧有效选择。 */
-static uint8_t select_firmware(const char *name)
-{
-    char path[80];
-    const char *dot;
-    uint32_t size, done, request, received, checksum, i;
-    uint8_t ret, opt_enabled = 0;
-    if(custombulk_is_busy()) return 0;
-    sprintf(path, "0:/download/bin/%s", name);
-    if(open_raw_program(&fd, path) != FR_OK) goto invalid_file;
-    size = f_size(&fd); done = checksum = 0; ret = FR_OK;
-    while(done < size)
-    {
-        request = size - done; if(request > sizeof(DATA_BUFFER)) request = sizeof(DATA_BUFFER);
-        ret = f_read(&fd, DATA_BUFFER, request, &received);
-        if(ret != FR_OK || received != request) break;
-        for(i = 0; i < received; i++) checksum += DATA_BUFFER[i];
-        done += received;
-    }
-    if(f_close(&fd) != FR_OK) ret = FR_DISK_ERR;
-    if(!size || done != size || ret != FR_OK) goto invalid_file;
-    dot = strrchr(name, '.');
-    if(dot && dot - name < 30) sprintf(path, "0:/download/bin/%.*s_opt.bin", (int)(dot-name), name);
-    else strcpy(path, "0:/download/bin/default_opt.bin");
-    ret = f_open(&fd, path, FA_READ);
-    if(ret == FR_OK)
-    {
-        size = f_size(&fd); ret = f_close(&fd);
-        if(!size || ret != FR_OK) goto invalid_opt;
-        opt_enabled = 1;
-    }
-    else if(ret != FR_NO_FILE && ret != FR_NO_PATH) goto invalid_opt;
-    strcpy((char *)app_data.bin_name, name);
-    app_data.opt_enable = opt_enabled;
-    g_program_checksum = checksum; g_program_checksum_valid = 1;
-    image_store_clear_current_ram();
-    display_metadata_load_current();
-    mark_selection_dirty(); g_burn_done = 0; reset_feedback(); return 1;
-invalid_opt:
-    g_file_error = "\x4F\x50\x54\xB6\xC1\xC8\xA1\xCA\xA7\xB0\xDC"; return 0;
-invalid_file:
-    g_file_error = "\xB9\xCC\xBC\xFE\xB6\xC1\xC8\xA1\xCA\xA7\xB0\xDC"; return 0;
-}
-
-/* 接收上位机导入的算法、固件与OPT开关，更新主界面并保持USB后台连接。
- * 上位机在提交前已为此固件重设次数；本函数只复制选择，关中断区外再绑定其额度。
- * algorithm_name - 算法文件名（不含路径），长度不超过app_data.firmware_name容量
- * program_name   - 主固件文件名（不含路径），长度不超过app_data.bin_name容量
- * opt_required   - 上位机是否要求编程OPT，1=需要，0=跳过
- * 返回           - 无 */
-static void apply_prepare_download(const uint8_t *algorithm_name,
-                                   const uint8_t *program_name,
-                                   uint8_t opt_required,
-                                   uint8_t channel_b, uint8_t image_id)
-{
-    app_data.opt_enable = opt_required ? 1 : 0;
-    g_channel_b_enable = channel_b ? 1U : 0U;
-    g_ui_percent_b = 0; g_ui_state_b = UI_PROGRESS_IDLE;
-    strcpy(g_last_status_b, g_channel_b_enable ? "\xB5\xC8\xB4\xFD\xD0\xBE\xC6\xAC" : "\xCE\xB4\xC6\xF4\xD3\xC3");
-    strncpy((char *)app_data.firmware_name, (const char *)algorithm_name,
-            sizeof(app_data.firmware_name) - 1);
-    app_data.firmware_name[sizeof(app_data.firmware_name) - 1] = '\0';
-    strncpy((char *)app_data.bin_name, (const char *)program_name,
-            sizeof(app_data.bin_name) - 1);
-    app_data.bin_name[sizeof(app_data.bin_name) - 1] = '\0';
-    /* 仅在设备回读校验并确认导入后提交校验值；算法/OPT不计入SUM32。 */
-    g_image_rdp_dirty = 1U;
-    g_display_metadata_dirty = 1U;
-    g_program_checksum = custombulk_prepared_checksum();
-    g_program_checksum_valid = 1;
-    if(image_id == IMAGE_ID_NONE) image_store_clear_current_ram();
-    mark_selection_dirty();
-    g_ui_ready = 0; g_file_list_ready = 0; /* 导入可从列表页返回，主界面必须重画。 */
-    app_data.mode = 2;
-    app_data.head = 2;
-    key_val.mesg = 0;
-    /* 导入完成后主任务绑定本固件额度并保存选择，再开始芯片检测。 */
-    g_auto_st = AUTO_ST_WAIT; g_present_seen = 0; g_absent_seen = 0;
-    g_auto_tprobe = auto_now_ms();
-    g_burn_done = 0; reset_feedback();
-    oled.Refresh_flag = 1;
-}
-
 /* The remote image reader is private to validation and offline programming.
  * WinUSB and FatFs continue exposing only raw on-disk bytes. */
 typedef struct {
@@ -828,40 +609,12 @@ typedef struct {
     uint8_t revision[SEALED_REVISION_SIZE];
 } image_asset_group_t;
 
-typedef struct {
-    union {
-        FIL raw;
-        sealed_file_t sealed;
-    } handle;
-    uint8_t sealed;
-} image_asset_file_t;
-
-static FRESULT open_image_asset(image_asset_file_t *file, const char *path,
-                               const image_asset_group_t *group, uint8_t role)
+static FRESULT open_image_asset(sealed_file_t *file, const char *path,
+                                const image_asset_group_t *group, uint8_t role)
 {
-    file->sealed = group->slot != SEALED_SLOT_ANY;
-    if(!file->sealed)
-        return role == SEALED_ROLE_PROGRAM ? open_raw_program(&file->handle.raw, path) :
-                                            f_open(&file->handle.raw, path, FA_READ);
-    memset(&file->handle.sealed, 0, sizeof(file->handle.sealed));
-    return sealed_open(&file->handle.sealed, path, group->slot, role | group->role_flags, group->revision);
-}
-
-static uint32_t size_image_asset(const image_asset_file_t *file)
-{
-    return file->sealed ? sealed_size(&file->handle.sealed) : f_size(&file->handle.raw);
-}
-
-static FRESULT read_image_asset(image_asset_file_t *file, void *data, UINT len, UINT *got)
-{
-    if(file->sealed) return sealed_read(&file->handle.sealed, data, len, got);
-    return f_read(&file->handle.raw, data, len, got);
-}
-
-static FRESULT close_image_asset(image_asset_file_t *file)
-{
-    if(file->sealed) return sealed_close(&file->handle.sealed);
-    return f_close(&file->handle.raw);
+    if(group->slot == SEALED_SLOT_ANY) return FR_DENIED;
+    memset(file, 0, sizeof(*file));
+    return sealed_open(file, path, group->slot, role | group->role_flags, group->revision);
 }
 
 static void clear_image_plaintext(const image_asset_group_t *group, void *data, uint32_t len)
@@ -871,49 +624,69 @@ static void clear_image_plaintext(const image_asset_group_t *group, void *data, 
         while(len--) *p++ = 0;
 }
 
-static FRESULT image_asset_group(image_asset_file_t *file, const image_record_t *rec,
+static FRESULT image_asset_group(sealed_file_t *file, const image_record_t *rec,
                                 image_asset_group_t *group)
 {
     char path[80];
     FRESULT result;
 
     group->slot = SEALED_SLOT_ANY;
-    if(!rec || !(rec->flags & IMAGE_REC_FLAG_SEALED)) return FR_OK;
-    file->sealed = 1;
+    if(!rec || !(rec->flags & IMAGE_REC_FLAG_SEALED)) return FR_DENIED;
     sprintf(path, "0:/download/bin/%s", rec->bin);
-    memset(&file->handle.sealed, 0, sizeof(file->handle.sealed));
+    memset(file, 0, sizeof(*file));
     group->role_flags = (rec->flags & IMAGE_REC_FLAG_OPT) ? SEALED_REQUIRES_OPT : 0U;
-    result = sealed_open(&file->handle.sealed, path, rec->id, SEALED_ROLE_PROGRAM | group->role_flags, NULL);
+    result = sealed_open(file, path, rec->id, SEALED_ROLE_PROGRAM | group->role_flags, NULL);
     if(result != FR_OK) return result;
-    memcpy(group->revision, sealed_revision(&file->handle.sealed), sizeof(group->revision));
+    memcpy(group->revision, sealed_revision(file), sizeof(group->revision));
     group->slot = rec->id;
-    return close_image_asset(file);
+    return sealed_close(file);
 }
 
-static FRESULT selected_asset_group(image_asset_file_t *file, image_asset_group_t *group)
+/* Only the current sealed record can be programmed; an empty selection returns
+ * FR_OK with no group so the caller reports "select a file". */
+static FRESULT selected_asset_group(sealed_file_t *file, image_asset_group_t *group)
 {
     const image_record_t *rec = image_store_current_record();
-    char path[80];
-    FRESULT result;
 
     group->slot = SEALED_SLOT_ANY;
-    if(rec && (rec->flags & IMAGE_REC_FLAG_SEALED) &&
-       !strcmp(rec->bin, (const char *)app_data.bin_name) &&
-       !strcmp(rec->algo, (const char *)app_data.firmware_name))
-    {
-        if(app_data.opt_enable != !!(rec->flags & IMAGE_REC_FLAG_OPT)) return FR_DENIED;
-        return image_asset_group(file, rec, group);
-    }
     if(!app_data.bin_name[0]) return FR_OK;
-    sprintf(path, "0:/download/bin/%s", app_data.bin_name);
-    file->sealed = 0;
-    result = open_raw_program(&file->handle.raw, path);
-    if(result == FR_OK) close_image_asset(file);
-    return result == FR_DENIED ? FR_DENIED : FR_OK;
+    if(!rec || !(rec->flags & IMAGE_REC_FLAG_SEALED) ||
+       strcmp(rec->bin, (const char *)app_data.bin_name) ||
+       strcmp(rec->algo, (const char *)app_data.firmware_name) ||
+       app_data.opt_enable != !!(rec->flags & IMAGE_REC_FLAG_OPT)) return FR_DENIED;
+    return image_asset_group(file, rec, group);
 }
 
-/* 校验镜像记录对应的算法/固件/OPT/SUM，返回 IMG_*。
- * sum_out - 返回实际主固件 SUM32；无 SUM 位的旧迁移记录也会计算并接受。 */
+/* Main task only: record validation and the RDP indicator share one reader. */
+static sealed_file_t g_check_asset;
+
+/* Read the first OPT byte through the authenticated reader:
+ * 0xA5 means read protection disabled, any other value means enabled. */
+static void refresh_image_rdp(void)
+{
+    char path[80];
+    const char *bin = (const char *)app_data.bin_name;
+    const char *dot;
+    image_asset_group_t group;
+    uint8_t head[2] = {0, 0};
+    UINT got = 0;
+    FRESULT result;
+
+    g_image_rdp = 0U;
+    if(!app_data.opt_enable || !bin[0]) return;
+    if(selected_asset_group(&g_check_asset, &group) != FR_OK || group.slot == SEALED_SLOT_ANY) return;
+    dot = strrchr(bin, '.');
+    if(dot && dot - bin < 30) sprintf(path, "0:/download/bin/%.*s_opt.bin", (int)(dot - bin), bin);
+    else strcpy(path, "0:/download/bin/default_opt.bin");
+    if(open_image_asset(&g_check_asset, path, &group, SEALED_ROLE_OPT) != FR_OK) return;
+    result = sealed_read(&g_check_asset, head, sizeof(head), &got);
+    if(sealed_close(&g_check_asset) == FR_OK && result == FR_OK && got == sizeof(head))
+        g_image_rdp = (uint8_t)(head[0] != 0xA5U);
+    clear_image_plaintext(&group, head, sizeof(head));
+}
+
+/* 校验加密镜像记录对应的算法/固件/OPT/SUM，返回 IMG_*；明文记录一律拒绝。
+ * sum_out - 返回实际主固件 SUM32。 */
 uint8_t image_validate_record(const image_record_t *rec, uint32_t *sum_out)
 {
     char path[80];
@@ -922,32 +695,29 @@ uint8_t image_validate_record(const image_record_t *rec, uint32_t *sum_out)
     program_target_ext_t ext;
     const char *dot;
     uint8_t has_opt;
-    static image_asset_file_t asset;
     image_asset_group_t group;
 
-    if(!rec || !(rec->flags & IMAGE_REC_FLAG_VALID)) return IMG_ERR_FMT;
+    if(!rec || !(rec->flags & IMAGE_REC_FLAG_VALID) ||
+       !(rec->flags & IMAGE_REC_FLAG_SEALED)) return IMG_ERR_FMT;
     if(!rec->algo[0] || !rec->bin[0]) return IMG_ERR_FMT;
     if(!memchr(rec->algo, 0, sizeof(rec->algo)) ||
        !memchr(rec->bin, 0, sizeof(rec->bin))) return IMG_ERR_FMT;
 
-    if(image_asset_group(&asset, rec, &group) != FR_OK) return IMG_ERR_FILE;
+    if(image_asset_group(&g_check_asset, rec, &group) != FR_OK) return IMG_ERR_FILE;
     has_opt = (rec->flags & IMAGE_REC_FLAG_OPT) ? 1 : 0;
 
     sprintf(path, "0:/download/firmware/%s", rec->algo);
-    if(open_image_asset(&asset, path, &group, SEALED_ROLE_ALGORITHM) != FR_OK) return IMG_ERR_FILE;
-    size = size_image_asset(&asset);
-    if(size < PROG_TARGET_EXT_HDR_SIZE) { close_image_asset(&asset); return IMG_ERR_FILE; }
+    if(open_image_asset(&g_check_asset, path, &group, SEALED_ROLE_ALGORITHM) != FR_OK) return IMG_ERR_FILE;
+    size = sealed_size(&g_check_asset);
+    if(size < PROG_TARGET_EXT_HDR_SIZE || size > 2048U) { sealed_close(&g_check_asset); return IMG_ERR_FILE; }
     memset(&ext, 0, sizeof(ext));
     got = 0;
-    if(group.slot != SEALED_SLOT_ANY)
-    {
-        ret = read_image_asset(&asset, DATA_BUFFER, size, &got);
-        if(ret == FR_OK && got == size) memcpy(&ext, DATA_BUFFER, sizeof(ext));
-        clear_image_plaintext(&group, DATA_BUFFER, size);
-        if(got == size) got = sizeof(ext);
-    }
-    else ret = read_image_asset(&asset, &ext, sizeof(ext), &got);
-    if(close_image_asset(&asset) != FR_OK || ret != FR_OK || got != sizeof(ext)) return IMG_ERR_FILE;
+    /* Read the whole asset so every block is authenticated. */
+    ret = sealed_read(&g_check_asset, DATA_BUFFER, size, &got);
+    if(ret == FR_OK && got == size) memcpy(&ext, DATA_BUFFER, sizeof(ext));
+    clear_image_plaintext(&group, DATA_BUFFER, size);
+    if(got == size) got = sizeof(ext);
+    if(sealed_close(&g_check_asset) != FR_OK || ret != FR_OK || got != sizeof(ext)) return IMG_ERR_FILE;
     if(ext.algo_size >= size || size > 2048U) return IMG_ERR_FILE;
     hdr_size = size - ext.algo_size;
     if(hdr_size != PROG_TARGET_EXT_HDR_SIZE && hdr_size != PROG_TARGET_EXT_HDR_SIZE - 12U) return IMG_ERR_FILE;
@@ -961,30 +731,30 @@ uint8_t image_validate_record(const image_record_t *rec, uint32_t *sum_out)
             sprintf(path, "0:/download/bin/%.*s_opt.bin", (int)(dot - rec->bin), rec->bin);
         else
             strcpy(path, "0:/download/bin/default_opt.bin");
-        if(open_image_asset(&asset, path, &group, SEALED_ROLE_OPT) != FR_OK) return IMG_ERR_OPT;
-        size = size_image_asset(&asset);
-        if(close_image_asset(&asset) != FR_OK || !size || size > ext.opt_size) return IMG_ERR_OPT;
+        if(open_image_asset(&g_check_asset, path, &group, SEALED_ROLE_OPT) != FR_OK) return IMG_ERR_OPT;
+        size = sealed_size(&g_check_asset);
+        if(sealed_close(&g_check_asset) != FR_OK || !size || size > ext.opt_size) return IMG_ERR_OPT;
     }
 
     sprintf(path, "0:/download/bin/%s", rec->bin);
-    if(open_image_asset(&asset, path, &group, SEALED_ROLE_PROGRAM) != FR_OK) return IMG_ERR_FILE;
-    size = size_image_asset(&asset);
+    if(open_image_asset(&g_check_asset, path, &group, SEALED_ROLE_PROGRAM) != FR_OK) return IMG_ERR_FILE;
+    size = sealed_size(&g_check_asset);
     /* v1 只校验 100KB 上限；算法头 flash_size 语义未验证，避免误拒绝已验证可烧的组合。 */
     if(!size || size > IMAGE_FW_MAX)
-    { close_image_asset(&asset); return IMG_ERR_FILE; }
+    { sealed_close(&g_check_asset); return IMG_ERR_FILE; }
     sum = 0; done = 0; ret = FR_OK;
     while(done < size)
     {
         request = size - done;
         if(request > sizeof(DATA_BUFFER)) request = sizeof(DATA_BUFFER);
         got = 0;
-        ret = read_image_asset(&asset, DATA_BUFFER, request, &got);
+        ret = sealed_read(&g_check_asset, DATA_BUFFER, request, &got);
         if(ret != FR_OK || got != request) break;
         for(i = 0; i < got; i++) sum += DATA_BUFFER[i];
         clear_image_plaintext(&group, DATA_BUFFER, got);
         done += got;
     }
-    if(close_image_asset(&asset) != FR_OK || ret != FR_OK || done != size) return IMG_ERR_FILE;
+    if(sealed_close(&g_check_asset) != FR_OK || ret != FR_OK || done != size) return IMG_ERR_FILE;
     if((rec->flags & IMAGE_REC_FLAG_SUM) && rec->checksum != sum) return IMG_ERR_SUM;
     if(sum_out) *sum_out = sum;
     return IMG_OK;
@@ -1023,7 +793,6 @@ static uint8_t restore_selection_object(const program_selection_t *sel)
     memcpy(app_data.firmware_name, sel->algorithm_name, sizeof(app_data.firmware_name));
     memcpy(app_data.bin_name, sel->program_name, sizeof(app_data.bin_name));
     app_data.opt_enable = sel->opt_enabled;
-    refresh_image_rdp();
     g_program_checksum = sel->checksum;
     g_program_checksum_valid = sel->checksum_valid;
     mark_selection_dirty();
@@ -1034,6 +803,7 @@ static uint8_t restore_selection_object(const program_selection_t *sel)
     }
     image_store_init();
     sync_image_display_to_selection();
+    refresh_image_rdp();
     display_metadata_load_current();
     return 1;
 }
@@ -1196,7 +966,6 @@ void start_page(void)
 {
     uint8_t ret, legacy_ok;
     program_selection_t legacy_selection;
-    program_selection_t current_selection;
     burn_quota_init(); selection_store_init();
     ret = f_mount(&fs, "0:", 1);
     if(ret == FR_OK)
@@ -1207,41 +976,27 @@ void start_page(void)
         if(legacy_ok) burn_quota_migrate_legacy(legacy_selection.program_name);
         else burn_quota_migrate_legacy((const uint8_t *)"");
         burn_quota_select(app_data.bin_name);
-        /* 镜像索引在裸扇区；无有效表时把 restore 校验后的当前选择迁移成镜像 000。 */
-        if(!image_store_valid())
-        {
-            capture_program_selection(&current_selection);
-            if(current_selection.program_name[0] && current_selection.algorithm_name[0])
-                image_store_migrate_from_selection(&current_selection);
-        }
-        /* 表有效时：有效选择只贴镜像号、不覆盖选择；选择为空才用表 current 兜底。 */
+        /* 只从镜像表 current 恢复，且记录须是经认证读取校验通过的加密镜像。 */
         if(image_store_valid())
         {
-            if(app_data.bin_name[0] && app_data.firmware_name[0])
+            image_record_t rec;
+            uint32_t sum = 0;
+            uint8_t id = image_store_current();
+            if(id < IMAGE_SLOTS && image_store_read_record(id, &rec) &&
+               image_validate_record(&rec, &sum) == IMG_OK)
             {
-                sync_image_display_to_selection();
+                memcpy(app_data.firmware_name, rec.algo, sizeof(app_data.firmware_name));
+                memcpy(app_data.bin_name, rec.bin, sizeof(app_data.bin_name));
+                app_data.firmware_name[sizeof(app_data.firmware_name) - 1] = 0;
+                app_data.bin_name[sizeof(app_data.bin_name) - 1] = 0;
+                app_data.opt_enable = (rec.flags & IMAGE_REC_FLAG_OPT) ? 1 : 0;
+                use_image_channel(&rec);
+                load_image_display_name(&rec);
+                g_program_checksum = sum;
+                g_program_checksum_valid = 1;
+                mark_selection_dirty();
             }
-            else
-            {
-                image_record_t rec;
-                uint32_t sum = 0;
-                uint8_t id = image_store_current();
-                if(id < IMAGE_SLOTS && image_store_read_record(id, &rec) &&
-                   image_validate_record(&rec, &sum) == IMG_OK)
-                {
-                    memcpy(app_data.firmware_name, rec.algo, sizeof(app_data.firmware_name));
-                    memcpy(app_data.bin_name, rec.bin, sizeof(app_data.bin_name));
-                    app_data.firmware_name[sizeof(app_data.firmware_name) - 1] = 0;
-                    app_data.bin_name[sizeof(app_data.bin_name) - 1] = 0;
-                    app_data.opt_enable = (rec.flags & IMAGE_REC_FLAG_OPT) ? 1 : 0;
-                    use_image_channel(&rec);
-                    load_image_display_name(&rec);
-                    g_program_checksum = sum;
-                    g_program_checksum_valid = 1;
-                    mark_selection_dirty();
-                }
-                else image_store_clear_current_ram();
-            }
+            else image_store_clear_current_ram();
         }
     }
     refresh_image_rdp();
@@ -1278,7 +1033,7 @@ static void power_down(void)
     }
 }
 
-/* 离线选择页：芯片型号只读；手动模式仅固件选择和开始烧录参与按键导航。
+/* 离线选择页：芯片型号只读；手动模式仅镜像号和开始烧录参与按键导航。
  * 返回 - 无 */
 static uint8_t time_page;
 static uint32_t time_page_version;
@@ -1354,7 +1109,7 @@ void mode2(void)
         key_val.mesg = 0;
     }
     if(g_auto_en) app_data.head = 2;
-    else if(app_data.head != 1 && app_data.head != 2 && app_data.head != 3) app_data.head = 1;
+    else if(app_data.head != 2 && app_data.head != 3) app_data.head = 3;
     if(key_val.mesg)
     {
         switch(key_val.key)
@@ -1363,14 +1118,10 @@ void mode2(void)
                 if(!custombulk_is_busy()) power_down();
                 key_val.mesg = 0; return;
             case key_d_mid: break;
-            /* 手动模式：短按左/右在 1→2→3 之间循环；长按/连发不移动焦点。 */
+            /* 手动模式：短按左/右在镜像号与开始烧录之间切换；长按/连发不移动焦点。 */
             case key_left:
-                if(!g_auto_en) app_data.head = (app_data.head == 1) ? 3 :
-                                              ((app_data.head == 2) ? 1 : 2);
-                break;
             case key_right:
-                if(!g_auto_en) app_data.head = (app_data.head == 1) ? 2 :
-                                              ((app_data.head == 2) ? 3 : 1);
+                if(!g_auto_en) app_data.head = app_data.head == 2 ? 3 : 2;
                 break;
             case key_l_left: case key_rep_left: case key_rep_right:
                 break;
@@ -1378,16 +1129,11 @@ void mode2(void)
                 g_auto_en = !g_auto_en; g_auto_st = AUTO_ST_WAIT;
                 g_present_seen = g_absent_seen = 0;
                 g_auto_tprobe = auto_now_ms() - AUTO_PROBE_MS;
-                app_data.head = g_auto_en ? 2 : 1; g_burn_done = 0; reset_feedback();
+                app_data.head = g_auto_en ? 2 : 3; g_burn_done = 0; reset_feedback();
                 break;
             case key_mid:
                 if(custombulk_is_busy()) break;
-                if(!g_auto_en && app_data.head == 1)
-                {
-                    g_ui_ready = 0; g_file_list_ready = 0;
-                    app_data.mode = 3; key_val.mesg = 0; return;
-                }
-                else if(!g_auto_en && app_data.head == 3)
+                if(!g_auto_en && app_data.head == 3)
                 {
                     g_ui_ready = 0; g_image_list_ready = 0; g_image_error[0] = 0;
                     app_data.mode = 5; key_val.mesg = 0; return;
@@ -1647,7 +1393,7 @@ void mode4(void)
 	uint32_t init_step = 0xFFFF;
 
     image_asset_group_t group;
-    static image_asset_file_t asset;
+    static sealed_file_t asset;
 
     if(g_burn_done) { app_data.mode = 2; draw_main(); return; }
     burn_time_begin(0, 0);
@@ -1705,8 +1451,8 @@ quota_rejected:
 		ret = open_image_asset(&asset, (const char *)D, &group, SEALED_ROLE_ALGORITHM);
 		if(ret == FR_OK)								// 算法文件读取成功
 		{
-			uint32_t fw_size = size_image_asset(&asset);
-			ret = read_image_asset(&asset, DATA_BUFFER, 2048, &ulReadNum);
+			uint32_t fw_size = sealed_size(&asset);
+			ret = sealed_read(&asset, DATA_BUFFER, 2048, &ulReadNum);
 			burn_time_stage(0, BT_OTHER);
 			if(ret == FR_OK && ulReadNum != 0)
 			{
@@ -1726,7 +1472,7 @@ quota_rejected:
 				else
 				{
 					burn_time_stage(0, BT_IO);
-					close_image_asset(&asset);
+					sealed_close(&asset);
 					burn_time_stage(0, BT_OTHER);
 					show_download_status("ALGO FORMAT ERR");
 					goto download_return;
@@ -1735,7 +1481,7 @@ quota_rejected:
 				if(algo_size > 2048U - hdr_size)
 				{
 					burn_time_stage(0, BT_IO);
-					close_image_asset(&asset);
+					sealed_close(&asset);
 					burn_time_stage(0, BT_OTHER);
 					show_download_status("ALGO SIZE ERR");
 					goto download_return;
@@ -1752,7 +1498,7 @@ quota_rejected:
 				}
 			}
 			burn_time_stage(0, BT_IO);
-			close_image_asset(&asset);
+			sealed_close(&asset);
 			burn_time_stage(0, BT_OTHER);
 		}
 		else 
@@ -1875,12 +1621,12 @@ quota_rejected:
 			show_download_status("\xD5\xFD\xD4\xDA\xC9\xD5\xC2\xBC\xB9\xCC\xBC\xFE"); /* 显示文字：正在烧录固件 */
 			OLED_Refresh();
 			
-			bin_size = size_image_asset(&asset);
+			bin_size = sealed_size(&asset);
 			taskENTER_CRITICAL();
 			for(i = 0; i < bin_size;)
 			{
 				burn_time_stage(0, BT_IO);
-				ret = read_image_asset(&asset, (DATA_BUFFER + 2048), 2048, &ulReadNum);
+				ret = sealed_read(&asset, (DATA_BUFFER + 2048), 2048, &ulReadNum);
 				burn_time_stage(0, BT_OTHER);
 				if(ret == FR_OK && ulReadNum != 0)
 				{
@@ -1913,7 +1659,7 @@ quota_rejected:
 				show_download_status("\xD5\xFD\xD4\xDA\xD0\xA3\xD1\xE9\xB9\xCC\xBC\xFE"); /* 显示文字：正在校验固件 */
 				OLED_Refresh();
 				burn_time_stage(0, BT_IO);
-				close_image_asset(&asset);
+				sealed_close(&asset);
 				sprintf((char *)D, "0:/download/bin/%s", app_data.bin_name);
 				if(open_image_asset(&asset, (const char *)D, &group, SEALED_ROLE_PROGRAM) == FR_OK)
 				{
@@ -1921,7 +1667,7 @@ quota_rejected:
 					for(j = 0; j < bin_size; )
 					{
 						burn_time_stage(0, BT_IO);
-						ret = read_image_asset(&asset, (DATA_BUFFER + 2048), 2048, &ulReadNum);
+						ret = sealed_read(&asset, (DATA_BUFFER + 2048), 2048, &ulReadNum);
 						burn_time_stage(0, BT_OTHER);
 						if(ret != FR_OK || ulReadNum == 0) { i = 0; break; }
 						burn_time_stage(0, BT_VERIFY);
@@ -1944,7 +1690,7 @@ quota_rejected:
 				}
 				OLED_Refresh();
 				burn_time_stage(0, BT_IO);
-				close_image_asset(&asset);
+				sealed_close(&asset);
 				burn_time_stage(0, BT_OTHER);
 			}
 
@@ -1978,8 +1724,8 @@ quota_rejected:
 					/* 缓冲区先填 0xFF: 算法按 opt_size(16B) 写, 文件可能不足,
 					   不预填会把上一页固件的残留字节写进 OPT 区(WRP) */
 					memset(DATA_BUFFER + 2048, 0xFF, 128);
-					ret = read_image_asset(&asset, (DATA_BUFFER + 2048), 128, &opt_read);
-					close_image_asset(&asset);
+					ret = sealed_read(&asset, (DATA_BUFFER + 2048), 128, &opt_read);
+					sealed_close(&asset);
 					if(ret == FR_OK && opt_read > 0)
 					{
 						/* 使用之前保存的OPT字段（algo_blob已被memmove移动过） */
@@ -2058,7 +1804,7 @@ quota_rejected:
 				if(open_image_asset(&asset, (const char *)D, &group, SEALED_ROLE_OPT) == FR_OK)
 				{
 					memset(DATA_BUFFER + 2048, 0xFF, 128);
-					ret = read_image_asset(&asset, (DATA_BUFFER + 2048), 128, &ulReadNum);
+					ret = sealed_read(&asset, (DATA_BUFFER + 2048), 128, &ulReadNum);
 					if(ret == FR_OK && ulReadNum > 0)
 					{
 						uint16_t rdp_word = (uint16_t)(DATA_BUFFER[2048] | ((uint16_t)DATA_BUFFER[2049] << 8));
@@ -2119,7 +1865,7 @@ quota_rejected:
 						opt_failed = 1;
 					}
 					burn_time_stage(0, BT_OPT);
-					close_image_asset(&asset);
+					sealed_close(&asset);
 					burn_time_stage(0, BT_OTHER);
 				}
 				else
@@ -2156,7 +1902,7 @@ quota_rejected:
 			}
 			taskEXIT_CRITICAL();
 			burn_time_stage(0, BT_IO);
-			close_image_asset(&asset);
+			sealed_close(&asset);
 			burn_time_stage(0, BT_OTHER);
 		}
 		else show_download_status("\x45\x52\x34\x3A\xB9\xCC\xBC\xFE\xB4\xF2\xBF\xAA\xCA\xA7\xB0\xDC"); /* 显示文字：ER4:固件打开失败 */
@@ -2184,386 +1930,6 @@ download_return:
         show_download_status("\xC7\xEB\xCF\xC8\xD1\xA1\xD4\xF1\xCE\xC4\xBC\xFE");
         finish_burn_ui();
 	}
-}
-
-/* Dual-channel burn: setup/erase per channel, then page-interleaved programming.
- * A and B have independent SWD pins; the target flash operations overlap while
- * the CPU writes the next channel's SRAM. Returns with app_data.mode=2. */
-static void dual_status(uint8_t ch, uint8_t state, uint8_t pct, const char *text)
-{
-    char *dst = ch ? g_last_status_b : g_last_status;
-    strncpy(dst, text, 63); dst[63] = 0;
-    if(ch) { g_ui_state_b = state; g_ui_percent_b = pct; }
-    else   { g_ui_state  = state; g_ui_percent  = pct; }
-    UI_ProgressStatus(80, ch ? 288U : 268U, 152, pct, state, dst, ch);
-}
-
-static void dual_progress(uint8_t ch, uint8_t pct)
-{
-    uint8_t mapped = (uint8_t)(15U + 70U * (pct > 100U ? 100U : pct) / 100U);
-    if(ch) { if(mapped > g_ui_percent_b) g_ui_percent_b = mapped; }
-    else   { if(mapped > g_ui_percent)   g_ui_percent   = mapped; }
-    UI_ProgressStatus(80, ch ? 288U : 268U, 152,
-                      ch ? g_ui_percent_b : g_ui_percent,
-                      ch ? g_ui_state_b : g_ui_state,
-                      ch ? g_last_status_b : g_last_status, ch);
-}
-
-static void dual_fail_all(const char *text)
-{
-    dual_status(0, UI_PROGRESS_FAILED, 100, text);
-    if(g_channel_b_enable) dual_status(1, UI_PROGRESS_FAILED, 100, text);
-    g_burn_ok = 0; g_burn_done = 1; app_data.mode = 2;
-    if(g_auto_en) { g_auto_st = AUTO_ST_RESULT; g_auto_t0 = auto_now_ms(); }
-    key_val.mesg = 0; oled.Refresh_flag = 1; draw_main();
-    buzzer_beep(0, 2);
-}
-
-static void mode4_dual(uint8_t mask)
-{
-    program_target_t *algo = (program_target_t *)DATA_BUFFER;
-    uint8_t present[2], ok[2], started[2];
-    uint8_t is_ext = 0, ch;
-    uint8_t channels = 0;
-    uint32_t opt_prog = 0, opt_addr = 0, opt_size = 0;
-    uint32_t fw_size, bin_size = 0, i, j, co, chunk, addr;
-    UINT n = 0, got = 0;
-    FIL fd;
-    char path[80], opt_path[80];
-    const char *dot;
-
-    present[0] = (mask & 1U) ? 1U : 0U;
-    present[1] = (mask & 2U) ? 1U : 0U;
-    ok[0] = ok[1] = 1U;
-    started[0] = started[1] = 0U;
-    for(ch = 0; ch < 2U; ch++) if(present[ch]) channels++;
-
-    if(!channels) { dual_fail_all("\xB5\xC8\xB4\xFD\xD0\xBE\xC6\xAC"); return; }
-    if(g_selection_dirty || g_selection_save_failed) { dual_fail_all("\xD1\xA1\xD4\xF1\xB1\xA3\xB4\xE6\xCA\xA7\xB0\xDC"); return; }
-    if(burn_quota_select(app_data.bin_name) != BURN_QUOTA_OK || burn_quota_fault())
-    { dual_fail_all("\xB4\xCE\xCA\xFD\xBC\xC7\xC2\xBC\xD2\xEC\xB3\xA3"); return; }
-    if(burn_quota_enabled() && burn_quota_remaining() < channels)
-    { dual_fail_all("\xCA\xA3\xD3\xE0\xB4\xCE\xCA\xFD\xB2\xBB\xD7\xE3"); return; }
-
-    /* Load and validate the shared algorithm. */
-    sprintf(path, "0:/download/firmware/%s", (const char *)app_data.firmware_name);
-    if(f_open(&fd, (const TCHAR *)path, FA_READ) != FR_OK)
-    { dual_fail_all("\xCB\xE3\xB7\xA8\xB4\xF2\xBF\xAA\xCA\xA7\xB0\xDC"); return; }
-    fw_size = f_size(&fd);
-    if(f_read(&fd, DATA_BUFFER, 2048, &got) != FR_OK || got == 0)
-    { f_close(&fd); dual_fail_all("\xCB\xE3\xB7\xA8\xB6\xC1\xC8\xA1\xCA\xA7\xB0\xDC"); return; }
-    if(fw_size == algo->algo_size + PROG_TARGET_EXT_HDR_SIZE)
-    { is_ext = 1U; }
-    else if(fw_size == algo->algo_size + (PROG_TARGET_EXT_HDR_SIZE - 12U))
-    { is_ext = 0U; }
-    else
-    { f_close(&fd); dual_fail_all("\xCB\xE3\xB7\xA8\xD2\xEC\xB3\xA3"); return; }
-    if(algo->algo_size > 2048U - (is_ext ? PROG_TARGET_EXT_HDR_SIZE : (PROG_TARGET_EXT_HDR_SIZE - 12U)))
-    { f_close(&fd); dual_fail_all("\xCB\xE3\xB7\xA8\xD2\xEC\xB3\xA3"); return; }
-    if(is_ext)
-    {
-        opt_prog = ((program_target_ext_t *)DATA_BUFFER)->opt_program;
-        opt_addr = ((program_target_ext_t *)DATA_BUFFER)->opt_addr;
-        opt_size = ((program_target_ext_t *)DATA_BUFFER)->opt_size;
-        memmove(DATA_BUFFER + 56, DATA_BUFFER + 68, algo->algo_size);
-    }
-    f_close(&fd);
-
-    /* Open the shared firmware image once. */
-    sprintf(path, "0:/download/bin/%s", (const char *)app_data.bin_name);
-    if(f_open(&fd, (const TCHAR *)path, FA_READ) != FR_OK)
-    { dual_fail_all("\xB9\xCC\xBC\xFE\xB4\xF2\xBF\xAA\xCA\xA7\xB0\xDC"); return; }
-    bin_size = f_size(&fd);
-
-    /* Connect / init / erase each present channel (sequential). */
-    for(ch = 0; ch < 2U; ch++)
-    {
-        if(!present[ch]) continue;
-        DAP_SelectChannel(ch);
-        swd_off();
-        target_power(ch, 0); delaymS(200);
-        target_power(ch, 1);
-        dual_status(ch, UI_PROGRESS_RUNNING, 0, "\xD5\xFD\xD4\xDA\xC1\xAC\xBD\xD3\xD0\xBE\xC6\xAC");
-        if(target_connect_halt() != 1U)
-        { ok[ch] = 0U; target_power(ch, 0); continue; }
-        if(target_flash_init(algo, algo->flash_addr) != ERROR_SUCCESS)
-        { ok[ch] = 0U; swd_off(); target_power(ch, 0); continue; }
-        dual_status(ch, UI_PROGRESS_RUNNING, 10, "\xD5\xFD\xD4\xDA\xB2\xC1\xB3\xFD\xD0\xBE\xC6\xAC");
-        if(target_flash_erase_chip(algo) != ERROR_SUCCESS)
-        { ok[ch] = 0U; target_flash_uninit(algo); swd_off(); target_power(ch, 0); continue; }
-        /* The RDP unlock takes effect after a power cycle. */
-        swd_off(); target_power(ch, 0); delaymS(100);
-        target_power(ch, 1); delaymS(20);
-        if(target_connect_halt() != 1U ||
-           target_flash_init(algo, algo->flash_addr) != ERROR_SUCCESS)
-        { ok[ch] = 0U; target_power(ch, 0); continue; }
-        dual_status(ch, UI_PROGRESS_RUNNING, 15, "\xD5\xFD\xD4\xDA\xD6\xD8\xD0\xC2\xB3\xF5\xCA\xBC\xBB\xAF");
-    }
-    if(!(ok[0] & present[0]) && !(ok[1] & present[1]))
-    { f_close(&fd); dual_fail_all("\xB2\xC1\xB3\xFD\xCA\xA7\xB0\xDC"); return; }
-
-    /* Page-interleaved programming: read once, prepare/start A and B, then wait both. */
-    for(ch = 0; ch < 2U; ch++) if(present[ch] && ok[ch]) dual_status(ch, UI_PROGRESS_RUNNING, 15, "\xD5\xFD\xD4\xDA\xC9\xD5\xC2\xBC\xB9\xCC\xBC\xFE");
-    i = 0;
-    while(i < bin_size)
-    {
-        if(!(ok[0] & present[0]) && !(ok[1] & present[1])) break;
-        if(f_read(&fd, DATA_BUFFER + 2048, 2048, &n) != FR_OK || n == 0U)
-        { ok[0] = ok[1] = 0U; break; }
-        chunk = algo->program_buffer_size;
-        if(chunk == 0U || chunk > (uint32_t)n) chunk = (uint32_t)n;
-        for(co = 0; co < (uint32_t)n; co += chunk)
-        {
-            uint32_t left = (uint32_t)n - co;
-            uint32_t use = left > chunk ? chunk : left;
-            started[0] = started[1] = 0U;
-            addr = algo->flash_addr + i + co;
-            for(ch = 0; ch < 2U; ch++)
-            {
-                if(!present[ch] || !ok[ch]) continue;
-                DAP_SelectChannel(ch);
-                if(target_flash_program_prepare(algo, addr, (const uint8_t *)(DATA_BUFFER + 2048 + co), use) == 0U)
-                { ok[ch] = 0U; continue; }
-                if(target_flash_program_start(algo, addr, use) == 0U)
-                { ok[ch] = 0U; continue; }
-                started[ch] = 1U;
-            }
-            for(ch = 0; ch < 2U; ch++)
-            {
-                if(!started[ch]) continue;
-                DAP_SelectChannel(ch);
-                if(target_flash_program_wait(algo, 0) == 0U) ok[ch] = 0U;
-            }
-        }
-        i += n;
-        {
-            uint8_t pct = (uint8_t)(i * 100U / bin_size);
-            if(present[0] && ok[0]) dual_progress(0, pct);
-            if(present[1] && ok[1]) dual_progress(1, pct);
-        }
-    }
-    f_close(&fd);
-
-    /* Verify: rewind and compare each page on every still-good channel. */
-    for(ch = 0; ch < 2U; ch++) if(present[ch] && ok[ch]) dual_status(ch, UI_PROGRESS_RUNNING, 85, "\xD5\xFD\xD4\xDA\xD0\xA3\xD1\xE9\xB9\xCC\xBC\xFE");
-    if(f_open(&fd, (const TCHAR *)path, FA_READ) == FR_OK)
-    {
-        j = 0;
-        while(j < bin_size)
-        {
-            if(f_read(&fd, DATA_BUFFER + 2048, 2048, &n) != FR_OK || n == 0U)
-            { ok[0] = ok[1] = 0U; break; }
-            for(ch = 0; ch < 2U; ch++)
-            {
-                if(!present[ch] || !ok[ch]) continue;
-                DAP_SelectChannel(ch);
-                if(target_flash_verify(algo, algo->flash_addr + j,
-                                       (const uint8_t *)(DATA_BUFFER + 2048), n) != ERROR_SUCCESS)
-                    ok[ch] = 0U;
-            }
-            j += n;
-            {
-                uint8_t pct = (uint8_t)(j * 100U / bin_size);
-                if(present[0] && ok[0]) dual_progress(0, pct);
-                if(present[1] && ok[1]) dual_progress(1, pct);
-            }
-        }
-        f_close(&fd);
-    }
-    else { ok[0] = ok[1] = 0U; }
-
-    /* Optional OPT/RDP programming per channel. */
-    if(is_ext && app_data.opt_enable)
-    {
-        for(ch = 0; ch < 2U; ch++) if(present[ch] && ok[ch]) dual_status(ch, UI_PROGRESS_RUNNING, 95, "\xD5\xFD\xD4\xDA\xD0\xB4\xC8\xEB\x4F\x50\x54");
-        dot = strrchr((const char *)app_data.bin_name, '.');
-        if(dot && (dot - (const char *)app_data.bin_name) < 30)
-        {
-            uint32_t prefix = (uint32_t)(dot - (const char *)app_data.bin_name);
-            memcpy(opt_path, app_data.bin_name, prefix);
-            opt_path[prefix] = 0;
-            strcat(opt_path, "_opt.bin");
-        }
-        else strcpy(opt_path, "default_opt.bin");
-        for(ch = 0; ch < 2U; ch++)
-        {
-            if(!present[ch] || !ok[ch]) continue;
-            {
-                char full[96];
-                sprintf(full, "0:/download/bin/%s", opt_path);
-                if(f_open(&fd, (const TCHAR *)full, FA_READ) != FR_OK)
-                { ok[ch] = 0U; continue; }
-                memset(DATA_BUFFER + 2048, 0xFF, 128);
-                if(f_read(&fd, DATA_BUFFER + 2048, 128, &n) != FR_OK) ok[ch] = 0U;
-                f_close(&fd);
-                if(!ok[ch]) continue;
-            }
-            {
-                program_target_ext_t ext;
-                ext.sys_call_s = algo->sys_call_s;
-                ext.program_buffer = algo->program_buffer;
-                ext.opt_program = opt_prog;
-                ext.opt_addr = opt_addr;
-                ext.opt_size = opt_size;
-                DAP_SelectChannel(ch);
-                if(target_opt_program_ext(&ext, (const uint8_t *)(DATA_BUFFER + 2048)) != ERROR_SUCCESS)
-                    ok[ch] = 0U;
-            }
-        }
-    }
-
-    /* Reset/run and power off each channel. */
-    for(ch = 0; ch < 2U; ch++)
-    {
-        if(!present[ch]) continue;
-        DAP_SelectChannel(ch);
-        swd_set_target_state_hw(RESET_RUN);
-        swd_off();
-        target_power(ch, 0);
-    }
-
-    /* Shared quota: each successful channel consumes one count. */
-    for(ch = 0; ch < 2U; ch++)
-    {
-        if(!present[ch] || !ok[ch]) continue;
-        if(burn_quota_begin() != BURN_QUOTA_OK || burn_quota_finish(1U) != BURN_QUOTA_OK)
-            ok[ch] = 0U;
-    }
-    show_counts();
-
-    g_burn_ok = 1U;
-    for(ch = 0; ch < 2U; ch++)
-    {
-        if(!present[ch]) { dual_status(ch, UI_PROGRESS_IDLE, 0, "\xB5\xC8\xB4\xFD\xD0\xBE\xC6\xAC"); continue; }
-        if(ok[ch]) { dual_status(ch, UI_PROGRESS_SUCCESS, 100, "\xC9\xD5\xC2\xBC\xB3\xC9\xB9\xA6"); }
-        else { dual_status(ch, UI_PROGRESS_FAILED, 100, "\xC9\xD5\xC2\xBC\xCA\xA7\xB0\xDC"); g_burn_ok = 0U; }
-    }
-    g_burn_done = 1U; app_data.mode = 2;
-    if(g_auto_en) { g_auto_st = AUTO_ST_RESULT; g_auto_t0 = auto_now_ms(); }
-    key_val.mesg = 0; oled.Refresh_flag = 1; draw_main();
-    buzzer_beep(0, g_burn_ok ? 1U : 2U);
-}
-
-/* 目录仅缓存当前页最多十二个名称；短项16px、长项36px，间隔4px。
- * 首次枚举计数并定位旧选择，再按高度找到所在页；跨页重放相同分页规则。
- * 所有目录访问仍在主任务内，浏览不读取文件正文，也不更改有效选择。 */
-static uint8_t scan_firmware_page(uint8_t locate)
-{
-    uint8_t ret;
-    uint32_t ordinal = 0;
-    uint16_t used = 0, height;
-    UI_ClearFields(0, FILE_LIST_ROWS);
-    g_file_visible = 0; g_file_first = 0;
-    memset(g_file_list, 0, sizeof(g_file_list));
-    if(locate)
-    {
-        g_file_count = 0; g_file_index = 0;
-        if(f_opendir(&DirInfo, "0:/download/bin") != FR_OK) goto directory_error;
-        while((ret = f_readdir(&DirInfo, &FileInfo)) == FR_OK && FileInfo.fname[0])
-        {
-            if(!selectable_firmware(FileInfo.fname, FileInfo.fattrib)) continue;
-            if(!strcmp((const char *)app_data.bin_name, FileInfo.fname)) g_file_index = g_file_count;
-            g_file_count++;
-        }
-        if(f_closedir(&DirInfo) != FR_OK) ret = FR_DISK_ERR;
-        if(ret != FR_OK) goto directory_error;
-    }
-    if(!g_file_count) { g_file_error = NULL; return 1; }
-    if(f_opendir(&DirInfo, "0:/download/bin") != FR_OK) goto directory_error;
-    while((ret = f_readdir(&DirInfo, &FileInfo)) == FR_OK && FileInfo.fname[0])
-    {
-        if(!selectable_firmware(FileInfo.fname, FileInfo.fattrib)) continue;
-        height = UI_NumberedItemHeight(ordinal + 1, FileInfo.fname);
-        if(used + height > 236)
-        {
-            if(g_file_index < ordinal) break; /* 选中项所在页已经完整装入。 */
-            g_file_first = ordinal; g_file_visible = 0; used = 0;
-            memset(g_file_list, 0, sizeof(g_file_list));
-        }
-        strcpy(g_file_list[g_file_visible++], FileInfo.fname);
-        used += height + UI_LINE_GAP;
-        ordinal++;
-    }
-    if(f_closedir(&DirInfo) != FR_OK) ret = FR_DISK_ERR;
-    if(ret != FR_OK || g_file_index >= g_file_first + g_file_visible) goto directory_error;
-    g_file_error = NULL;
-    return 1;
-directory_error:
-    g_file_count = 0; g_file_visible = 0;
-    memset(g_file_list, 0, sizeof(g_file_list));
-    g_file_error = "\xC4\xBF\xC2\xBC\xB6\xC1\xC8\xA1\xCA\xA7\xB0\xDC";
-    return 0;
-}
-
-static void leave_firmware_list(void)
-{
-    app_data.mode = 2; app_data.head = 1;
-    key_val.mesg = 0; g_file_list_ready = 0; g_ui_ready = 0;
-    oled.Refresh_flag = 1;
-    draw_main();
-}
-
-/* 独立手动列表：短按移动一项，左右长按及100ms连发继续移动；长右不切模式。
- * 只有中键确认时读取候选，失败留在列表；长中随时取消，恢复旧有效选择。 */
-void mode3(void)
-{
-    uint8_t row;
-    uint16_t y;
-    char page[32];
-    const char *footer;
-    if(key_val.mesg && key_val.key == key_l_mid)
-    { leave_firmware_list(); return; }
-    if(!g_file_list_ready)
-    {
-        if(custombulk_is_busy()) { key_val.mesg = 0; return; }
-        UI_EnterPage(11);
-        scan_firmware_page(1);
-        UI_TextColor(8, 28, "\xB9\xCC\xBC\xFE\xD1\xA1\xD4\xF1", 16, 1, LCD_BLUE); /* 固件选择 */
-        g_ui_ready = 0; g_file_list_ready = 1;
-        g_file_footer_drawn = NULL;
-        show_top(1);
-    }
-    if(key_val.mesg)
-    {
-        if(!custombulk_is_busy() && g_file_count)
-        {
-            switch(key_val.key)
-            {
-                case key_left: case key_l_left: case key_rep_left:
-                    g_file_index = g_file_index ? g_file_index - 1 : g_file_count - 1;
-                    g_file_error = NULL; break;
-                case key_right: case key_l_right: case key_rep_right:
-                    g_file_index = g_file_index + 1 < g_file_count ? g_file_index + 1 : 0;
-                    g_file_error = NULL; break;
-                case key_mid:
-                    if(select_firmware(g_file_list[g_file_index - g_file_first]))
-                    { leave_firmware_list(); return; }
-                    break;
-                default: break;
-            }
-            if(g_file_index < g_file_first || g_file_index >= g_file_first + g_file_visible)
-                scan_firmware_page(0);
-        }
-        key_val.mesg = 0;
-    }
-    y = 48;
-    for(row = 0; row < g_file_visible; row++)
-        y += UI_NumberedItem(row, y, g_file_first + row + 1, g_file_list[row],
-                            g_file_first + row == g_file_index) + UI_LINE_GAP;
-    /* 十二个列表槽0..11、当前项/总数槽12，顶栏独占13..15。 */
-    sprintf(page, "%lu/%lu", (unsigned long)(g_file_count ? g_file_index + 1 : 0),
-            (unsigned long)g_file_count);
-    UI_FieldColor(12, 128, 28, 104, 16, page, 16, 1, LCD_YELLOW);
-    footer = g_file_error ? g_file_error : g_file_count ?
-             "\xD6\xD0\xBC\xFC\xC8\xB7\xC8\xCF \xB3\xA4\xB0\xB4\xD6\xD0\xBC\xFC\xB7\xB5\xBB\xD8" :
-             "\xCE\xDE\xB9\xCC\xBC\xFE \xB3\xA4\xB0\xB4\xD6\xD0\xBC\xFC\xB7\xB5\xBB\xD8";
-    if(footer != g_file_footer_drawn)
-    {
-        UI_Fill(8, 288, 224, 16, 0);
-        UI_TextColor(8, 288, footer, 16, 1, g_file_error ? LCD_RED : LCD_BLUE);
-        g_file_footer_drawn = footer;
-    }
-    show_top(0); oled.Refresh_flag = 0;
 }
 
 /* 重建镜像页当前 12 行文字；行文本复用g_file_list，进入/换页各读一次。 */
@@ -2709,7 +2075,7 @@ static burn_stage_t wf_lock(uint8_t ch, burn_stage_t stage)
     return prev;
 }
 
-static FRESULT wf_open(uint8_t ch, burn_stage_t stage, image_asset_file_t *fp,
+static FRESULT wf_open(uint8_t ch, burn_stage_t stage, sealed_file_t *fp,
                        const char *path, const image_asset_group_t *group, uint8_t role)
 {
     burn_stage_t prev = wf_lock(ch, stage);
@@ -2719,19 +2085,19 @@ static FRESULT wf_open(uint8_t ch, burn_stage_t stage, image_asset_file_t *fp,
     return r;
 }
 
-static FRESULT wf_read(uint8_t ch, burn_stage_t stage, image_asset_file_t *fp, void *buf, UINT len, UINT *br)
+static FRESULT wf_read(uint8_t ch, burn_stage_t stage, sealed_file_t *fp, void *buf, UINT len, UINT *br)
 {
     burn_stage_t prev = wf_lock(ch, stage);
-    FRESULT r = read_image_asset(fp, buf, len, br);
+    FRESULT r = sealed_read(fp, buf, len, br);
     burn_time_stage(ch, prev);
     fs_unlock();
     return r;
 }
 
-static FRESULT wf_close(uint8_t ch, burn_stage_t stage, image_asset_file_t *fp)
+static FRESULT wf_close(uint8_t ch, burn_stage_t stage, sealed_file_t *fp)
 {
     burn_stage_t prev = wf_lock(ch, stage);
-    FRESULT r = close_image_asset(fp);
+    FRESULT r = sealed_close(fp);
     burn_time_stage(ch, prev);
     fs_unlock();
     return r;
@@ -2842,19 +2208,106 @@ static void burn_active(uint8_t on)
 }
 
 /* 主界面：mode 2 且不在烧录耗时页；手动、自动、双通道待机都算。USB 主任务调用。 */
-uint8_t app_fw_update_ready(void)
+uint8_t app_storage_wipe_ready(void)
 {
-    return (uint8_t)(app_data.mode == 2 && !time_page && !g_programming_active && !g_active_burns &&
-                     !g_selection_dirty && !g_selection_save_failed);
+    /* Wipe is also the recovery path for a journal that cannot be saved. */
+    return (uint8_t)(app_data.mode == 2 && !time_page && !g_programming_active && !g_active_burns);
 }
 
-/* 升级包已由 USB 提交：显示提示，等上位机读完应答后断开 USB 并复位进 Bootloader。
- * Bootloader 认证、解密并写入主程序，期间屏幕显示进度。 */
+uint8_t app_fw_update_ready(void)
+{
+    return (uint8_t)(app_storage_wipe_ready() && !g_selection_dirty && !g_selection_save_failed);
+}
+
+#define WIPE_BLOCK_SIZE    0x10000UL
+#define WIPE_BLOCK_COUNT   256U      /* 16 MB: FAT volume plus the raw image-table banks */
+#define WIPE_BLOCK_WAIT_MS 3000U
+
+static void wipe_progress(uint8_t percent, uint8_t state, const char *text)
+{
+    UI_ProgressStatus(8, 240, 224, percent, state, text, 0);
+}
+
+static uint8_t wipe_block_blank(uint32_t addr, uint8_t *buf, uint16_t len)
+{
+    uint32_t off, i;
+    for(off = 0; off < WIPE_BLOCK_SIZE; off += len)
+    {
+        GD25QXX_Read(buf, addr + off, len);
+        for(i = 0; i < len; i++) if(buf[i] != 0xFFU) return 0U;
+    }
+    return 1U;
+}
+
+/* Authorized storage wipe, run after the USB link is down and no burn can start.
+ * Erases and verifies the whole 16 MB, rebuilds an empty FAT volume and its
+ * directories, then clears the selection log and writes an empty quota ledger.
+ * The host restores the boot logo after reconnecting. Returns NULL on success,
+ * otherwise the GBK failure text. */
+static const char *storage_wipe(void)
+{
+    static const char *const dirs[] = {
+        "0:/download", "0:/download/bin", "0:/download/firmware", "0:/download/note",
+        "0:/download/name", "0:/system", "0:/update"
+    };
+    static const MKFS_PARM format = { FM_FAT | FM_SFD, 0, 0, 0, 0 };
+    static const char erase_failed[] = "\xB2\xC1\xB3\xFD\xCA\xA7\xB0\xDC";      /* 擦除失败 */
+    static const char init_failed[] = "\xB3\xF5\xCA\xBC\xBB\xAF\xCA\xA7\xB0\xDC"; /* 初始化失败 */
+    uint8_t *buf = g_ch_buf[0];
+    uint32_t block, i;
+    FRESULT res;
+    UINT written = 0;
+    const uint8_t *receipt = maintenance_wipe_receipt();
+
+    if(!receipt) return init_failed;
+    /* This board/layout uses all 16 MiB. Never report a partial wipe of a larger chip. */
+    if(gd25qxx.gd25qxx_type != GD25Q128) return erase_failed;
+    for(block = 0; block < WIPE_BLOCK_COUNT; block++)
+    {
+        uint32_t addr = block * WIPE_BLOCK_SIZE;
+        if(!(block & 3U))
+            wipe_progress((uint8_t)(block * 90U / WIPE_BLOCK_COUNT), UI_PROGRESS_RUNNING,
+                          "\xD5\xFD\xD4\xDA\xB2\xC1\xB3\xFD"); /* 正在擦除 */
+        vTaskDelay(1);
+        if(wipe_block_blank(addr, buf, sizeof(g_ch_buf[0]))) continue;
+        if(!GD25QXX_Erase_Block64(addr, WIPE_BLOCK_WAIT_MS)) return erase_failed;
+        if(!wipe_block_blank(addr, buf, sizeof(g_ch_buf[0])))
+            return "\xD0\xA3\xD1\xE9\xCA\xA7\xB0\xDC"; /* 校验失败 */
+    }
+    wipe_progress(92, UI_PROGRESS_RUNNING, "\xD5\xFD\xD4\xDA\xB3\xF5\xCA\xBC\xBB\xAF"); /* 正在初始化 */
+    if(f_mkfs("0:", &format, buf, sizeof(g_ch_buf[0])) != FR_OK || f_mount(&fs, "0:", 1) != FR_OK)
+        return init_failed;
+    for(i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+    {
+        res = f_mkdir(dirs[i]);
+        if(res != FR_OK && res != FR_EXIST) return init_failed;
+    }
+    image_store_init();
+    if(image_store_valid() || image_store_fault()) return init_failed;
+    if(!selection_store_erase_page(SELECTION_STORE_FLASH_BASE) ||
+       !selection_store_erase_page(SELECTION_STORE_FLASH_BASE + SELECTION_STORE_PAGE_SIZE))
+        return "\xBC\xC7\xC2\xBC\xD2\xEC\xB3\xA3"; /* 记录异常 */
+    for(i = 0; i < 2U * SELECTION_STORE_PAGE_SIZE; i += 4U)
+        if(selection_store_read_word(SELECTION_STORE_FLASH_BASE + i) != 0xFFFFFFFFUL) return init_failed;
+    selection_store_init();
+    if(burn_quota_format() != BURN_QUOTA_OK) return "\xBC\xC7\xC2\xBC\xD2\xEC\xB3\xA3";
+    /* Publish the nonce last. An already empty volume, or an interrupted wipe,
+     * must not be mistaken for successful completion of the host's request. */
+    if(f_open(&fd, "0:/system/wipe.ok", FA_CREATE_NEW | FA_WRITE) != FR_OK) return init_failed;
+    res = f_write(&fd, receipt, 32, &written);
+    if(f_close(&fd) != FR_OK || res != FR_OK || written != 32U) return init_failed;
+    return NULL;
+}
+
+/* 升级包或清空存储已由 USB 授权：显示提示，等上位机读完应答后断开 USB。
+ * 升级/U盘复位进 Bootloader；清空存储先在本任务擦除重建，再复位。 */
 static void fw_update_service(void)
 {
     static uint8_t shown;
     static uint32_t since;
     uint8_t disk = custombulk_disk_requested();
+    uint8_t wipe = custombulk_wipe_requested();
+    const char *failure;
     if(!custombulk_reboot_requested()) return;
     if(!shown)
     {
@@ -2862,6 +2315,7 @@ static void fw_update_service(void)
         UI_EnterPage(14);
         show_top(1);
         if(disk) UI_TextColor(40, 120, "USB DISK", 32, 1, LCD_YELLOW);
+        else if(wipe) UI_TextColor(40, 120, "\xC7\xE5\xBF\xD5\xB4\xE6\xB4\xA2\xD6\xD0", 32, 1, LCD_YELLOW); /* 清空存储中 */
         else UI_TextColor(40, 120, "\xB9\xCC\xBC\xFE\xC9\xFD\xBC\xB6\xD6\xD0", 32, 1, LCD_YELLOW); /* 固件升级中 */
         if(!disk) UI_TextColor(56, 176, "\xC7\xEB\xCE\xF0\xB6\xCF\xB5\xE7", 32, 1, LCD_RED); /* 请勿断电 */
     }
@@ -2869,6 +2323,15 @@ static void fw_update_service(void)
     vTaskDelay(pdMS_TO_TICKS(200));
     usbd_disconnect(&usb_hid);
     vTaskDelay(pdMS_TO_TICKS(100));
+    if(wipe)
+    {
+        fs_lock();
+        failure = storage_wipe();
+        fs_unlock();
+        if(failure) wipe_progress(100, UI_PROGRESS_FAILED, failure);
+        else wipe_progress(100, UI_PROGRESS_SUCCESS, "\xC7\xE5\xBF\xD5\xCD\xEA\xB3\xC9"); /* 清空完成 */
+        vTaskDelay(pdMS_TO_TICKS(1500));
+    }
     __disable_irq();
     if(disk) (void)maintenance_disk_arm(); /* Failed arm: normal boot, no disk. */
     NVIC_SystemReset();
@@ -2937,7 +2400,7 @@ static void channel_burn(uint8_t ch)
     UINT n = 0;
     FRESULT fr;
     char failure[24] = "Burn failed";
-    image_asset_file_t fd;
+    sealed_file_t fd;
     image_asset_group_t group;
     char path[80], opt_path[80];
     const char *dot;
@@ -2989,7 +2452,7 @@ static void channel_burn(uint8_t ch)
         clear_image_plaintext(&group, buf, sizeof(g_ch_buf[ch]));
         burn_active(0); return;
     }
-    fw_size = size_image_asset(&fd);
+    fw_size = sealed_size(&fd);
     if(wf_read(ch, BT_IO, &fd, buf, 2048, &n) != FR_OK || n == 0U)
     {
         wf_close(ch, BT_IO, &fd);
@@ -3091,7 +2554,7 @@ static void channel_burn(uint8_t ch)
         {
             uint32_t page = algo->program_buffer_size;
             if(page > 2048U) page = 2048U;
-            bin_size = size_image_asset(&fd);
+            bin_size = sealed_size(&fd);
             if(!bin_size || bin_size > algo->flash_size) { strcpy(failure, "BIN SIZE"); ok = 0U; }
             w_status(ch, UI_PROGRESS_RUNNING, 15, "\xD5\xFD\xD4\xDA\xC9\xD5\xC2\xBC\xB9\xCC\xBC\xFE");
             for(i = 0; i < bin_size && ok; )
@@ -3293,11 +2756,7 @@ static void channel_worker(void *arg)
 
 void run_task(void *pvParameters)
 {
-		uint8_t prepare_algorithm[CB_MAX_NAME + 1];
-		uint8_t prepare_program[CB_MAX_NAME + 1];
-		uint8_t prepare_opt;
-		uint8_t prepare_channel_b, prepare_image_id;
-        uint32_t prepare_irq_mask; /* 短临界区保护导入确认与界面提交，禁止复位插入二者之间。 */
+        uint32_t irq_mask; /* 短临界区：USB中断不能在读取和清除文件变更标记之间插入。 */
 
 		fault_diag_prepare();
 		pwr_init();
@@ -3352,7 +2811,6 @@ void run_task(void *pvParameters)
         app_data.mode = 2;
         app_data.head = 2;
 
-		if(0) mode4_dual(0);
 		g_swd_mutex = xSemaphoreCreateMutex();
 		g_quota_mutex = xSemaphoreCreateMutex();
 		g_fs_mutex = xSemaphoreCreateMutex();
@@ -3366,7 +2824,6 @@ void run_task(void *pvParameters)
             {
             custombulk_file_service(&usb_hid); /* 所有文件系统访问集中到主任务。 */
             custombulk_quota_service(&usb_hid);
-			custombulk_prepare_service(&usb_hid);
             }
 			/* A host that stopped reading an IN response leaves transfer_active
 			 * set forever and wedges the bulk pair (auto probing then stops).
@@ -3378,21 +2835,11 @@ void run_task(void *pvParameters)
 				if(usb_evt != usb_evt_seen) { usb_evt_seen = usb_evt; usb_evt_ms = usb_now; }
 				if(!g_programming_active) custombulk_service_stale(&usb_hid, (uint32_t)(usb_now - usb_evt_ms));
 			}
-            /* 文件读取已结束：下面只消费状态及拷贝名称，不在临界区读文件/刷新LCD。
-             * 保存并恢复原PRIMASK，确保高优先级USB复位也无法提交半个旧会话。 */
-            prepare_irq_mask = __get_PRIMASK();
+            /* 只消费文件变更标记，不在临界区读文件/刷新LCD；保存并恢复原PRIMASK。 */
+            irq_mask = __get_PRIMASK();
             __disable_irq();
             if(custombulk_take_files_changed()) { invalidate_program_checksum(); g_display_metadata_dirty = 1U; }
-			if(custombulk_take_prepare_complete(prepare_algorithm,
-			                                    prepare_program,
-			                                    &prepare_opt, &prepare_channel_b, &prepare_image_id))
-			{
-				apply_prepare_download(prepare_algorithm,
-				                       prepare_program,
-				                       prepare_opt, prepare_channel_b, prepare_image_id);
-			}
-            __set_PRIMASK(prepare_irq_mask);
-            if(g_image_rdp_dirty) { g_image_rdp_dirty = 0U; refresh_image_rdp(); }
+            __set_PRIMASK(irq_mask);
             if(g_display_metadata_dirty) { g_display_metadata_dirty = 0U; display_metadata_load_current(); }
             save_program_selection(); /* 已恢复中断且USB空闲时才持久化，先于自动烧录。 */
             fs_unlock();
@@ -3407,7 +2854,6 @@ void run_task(void *pvParameters)
 			switch(app_data.mode)
 			{
 				case 2:mode2();break;
-				case 3:mode3();break;
 				case 5:mode5();break;
 				case 4:
                     /* 待处理文件包优先完成；只在真正烧录时拦截USB，结果页解除占用。 */

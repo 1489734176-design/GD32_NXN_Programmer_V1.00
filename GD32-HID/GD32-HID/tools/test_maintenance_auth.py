@@ -1,5 +1,6 @@
-"""Exercise private disk authorization in the linked application with a fixture key."""
+"""Exercise disk and storage-wipe authorization in the linked app with a fixture key."""
 import hmac
+import os
 from pathlib import Path
 import struct
 import unittest
@@ -7,7 +8,8 @@ import unittest
 from test_burn_time import Firmware, read_axf
 from unicorn import UC_HOOK_CODE
 
-AXF = Path(__file__).resolve().parents[1] / 'DAPlink/MDK-ARM/GD32F10X_OBJ/DAPlink.axf'
+AXF = Path(os.environ.get('NX_APP_TEST_AXF', Path(__file__).resolve().parents[1] /
+                          'DAPlink/MDK-ARM/GD32F10X_OBJ/DAPlink.axf'))
 KEY = bytes(range(32))
 DOMAIN = b'NX Writer maintenance disk v1'
 LOG = 0x0803F000
@@ -51,13 +53,36 @@ class AuthorizationTests(unittest.TestCase):
         uc.reg_write(args[0], result)
         uc.reg_write(self.f.regs.UC_ARM_REG_PC, uc.reg_read(self.f.regs.UC_ARM_REG_LR))
 
-    def challenge(self):
+    def challenge(self, domain=DOMAIN):
         self.assertEqual(self.f.call_symbol('maintenance_challenge', self.f.SNAPSHOT), 1)
-        return hmac.digest(KEY, DOMAIN + bytes(self.uc.mem_read(self.f.SNAPSHOT, 32)), 'sha256')
+        return hmac.digest(KEY, domain + bytes(self.uc.mem_read(self.f.SNAPSHOT, 32)), 'sha256')
 
-    def authorize(self, proof):
+    def authorize(self, proof, *, wipe=False):
         self.uc.mem_write(self.f.SNAPSHOT, proof)
-        return self.f.call_symbol('maintenance_authorize', self.f.SNAPSHOT, budget=100_000)
+        symbol = 'maintenance_authorize_wipe' if wipe else 'maintenance_authorize'
+        return self.f.call_symbol(symbol, self.f.SNAPSHOT, budget=100_000)
+
+    def test_storage_wipe_has_separate_domain_and_consumes_counter_once(self):
+        wipe_domain = b'NX Writer storage wipe v1'
+        self.assertEqual(self.authorize(self.challenge(DOMAIN), wipe=True), 0)
+        self.assertEqual(self.authorize(self.challenge(wipe_domain)), 0)
+        self.assertEqual(self.uc.mem_read(LOG, 8), b'\xff' * 8)
+        proof = self.challenge(wipe_domain)
+        self.assertEqual(self.authorize(proof, wipe=True), 1)
+        self.assertEqual(self.authorize(proof, wipe=True), 0)
+        self.assertEqual(self.uc.mem_read(LOG, 8), struct.pack('<II', 1, 0xfffffffe))
+
+    def test_receipt_survives_expected_disconnect_only_for_accepted_wipe(self):
+        receipt = lambda: self.f.call_symbol('maintenance_wipe_receipt')
+        self.assertEqual(receipt(), 0)
+        proof = self.challenge(b'NX Writer storage wipe v1')
+        nonce = bytes(self.uc.mem_read(self.f.SNAPSHOT, 32))
+        self.assertEqual(receipt(), 0)
+        self.assertEqual(self.authorize(proof, wipe=True), 1)
+        self.f.call_symbol('maintenance_invalidate')  # USB disconnect before formatting
+        self.assertEqual(self.uc.mem_read(receipt(), 32), nonce)
+        self.challenge()
+        self.assertEqual(receipt(), 0)
 
     def test_unpaired_or_changed_provisioning(self):
         proof = self.challenge()

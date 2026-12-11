@@ -97,6 +97,17 @@ class ReleasePairTests(unittest.TestCase):
         self.assertEqual(rebuilt_key, key)
         self.assertNotEqual(rebuilt[RECORD_OFFSET:], previous[RECORD_OFFSET:])
 
+    def test_debug_target_reuses_factory_pair_even_after_a_different_debug_build(self):
+        factory = self.boot_path.with_name('DAPlink.bin')
+        factory.write_bytes(pair_bootloader(TEMPLATE, key=bytes(range(32)))[0])
+        debug = self.boot_path.with_name('DAPlink-USBDISK.bin')
+        debug.write_bytes(pair_bootloader(TEMPLATE, key=bytes(reversed(range(32))))[0])
+        before = factory.read_bytes()
+        result = self.run_keil_hook(TEMPLATE + b'debug', debug)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(read_paired_bootloader(debug)[1], bytes(range(32)))
+        self.assertEqual(factory.read_bytes(), before)
+
     def test_failed_keil_hook_preserves_previous_pair(self):
         previous, _ = pair_bootloader(TEMPLATE)
         output = self.boot_path.with_name("DAPlink.bin")
