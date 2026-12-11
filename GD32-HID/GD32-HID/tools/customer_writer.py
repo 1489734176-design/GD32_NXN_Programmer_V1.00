@@ -4,8 +4,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from desktop_qt import _fix_qt_plugin_path
-_fix_qt_plugin_path()
+from desktop_qt import ScreenFitMixin, configure_high_dpi
 
 from PyQt5.QtCore import Qt, QThread, pyqtSignal
 from PyQt5.QtGui import QIcon, QIntValidator, QPixmap
@@ -75,7 +74,7 @@ class FirmwareJob(QThread):
             self.code = ''
 
 
-class CustomerWriter(QMainWindow):
+class CustomerWriter(ScreenFitMixin, QMainWindow):
     def __init__(self, device_factory=DAPLinkDevice):
         super().__init__()
         self.device_factory, self.worker = device_factory, None
@@ -256,6 +255,7 @@ class CustomerWriter(QMainWindow):
 
 
 def main():
+    configure_high_dpi()
     app = QApplication(sys.argv)
     app.setStyle('Fusion')
     window = CustomerWriter()

@@ -2,22 +2,34 @@
 import hashlib
 import io
 import json
+import marshal
+import re
+from xml.etree import ElementTree
 from zipfile import ZipFile
 
 import pefile
 from PyInstaller.archive.readers import CArchiveReader
+from PyInstaller.utils.win32.winmanifest import read_manifest_from_executable
 
-from release_policy import DLL, REQUIRED, SEAL_MODULE, check_names, project_assets, sealing_module_source
+from release_policy import (DLL, LICENSE_PUBLIC_MODULE, REQUIRED, SEAL_MODULE, check_names,
+                            license_module_source, project_assets, sealing_module_source)
+
+from license_core import public_fingerprint
 
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def inspect_exe(exe, tools, role, inventory, sealing_key=None):
+def inspect_exe(exe, tools, role, inventory, sealing_key=None, *, modulus=None, smoke_license=None,
+                smoke_key=None):
     with pefile.PE(str(exe), fast_load=True) as pe:
         if pe.OPTIONAL_HEADER.Subsystem != 2:
             raise ValueError('Expected a windowed Windows GUI subsystem executable')
+    manifest = ElementTree.fromstring(read_manifest_from_executable(str(exe)))
+    awareness = manifest.findtext('.//{http://schemas.microsoft.com/SMI/2016/WindowsSettings}dpiAwareness')
+    if awareness != 'PerMonitorV2,PerMonitor':
+        raise ValueError(f'Frozen Windows DPI policy is missing or incorrect: {awareness!r}')
     pkg = CArchiveReader(str(exe))
     archive_names, modules, zip_names = set(), set(), set()
     assets = {p: digest((tools / p).read_bytes()) for p in project_assets(tools, role)}
@@ -27,11 +39,20 @@ def inspect_exe(exe, tools, role, inventory, sealing_key=None):
     auth_key = key_file.read_bytes().strip() if key_file.is_file() else None
     if role == 'full' and sealing_key is None:
         raise ValueError('Full archive verification requires the paired bootloader')
-    seal_matches = False
+    if role == 'commercial' and modulus is None:
+        raise ValueError('Commercial archive verification requires the release public key')
+    seal_matches = public_matches = entry_matches = False
+    forbidden_values = tuple(x for x in (auth_key, sealing_key, smoke_license, smoke_key) if x)
+
+    # Qt/OpenSSL code can legitimately contain the delimiter string. Look for
+    # actual encoded PEM content, not a parser's human-readable delimiter.
+    private_pem = re.compile(rb'-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----\r?\n'
+                             rb'(?:[A-Za-z-]+:[^\n]{1,150}\n){0,2}\s*[A-Za-z0-9+/=]{32,}')
 
     def inspect_bytes(name, data):
-        if (data.startswith(b'SQLite format 3\0') or (auth_key and auth_key in data)
-                or (sealing_key and sealing_key in data)):
+        if (data.startswith(b'SQLite format 3\0') or private_pem.search(data)
+                or len(data) == 0xc000 and data[0xbf80:0xbf88] == b'NXFLEET1'
+                or any(value in data for value in forbidden_values)):
             raise ValueError(f'Private payload in entry: {name}')
 
     for raw, (*_, kind) in pkg.toc.items():
@@ -49,6 +70,13 @@ def inspect_exe(exe, tools, role, inventory, sealing_key=None):
                         raise ValueError('Frozen NX-Writer does not match its paired bootloader')
                     seal_matches = True
                     continue
+                if module == LICENSE_PUBLIC_MODULE and role == 'commercial':
+                    archived = pyz.extract(module)
+                    expected = compile(license_module_source(modulus), archived.co_filename,
+                                       'exec', dont_inherit=True)
+                    if archived != expected or public_matches:
+                        raise ValueError('Frozen commercial trust key differs from the specified public key')
+                    public_matches = True
                 inspect_bytes(module, pyz.extract(module, raw=True) or b'')
                 source = tools / (module + '.py')
                 if not source.exists():
@@ -62,6 +90,14 @@ def inspect_exe(exe, tools, role, inventory, sealing_key=None):
             continue
         data = pkg.extract(raw)
         inspect_bytes(name, data)
+        if kind == 's' and name == role + '_entry':
+            source = tools / 'windows_release' / (name + '.py')
+            text = source.read_bytes()
+            archived = marshal.loads(data)
+            if compile(text, archived.co_filename, 'exec', dont_inherit=True) != archived or entry_matches:
+                raise ValueError(f'Frozen entrypoint differs from workspace: {source.name}')
+            sources[source.name] = digest(text)
+            entry_matches = True
         if name in assets or name == DLL:
             found[name] = digest(data)
         if name.lower().endswith('.zip'):
@@ -79,12 +115,18 @@ def inspect_exe(exe, tools, role, inventory, sealing_key=None):
     if not required <= modules:
         raise ValueError(f'Missing required Python modules: {sorted(required - modules)}')
     if role == 'full' and not seal_matches:
-        raise ValueError('Missing sealing key in frozen NX-Writer')
+        raise ValueError('Missing sealing key in frozen private NX-Writer')
+    if role == 'commercial' and not public_matches:
+        raise ValueError('Missing public trust key in frozen commercial writer')
+    if not entry_matches:
+        raise ValueError(f'Missing verified {role} entrypoint')
     for plugin in ('qwindows.dll', 'qoffscreen.dll'):
         if not any(p.lower().endswith('/platforms/' + plugin) for p in archive_names):
             raise ValueError(f'Missing bundled Qt platform plugin: {plugin}')
     return {'exe_sha256': digest(exe.read_bytes()), 'bytes': exe.stat().st_size,
-            'pe_subsystem': 'WINDOWS_GUI', 'carchive_entries': len(archive_names),
+            'pe_subsystem': 'WINDOWS_GUI', 'dpi_awareness': awareness, 'carchive_entries': len(archive_names),
             'pyz_modules': len(modules), 'zip_members': len(zip_names), 'assets': assets,
             'usb_dll_sha256': found[DLL], 'compared_live_key': bool(auth_key),
-            'paired_bootloader_verified': seal_matches, 'project_sources': sources}
+            'paired_bootloader_verified': seal_matches, 'entrypoint_verified': entry_matches,
+            'license_public_sha256': public_fingerprint(modulus) if public_matches else None,
+            'project_sources': sources}

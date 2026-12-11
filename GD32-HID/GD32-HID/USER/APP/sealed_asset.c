@@ -8,11 +8,10 @@
 #define SLOT_OFFSET      20U
 #define ROLE_OFFSET      21U
 #define LENGTH_OFFSET    22U
-#define BLOCK_SIZE       512U
 #define STREAM_SIZE      64U
 
 /* Calls are serialized by the image and burn tasks' filesystem lock. */
-static uint8_t ciphertext[BLOCK_SIZE + QUOTA_AUTH_TAG_SIZE];
+static uint8_t ciphertext[SEALED_BLOCK_SIZE + QUOTA_AUTH_TAG_SIZE];
 static quota_auth_ctx_t hmac;
 
 static void clear_bytes(void *data, size_t length)
@@ -167,8 +166,8 @@ static FRESULT auth_block(sealed_file_t *asset, uint32_t block, UINT length)
 
 static UINT block_length(const sealed_file_t *asset, uint32_t block)
 {
-    uint32_t remaining = asset->length - block * BLOCK_SIZE;
-    return (UINT)(remaining > BLOCK_SIZE ? BLOCK_SIZE : remaining);
+    uint32_t remaining = asset->length - block * SEALED_BLOCK_SIZE;
+    return (UINT)(remaining > SEALED_BLOCK_SIZE ? SEALED_BLOCK_SIZE : remaining);
 }
 
 FRESULT sealed_open(sealed_file_t *asset, const char *path, uint8_t slot,
@@ -203,7 +202,7 @@ FRESULT sealed_open(sealed_file_t *asset, const char *path, uint8_t slot,
         (revision != NULL && memcmp(revision, asset->header + REVISION_OFFSET,
                                     SEALED_REVISION_SIZE) != 0))
         goto fail;
-    blocks = (length + BLOCK_SIZE - 1U) / BLOCK_SIZE;
+    blocks = (length + SEALED_BLOCK_SIZE - 1U) / SEALED_BLOCK_SIZE;
     if (f_size(&asset->file) != sizeof(asset->header) + length + blocks * QUOTA_AUTH_TAG_SIZE)
         goto fail;
     if (!secure_device_key(fleet_key)) {
@@ -240,8 +239,8 @@ FRESULT sealed_read(sealed_file_t *asset, void *buf, UINT len, UINT *read_len)
         return FR_INVALID_PARAMETER;
 
     while (written < len && asset->offset < asset->length) {
-        block = asset->offset / BLOCK_SIZE;
-        begin = asset->offset % BLOCK_SIZE;
+        block = asset->offset / SEALED_BLOCK_SIZE;
+        begin = asset->offset % SEALED_BLOCK_SIZE;
         length = block_length(asset, block);
         result = auth_block(asset, block, length);
         if (result != FR_OK) {

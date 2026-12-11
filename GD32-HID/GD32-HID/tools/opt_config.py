@@ -8,16 +8,23 @@ import json
 import os
 
 
-# 客户型号只用于显示；配置、USB 协议和算法绑定仍使用原型号。
+# 镜像记录保留独立型号键；不同封装可共用硬件配置与算法。
+_CHIP_HARDWARE_MODELS = {'NX32F003TS': 'MM32SPIN0230'}
+_CHIP_PIN_COUNTS = {'MM32SPIN0230': 28, 'NX32F003TS': 24}
+
 CHIP_DISPLAY_NAMES = {
     'MM32G0001A': 'NX32F001T',
     'MM32SPIN0230': 'NX32F002TS',
+    'NX32F003TS': 'NX32F003TS',
 }
 
 CHIP_ALGORITHMS = {
     'MM32G0001A': 'MM32G001-OPT_ext.bin',
     'MM32SPIN0230': 'MM32SPIN0230-OPT_ext.bin',
 }
+# 仅有算法名的旧镜像仍优先识别为原型号（NX32F002TS）。
+CHIP_ALGORITHMS.update({variant: CHIP_ALGORITHMS[hardware]
+                        for variant, hardware in _CHIP_HARDWARE_MODELS.items()})
 
 
 def _opt_layout(chip):
@@ -83,6 +90,9 @@ class OptConfig:
             json_path = os.path.join(os.path.dirname(__file__), 'chip_config.json')
         with open(json_path, 'r', encoding='utf-8') as f:
             self.data = json.load(f)
+        for variant, hardware in _CHIP_HARDWARE_MODELS.items():
+            if hardware in self.data:
+                self.data[variant] = self.data[hardware]
         # 保留bindings_path参数兼容旧调用；不再读取或保存可编辑的算法绑定。
 
     def get_chip_models(self):
@@ -92,6 +102,10 @@ class OptConfig:
     def get_chip(self, model):
         """Return OPT configuration dict for a given chip model, or None."""
         return self.data.get(model)
+
+    def get_pin_count(self, model):
+        """Return the known package pin count, or None."""
+        return _CHIP_PIN_COUNTS.get(model)
 
     def get_algorithm(self, model):
         # 未选择或未知芯片返回空名，不能套用其他芯片算法。

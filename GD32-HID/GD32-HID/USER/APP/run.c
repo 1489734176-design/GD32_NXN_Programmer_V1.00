@@ -263,6 +263,7 @@ static const char *selected_chip_name(void)
         return "\xCE\xB4\xD1\xA1\xD4\xF1"; /* 未选择 */
     if(!strncmp(rec->chip, "MM32G0001A", sizeof(rec->chip))) return "NX32F001T";
     if(!strncmp(rec->chip, "MM32SPIN0230", sizeof(rec->chip))) return "NX32F002TS";
+    if(!strncmp(rec->chip, "NX32F003TS", sizeof(rec->chip))) return "NX32F003TS";
     return "\xCE\xB4\xD6\xAA"; /* 未知 */
 }
 
@@ -810,8 +811,9 @@ static uint8_t restore_selection_object(const program_selection_t *sel)
 
 /* 应用镜像：校验 → 写 app_data → 绑定次数 → 保存选择 → 更新 bank current。
  * id - 0..99；IMAGE_ID_NONE 清空当前选择并持久化表 current=0xFF。
+ * verified_sum is only supplied for the record just verified and committed by this command.
  * 返回 - IMG_OK 或 IMG_ERR_*。只在主任务、USB 空闲且未烧录时调用。 */
-uint8_t image_apply(uint8_t id)
+static uint8_t image_apply_selection(uint8_t id, const uint32_t *verified_sum)
 {
     image_record_t rec;
     program_selection_t old_sel;
@@ -841,9 +843,19 @@ uint8_t image_apply(uint8_t id)
     }
 
     if(id >= IMAGE_SLOTS) return IMG_ERR_FMT;
-    if(!image_store_read_record(id, &rec)) return IMG_ERR_STORAGE;
-    err = image_validate_record(&rec, &sum);
-    if(err != IMG_OK) return err;
+    if(verified_sum)
+    {
+        const image_record_t *committed = image_store_current_record();
+        if(!committed || committed->id != id) return IMG_ERR_STORAGE;
+        rec = *committed;
+        sum = *verified_sum;
+    }
+    else
+    {
+        if(!image_store_read_record(id, &rec)) return IMG_ERR_STORAGE;
+        err = image_validate_record(&rec, &sum);
+        if(err != IMG_OK) return err;
+    }
 
     capture_program_selection(&old_sel);
     memcpy(app_data.firmware_name, rec.algo, sizeof(app_data.firmware_name));
@@ -876,6 +888,29 @@ uint8_t image_apply(uint8_t id)
     display_metadata_load_current();
     reset_feedback(); g_ui_ready = 0; oled.Refresh_flag = 1;
     return IMG_OK;
+}
+
+uint8_t image_apply(uint8_t id)
+{
+    return image_apply_selection(id, NULL);
+}
+
+uint8_t image_commit_and_apply(FIL *fil, uint32_t seq, uint32_t crc,
+                                uint8_t *commit_detail, uint8_t *apply_result)
+{
+    uint32_t verified_sum;
+    uint8_t committed = image_store_commit_from_file(fil, seq, crc, commit_detail, &verified_sum);
+    f_close(fil);
+    if(!committed)
+    {
+        image_store_init();
+        (void)image_apply(image_store_current());
+        return 0;
+    }
+    /* No intervening file mutations under the main task's FS lock. Only this
+     * commit can pass a verified SUM; manual apply and recovery still validate. */
+    *apply_result = image_apply_selection(image_store_current(), &verified_sum);
+    return 1;
 }
 
 /* 关闭所有中断（PRIMASK置1），用于保护不可被打断的短临界区。
@@ -959,15 +994,16 @@ static void show_boot_logo(void)
     }
     if(res != FR_OK || row < logo_h)
         UI_TextColor((LCD_WIDTH - 24U) / 2U, (LCD_HEIGHT - 16U) / 2U, "NXN", 16, 1, LCD_RED);
-    vTaskDelay(pdMS_TO_TICKS(1000));
 }
 
 void start_page(void)
 {
     uint8_t ret, legacy_ok;
     program_selection_t legacy_selection;
-    burn_quota_init(); selection_store_init();
     ret = f_mount(&fs, "0:", 1);
+    /* Display the splash during real startup work, not a fixed readiness delay. */
+    show_boot_logo();
+    burn_quota_init(); selection_store_init();
     if(ret == FR_OK)
     {
         image_store_init();
@@ -1004,7 +1040,6 @@ void start_page(void)
     app_data.mode = 2; app_data.head = 2; g_ui_ready = 0;
     reset_feedback();
     if(ret != FR_OK) { g_ui_state = UI_PROGRESS_FAILED; strcpy(g_last_status, "\xCE\xC4\xBC\xFE\xCF\xB5\xCD\xB3\xD2\xEC\xB3\xA3"); }
-    show_boot_logo();
     draw_main();
 }
 
@@ -2867,7 +2902,8 @@ void run_task(void *pvParameters)
                     break;
                 default: app_data.mode = 2; oled.Refresh_flag = 1; break;
 			}
-			vTaskDelay(pdMS_TO_TICKS(5)); /* 避免待机空转，保证USB及按键任务及时运行。 */
+			/* Wake immediately for a queued WinUSB command; retain the idle UI/burn cadence. */
+			(void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5));
 		}
 }
 
@@ -2886,24 +2922,11 @@ void usb_task(void *pvParameters)
 
 #endif /* DAP_ONLINE_ENABLE */
 
-/* LED指示任务：按当前界面与连接状态驱动HID/MSC/CDC三色灯；
- * CDC_LED_SELFTEST=1时先闪3下自检。
+/* LED指示任务：按当前界面与连接状态驱动HID/MSC/CDC三色灯。
  * pvParameters - FreeRTOS任务入参，本任务不使用（创建时传NULL）
  * 返回         - 不返回（FreeRTOS任务，内部死循环） */
 void led_task(void *pvParameters)
 {
-#if CDC_LED_SELFTEST
-	/* 上电自检：CDC_LED 对应 LED3(PC5)，这里闪 3 下确认接线正确。
-	   正常运行时 CDC_LED 不参与指示，只有关机充电时才会轮到它 */
-	{
-		uint8_t n;
-		for(n = 0; n < 3; n++)
-		{
-			CDC_LED_ON;  vTaskDelay(120);
-			CDC_LED_OFF; vTaskDelay(120);
-		}
-	}
-#endif
 	while(1)
 	{
 /* 在线仿真专用部分：宏为0时不编译；离线SWD/OPT及WinUSB传输继续保留。 */

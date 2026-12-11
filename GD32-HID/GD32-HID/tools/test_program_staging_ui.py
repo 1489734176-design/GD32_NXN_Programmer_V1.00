@@ -13,6 +13,7 @@ import image_tool as table
 import probe_device as wire
 from note_font import NAME_DIR, build_filename
 from test_host_reconnect import SimulatedUSB, TEST_KEY, assert_sealed_install
+from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QFileDialog, QMessageBox
 
@@ -32,8 +33,14 @@ class ProgramStagingTests(unittest.TestCase):
         self.enterContext(patch("publisher_secret.load_sealing_key", return_value=TEST_KEY))
         self.warning = self.enterContext(patch.object(QMessageBox, "warning"))
         self.information = self.enterContext(patch.object(QMessageBox, "information"))
+        self.window = host.DAPLinkManager(auto_connect=False)
+        self.addCleanup(self.window.close)
+
+    def use_automatic_connection(self):
+        self.assertTrue(self.window.close())
         self.window = host.DAPLinkManager()
         self.addCleanup(self.window.close)
+        return self.window
 
     def until(self, condition):
         deadline = time.monotonic() + 4
@@ -67,8 +74,29 @@ class ProgramStagingTests(unittest.TestCase):
         self.discovery.assert_not_called()
         self.assertEqual(list(self.directory.iterdir()), [self.file])
 
-    def test_default_slot_zero_seals_cached_bytes_and_settings_in_memory(self):
+    def test_0230_packages_have_distinct_selector_keys_and_use_the_same_opt_and_algorithm(self):
         window = self.window
+        self.load(self.file)
+        images = []
+        for label, model, pins in (("NX32F002TS", "MM32SPIN0230", 28),
+                                   ("NX32F003TS", "NX32F003TS", 24)):
+            window.cmb_chip.setCurrentText(label)
+            self.assertEqual(window.cmb_chip.currentText(), label)
+            self.assertEqual(window.cmb_chip.currentData(), model)
+            self.assertEqual(window.cmb_chip.currentData(Qt.ToolTipRole), f"{pins} 引脚")
+            self.assertEqual(window.lbl_flash_size.text(), "32,768 字节")
+            window.chk_opt.setChecked(True)
+            image = window._build_remote_image(0)
+            self.assertEqual(image.chip, model)
+            images.append(image)
+        legacy, variant = images
+        self.assertEqual(variant.algorithm_name, legacy.algorithm_name)
+        self.assertEqual(variant.algorithm, legacy.algorithm)
+        self.assertTrue(variant.opt)
+        self.assertEqual(variant.opt, legacy.opt)
+
+    def test_default_slot_zero_seals_cached_bytes_and_settings_in_memory(self):
+        window = self.use_automatic_connection()
         self.assertEqual(window.cmb_image.currentText(), '000')
         self.assertEqual(window.btn_inject_program.text(), '下载到 000 号镜像')
         self.load(self.file)
@@ -79,7 +107,6 @@ class ProgramStagingTests(unittest.TestCase):
         window.chk_channel_b.setChecked(True)
         image = window._build_remote_image(0)
         self.file.unlink()
-        window.btn_connect.trigger()
         self.until(window.btn_inject_program.isEnabled)
         with patch.object(window.device, "push", side_effect=AssertionError("不应从临时文件上传")), \
                 patch.object(tempfile, "TemporaryDirectory", side_effect=AssertionError("不应暂存明文")), \
@@ -118,10 +145,9 @@ class ProgramStagingTests(unittest.TestCase):
         self.discovery.assert_not_called()
 
     def test_loading_another_source_updates_the_flash_summary(self):
-        window = self.window
+        window = self.use_automatic_connection()
         self.load(self.file)
         window.cmb_chip.setCurrentText("NX32F001T")
-        window.btn_connect.trigger()
         self.until(window.btn_inject_program.isEnabled)
         window.btn_inject_program.click()
         self.until(lambda: not window.import_in_progress)
@@ -136,9 +162,8 @@ class ProgramStagingTests(unittest.TestCase):
         self.assertEqual(window.lbl_file_checksum.text(), '0x000000FF')
 
     def test_numbered_opt_names_and_quota_are_scoped_to_the_selected_slot(self):
-        window = self.window
+        window = self.use_automatic_connection()
         window.cmb_chip.setCurrentText("NX32F001T")
-        window.btn_connect.trigger()
         self.until(window._can_use_usb)
         for slot, source_name in ((0, 'Board.BIN'), (85, 'Board.BIN'),
                                   (99, 'board.rev2-' + 'x' * 30 + '.bin')):
@@ -161,10 +186,9 @@ class ProgramStagingTests(unittest.TestCase):
         self.assertEqual({i for i in range(table.IMAGE_SLOTS) if self.usb.record(i)['valid']}, {0, 85, 99})
 
     def test_failed_worker_start_leaves_no_writes_and_allows_retry(self):
-        window = self.window
+        window = self.use_automatic_connection()
         self.load(self.file)
         window.cmb_chip.setCurrentText("NX32F002TS")
-        window.btn_connect.trigger()
         self.until(window.btn_inject_program.isEnabled)
         with patch.object(host.LocalImageWorker, "start", side_effect=OSError("无法启动线程")):
             window._on_inject_program()
@@ -247,7 +271,7 @@ class ProgramStagingTests(unittest.TestCase):
         self.assertEqual(window._build_opt_bytes(), defaults_002)
         self.assertFalse(window.chk_opt.isChecked())
 
-        reopened = host.DAPLinkManager()
+        reopened = host.DAPLinkManager(auto_connect=False)
         self.addCleanup(reopened.close)
         reopened.cmb_chip.setCurrentText('NX32F002TS')
         self.assertEqual(reopened._build_opt_bytes(), defaults_002)
@@ -256,15 +280,17 @@ class ProgramStagingTests(unittest.TestCase):
         self.assertNotEqual(reopened._build_opt_bytes(), edited_001)
         self.discovery.assert_not_called()
 
-    def test_pending_reconnection_allows_local_work_but_reserves_usb_until_finished(self):
-        window = self.window
+    def test_pending_probe_allows_local_work_but_reserves_usb_until_finished(self):
+        window = self.use_automatic_connection()
+        self.until(window._can_use_usb)
         self.load(self.file)
         window.cmb_chip.setCurrentText("NX32F001T")
         window.cmb_image.setCurrentText("099")
         self.usb.hold_command = wire.CMD_GET_STATUS
-        window.btn_connect.trigger()
+        window._poll_connection()
         self.until(self.usb.held.is_set)
         try:
+            self.assertFalse(window.btn_inject_program.isEnabled())
             self.assertTrue(window.btn_remote_image.isEnabled())
             with patch("remote_image_dialog.RemoteImageDialog") as factory:
                 dialog = factory.return_value
@@ -285,6 +311,26 @@ class ProgramStagingTests(unittest.TestCase):
         finally:
             self.usb.release.set()
             self.until(lambda: window._connection_job is None and not window._usb_busy)
+
+    def test_startup_discovery_does_not_assign_a_new_target_to_an_open_dialog(self):
+        self.usb.hold_command = wire.CMD_GET_STATUS
+        window = self.use_automatic_connection()
+        try:
+            self.until(self.usb.held.is_set)
+            with patch("remote_image_dialog.RemoteImageDialog") as factory:
+                dialog = factory.return_value
+
+                def session():
+                    self.usb.release.set()
+                    self.until(lambda: window._connection_job is None)
+
+                dialog.exec_.side_effect = session
+                window.btn_remote_image.click()
+                dialog.set_pull_available.assert_called_once_with(False)
+            self.assertTrue(window._can_use_usb())
+        finally:
+            self.usb.release.set()
+            self.until(lambda: window._connection_job is None)
 
 
 if __name__ == "__main__":

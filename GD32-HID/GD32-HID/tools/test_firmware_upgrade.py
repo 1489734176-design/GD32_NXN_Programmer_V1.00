@@ -434,7 +434,7 @@ class WindowTests(unittest.TestCase):
         import daplink_manager
         from firmware_upload_dialog import FirmwareUploadDialog
 
-        window = daplink_manager.DAPLinkManager()
+        window = daplink_manager.DAPLinkManager(auto_connect=False)
         self.addCleanup(window.close)
         self.assertEqual(window.btn_firmware_upload.text(), "上传升级文件")
         with patch.object(FirmwareUploadDialog, "exec_", return_value=0) as shown:

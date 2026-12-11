@@ -28,6 +28,7 @@
 #define IMAGE_REC_FLAG_SEALED      0x40U
 #define IMAGE_REC_FLAG_DISPLAY_NAME 0x20U /* physical basename + ".nam" */
 #define IMAGE_CAP_DISPLAY_NAME      0x01U
+#define IMAGE_CAP_FILE_SHA256       0x02U
 #define IMAGE_FW_MAX              102400UL  /* 每槽固件上限 100KB */
 #define IMAGE_STAGE_FILE          "0:/download/stg.dat"
 
@@ -109,9 +110,14 @@ uint32_t image_store_crc(void);
  * fil       - 已打开在 0:/download/stg.dat 的 FIL，函数内部 f_lseek(0)
  * expected_seq - 上位机读到的 active seq；必须等于当前 active seq
  * expected_crc - 上位机计算的整表 CRC32
- * detail    - 失败细节：1=尺寸/格式/CRC，2=文件读失败，3=seq冲突，4=写后表无效
- * 返回 1 表示新 bank 已成为有效活动表。 */
+ * detail    - 失败细节：1=尺寸/格式/CRC，2=文件读失败，3=seq冲突，4=写后表无效，7=镜像校验失败
+ * 返回 1 表示新 bank 已成为有效活动表。verified_sum 在成功时返回经校验的当前镜像 SUM32。 */
 uint8_t image_store_commit_from_file(FIL *fil, uint32_t expected_seq,
-                                     uint32_t expected_crc, uint8_t *detail);
+                                     uint32_t expected_crc, uint8_t *detail,
+                                     uint32_t *verified_sum);
+/* Main task, with the FS lock. Closes the staged file. On successful bank commit,
+ * apply_result receives IMG_* for the effective selection. */
+uint8_t image_commit_and_apply(FIL *fil, uint32_t seq, uint32_t crc,
+                                uint8_t *commit_detail, uint8_t *apply_result);
 
 #endif

@@ -1,12 +1,16 @@
-"""Opt-in startup probe for the two windowed bootloaders; normal startup is untouched."""
+"""Opt-in startup probe; normal startup and license enforcement are unchanged."""
 import sys
 
 
 def launch(start, expected_class):
-    if sys.argv[1:2] != ['--nx-frozen-smoke']:
+    flag = sys.argv[1:2]
+    if flag not in (['--nx-frozen-smoke'], ['--nx-frozen-smoke-locked']):
         return start()
-    if len(sys.argv) != 3:
+    locked = flag == ['--nx-frozen-smoke-locked']
+    if len(sys.argv) != 3 or (locked and expected_class != 'CommercialWriter'):
         return 2
+    if locked:
+        expected_class = 'LicenseActivation'
 
     import hashlib
     import json
@@ -21,7 +25,8 @@ def launch(start, expected_class):
         root = Path(sys._MEIPASS).resolve()
         record['extraction_directory'] = str(root)
         os.environ['QT_QPA_PLATFORM'] = 'offscreen'
-        from PyQt5.QtCore import QTimer, QT_VERSION_STR
+        from PyQt5.QtCore import QTimer, QT_VERSION_STR, Qt
+        from PyQt5.QtGui import QGuiApplication
         from PyQt5.QtGui import QImage
         from PyQt5.QtWidgets import QApplication
         import usb.core
@@ -64,6 +69,16 @@ def launch(start, expected_class):
                     if len(matches) != 1:
                         raise RuntimeError(f'Expected one shown {expected_class}; got {len(matches)}')
                     window, = matches
+                    if not (app.testAttribute(Qt.AA_EnableHighDpiScaling) and app.testAttribute(Qt.AA_Use96Dpi)
+                            and QGuiApplication.highDpiScaleFactorRoundingPolicy() == Qt.HighDpiScaleFactorRoundingPolicy.PassThrough):
+                        raise RuntimeError('Missing per-monitor Qt DPI setup')
+                    record['per_monitor_scaling'] = True
+                    if locked:
+                        if 'daplink_manager' in sys.modules or 'full_writer' in sys.modules:
+                            raise RuntimeError('Writer loaded before commercial activation')
+                        record.update(window=type(window).__name__, license_denial=window.failure_reason)
+                        window.close()
+                        return
                     if expected_class == 'CustomerWriter':
                         if hasattr(window, 'btn_disk') or hasattr(window, 'wipe_action'):
                             raise RuntimeError('Publisher maintenance action in customer window')
@@ -77,23 +92,44 @@ def launch(start, expected_class):
                     assets = [root / 'nxn_brand.png']
                     config = root / 'chip_config.json'
                     algorithm_dir = root / 'algorithms'
-                    if expected_class == 'FullWriter':
-                        if window.btn_disk not in window.toolbar.actions() or window.btn_disk.text() != 'U盘':
-                            raise RuntimeError('Missing publisher disk action')
-                        if (window.wipe_action not in window.menuBar().actions() or
-                                window.wipe_action.text() != '清空烧录器存储' or
-                                window.wipe_action in window.toolbar.actions()):
-                            raise RuntimeError('Missing full-only storage maintenance menu action')
-                        if window.btn_firmware_upload not in window.toolbar.actions():
-                            raise RuntimeError('Missing firmware upload action')
+                    if expected_class in ('FullWriter', 'CommercialWriter'):
+                        choices = [window.cmb_chip.itemText(i) for i in range(1, window.cmb_chip.count())]
+                        if 'NX32F003TS' not in choices or not window._connection_timer.isActive():
+                            raise RuntimeError('Missing 24-pin model or automatic discovery')
+                        if any(a.text() in ('🔌 连接', '⏏ 断开') for a in window.toolbar.actions()):
+                            raise RuntimeError('Manual connection actions still visible')
+                        record['selectable_chips'] = choices
+                        if expected_class == 'FullWriter':
+                            if window.btn_disk not in window.toolbar.actions() or window.btn_disk.text() != 'U盘':
+                                raise RuntimeError('Missing publisher disk action')
+                            if (window.wipe_action not in window.menuBar().actions() or
+                                    window.wipe_action.text() != '清空烧录器存储' or
+                                    window.wipe_action in window.toolbar.actions()):
+                                raise RuntimeError('Missing full-only storage maintenance menu action')
+                            if window.btn_firmware_upload not in window.toolbar.actions():
+                                raise RuntimeError('Missing firmware upload action')
+                            assets.append(root / 'boot_logo.bin')
+                            record['release_seal_loaded'] = True
+                        else:
+                            if (window.btn_disk in window.toolbar.actions()
+                                    or window.btn_firmware_upload in window.toolbar.actions()
+                                    or window.btn_remote_image.isVisible() or hasattr(window, 'wipe_action')
+                                    or hasattr(window, 'service_dialog') or (root / 'boot_logo.bin').exists()):
+                                raise RuntimeError('Factory-only action or asset in the commercial writer')
+                            if (not window.btn_inject_program.isVisible()
+                                    or window.btn_load_program not in window.toolbar.actions()
+                                    or window.btn_opt_page not in window.toolbar.actions()):
+                                raise RuntimeError('Commercial writer is missing local programming controls')
                         from publisher_secret import load_sealing_key
-                        load_sealing_key()
-                        record['release_seal_loaded'] = True
+                        key = load_sealing_key()
+                        if expected_class == 'CommercialWriter':
+                            from license_core import fleet_code
+                            record['isolated_fleet'] = fleet_code(key)
                         chips = json.loads(config.read_bytes())
                         algos = sorted(algorithm_dir.glob('*.bin'))
                         if not chips or not algos:
                             raise RuntimeError('Missing full-writer chip data')
-                        assets.extend([config, root / 'boot_logo.bin', *algos])
+                        assets.extend([config, *algos])
                         record['chips'] = sorted(chips)
                     elif config.exists() or algorithm_dir.exists() or (root / 'boot_logo.bin').exists():
                         raise RuntimeError('Client extracted full-writer chip data')

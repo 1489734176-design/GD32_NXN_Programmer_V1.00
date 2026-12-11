@@ -46,6 +46,8 @@
 /* Authenticated storage wipe (full NX Writer only). */
 #define CMD_WIPE_CHALLENGE        0x20U
 #define CMD_WIPE_EXECUTE          0x21U
+/* Read back the size and SHA-256 of a closed, on-disk NXS4 asset. */
+#define CMD_FILE_SHA256             0x22U
 
 /* Response status codes */
 #define STATUS_OK                   0x00U

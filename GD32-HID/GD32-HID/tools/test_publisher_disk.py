@@ -14,7 +14,8 @@ import daplink_manager as host
 import publisher_disk as disk
 from firmware_upgrade import DiskTarget
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QMessageBox
+from probe_device import ProgrammerNotFound
 from windows_release import release_policy
 
 
@@ -155,11 +156,19 @@ class ToolbarTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
-    def settle(self, window):
+    def until(self, condition):
         deadline = time.monotonic() + 3
-        while window._usb_busy and time.monotonic() < deadline:
+        while not condition() and time.monotonic() < deadline:
             QTest.qWait(10)
-        self.assertFalse(window._usb_busy)
+        self.assertTrue(condition())
+
+    def settle(self, window):
+        self.until(lambda: not window._usb_busy)
+
+    def poll_n_times(self, window, count):
+        for _ in range(count):
+            window._poll_connection()
+            self.until(lambda: window._connection_job is None)
 
     def test_button_worker_interlocks_eject_and_customer_exclusion(self):
         from customer_writer import CustomerWriter
@@ -169,14 +178,14 @@ class ToolbarTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             release_policy.check_names(["nested/publisher_disk.pyc"], "customer")
         self.assertIn("publisher_disk", release_policy.REQUIRED["full"])
-        window = host.DAPLinkManager()
+        device = Mock(identity=("serial", SERIAL))
+        device.is_connected.return_value = False
+        window = host.DAPLinkManager(device=device)
         self.addCleanup(window.close)
-        window.device = Mock()
-        window.device.is_connected.return_value = True
         self.assertIn(window.btn_disk, window.toolbar.actions())
         self.assertFalse(window.btn_disk.isEnabled())
-        window._watch_connection = True
-        window._connection_job = Mock(probe=True)
+        device.is_connected.return_value = True
+        window._connection_job = object()
         window._update_toolbar_state()
         self.assertFalse(window.btn_disk.isEnabled())
         window._connection_job = None
@@ -194,7 +203,6 @@ class ToolbarTests(unittest.TestCase):
             window.btn_disk.trigger()
             self.assertTrue(entered.wait(3))
             try:
-                self.assertFalse(window.btn_disconnect.isEnabled())
                 self.assertFalse(window.btn_disk.isEnabled())
                 self.assertFalse(window._can_use_usb())
                 window._poll_connection()
@@ -206,11 +214,91 @@ class ToolbarTests(unittest.TestCase):
             op.assert_called_once()
             self.assertEqual(window.btn_disk.text(), "弹出U盘")
             self.assertTrue(window.btn_disk.isEnabled())
+            window._poll_connection()
+            self.assertIsNone(window._connection_job)
+            device.connect.assert_not_called()
+            self.assertFalse(window.btn_remote_image.isEnabled())
             window.btn_disk.trigger()
             self.settle(window)
             eject.assert_called_once_with(TARGET)
             self.assertEqual(window.btn_disk.text(), "U盘")
             self.assertFalse(window.btn_disk.isEnabled())
+
+        window._startup_connection_timer.stop()
+        window._connection_timer.stop()
+        device.connect.side_effect = ProgrammerNotFound("Original programmer not present")
+        self.poll_n_times(window, 3)
+        self.assertEqual(device.connect.call_args_list, [call()] * 3)
+        self.assertEqual(device.identity, ("serial", SERIAL))
+        self.assertEqual(window.lbl_status_text.text(), "等待原烧录器重新连接…")
+
+    def test_uncertain_disk_authorization_keeps_the_original_pin(self):
+        device = Mock(identity=("serial", SERIAL))
+        device.is_connected.return_value = True
+        window = host.DAPLinkManager(device=device)
+        self.addCleanup(window.close)
+        window._startup_connection_timer.stop()
+        window._connection_timer.stop()
+
+        def lost_reply(_device):
+            device.is_connected.return_value = False
+            raise OSError("lost OPEN acknowledgement")
+
+        with patch.object(disk, "open_disk", side_effect=lost_reply), patch.object(QMessageBox, "warning") as warn:
+            window.btn_disk.trigger()
+            self.settle(window)
+        warn.assert_called_once()
+        self.assertEqual(window.lbl_status_text.text(), "等待原烧录器重新连接…")
+        device.connect.side_effect = ProgrammerNotFound("Original programmer not present")
+        self.poll_n_times(window, 2)
+        self.assertEqual(device.connect.call_args_list, [call(), call()])
+        self.assertEqual(device.identity, ("serial", SERIAL))
+
+        def original_returns():
+            device.is_connected.return_value = True
+
+        device.connect.side_effect = original_returns
+        self.poll_n_times(window, 1)
+        self.assertTrue(window._can_use_usb())
+        self.assertFalse(window._maintenance_pin)
+
+    def test_close_waits_for_safe_eject_without_restarting_discovery(self):
+        device = Mock(identity=("serial", SERIAL))
+        device.is_connected.return_value = True
+        window = host.DAPLinkManager(device=device)
+        self.addCleanup(window.close)
+        window.show()
+        entered, release = threading.Event(), threading.Event()
+
+        def open_device(_device):
+            device.is_connected.return_value = False
+            return TARGET
+
+        def eject_device(_disk):
+            entered.set()
+            self.assertTrue(release.wait(3))
+
+        with patch.object(disk, "open_disk", side_effect=open_device), \
+                patch.object(disk, "eject_disk", side_effect=eject_device) as eject:
+            window.btn_disk.trigger()
+            self.settle(window)
+            self.assertEqual(window.btn_disk.text(), "弹出U盘")
+            self.assertFalse(window.close())  # Close is only accepted after safe eject.
+            try:
+                self.assertTrue(entered.wait(3))
+                self.assertTrue(window.isVisible())
+                window._poll_connection()
+                device.connect.assert_not_called()
+                device.disconnect.assert_not_called()
+            finally:
+                release.set()
+                self.settle(window)
+            eject.assert_called_once_with(TARGET)
+        self.assertFalse(window.isVisible())
+        QTest.qWait(30)
+        device.connect.assert_not_called()
+        device.disconnect.assert_called_once()
+        self.assertFalse(window._connection_timer.isActive())
 
 
 if __name__ == "__main__":

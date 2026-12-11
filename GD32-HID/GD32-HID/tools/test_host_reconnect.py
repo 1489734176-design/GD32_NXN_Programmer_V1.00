@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import unittest
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -21,7 +22,7 @@ from remote_image_device import ALGO, BIN, CHANNEL_B, CHANNEL_SET, DOWNLOAD
 from sealed_image import ASSET_ROLES, SEALED_HEADER, SEALED_MAGIC, SEALED_OPT_PRESENT
 from test_remote_image_device import MemoryProbe
 from PyQt5.QtTest import QSignalSpy, QTest
-from PyQt5.QtWidgets import QApplication, QFileDialog
+from PyQt5.QtWidgets import QApplication, QDialog, QFileDialog
 
 
 TEST_KEY = bytes(range(32))
@@ -30,7 +31,9 @@ OK, ERR = bytes([wire.STATUS_OK]), bytes([wire.STATUS_ERR])
 
 class SimulatedUSB:
     """Map WinUSB packets to the existing FatFs/image/quota model, initially empty."""
-    def __init__(self):
+    def __init__(self, serial='TEST-01'):
+        self.serial = serial
+        self.other_devices = []
         self.powered = True
         self.generation = 1
         self.packets = []
@@ -41,7 +44,7 @@ class SimulatedUSB:
         self.storage.valid = False
         self.storage.current = self.storage.saved = table.IMAGE_ID_NONE
         self.storage.seq = 0
-        self.quota_fault = False
+        self.quota_fault = self.supports_file_sha256 = False
         self.upload_path = self.read_path = None
         self.closed_uploads = []
 
@@ -105,9 +108,17 @@ class SimulatedUSB:
             return OK
         if cmd == table.CMD_SEALED_IMAGE_READY:
             return OK if fs.sealed_image_supported else ERR
+        if cmd == table.CMD_FILE_SHA256:
+            if not self.supports_file_sha256 or self.upload_path is not None or self.read_path is not None:
+                return ERR
+            data = fs.files.get(arg.decode('ascii').lower(), b'')
+            if not data.startswith(SEALED_MAGIC):
+                return ERR
+            return OK + struct.pack('<I', len(data)) + sha256(data).digest()
         if cmd == table.CMD_IMAGE_INFO:
+            caps = table.IMAGE_CAP_DISPLAY_NAME | (table.IMAGE_CAP_FILE_SHA256 if self.supports_file_sha256 else 0)
             return (OK + bytes([table.IMAGE_BANK_VERSION, table.IMAGE_SLOTS, fs.current, int(fs.valid)])
-                    + struct.pack('<I', fs.seq) + bytes([table.IMAGE_CAP_DISPLAY_NAME]))
+                    + struct.pack('<I', fs.seq) + bytes([caps]))
         if cmd == table.CMD_IMAGE_GET_RECORD:
             slot, offset = arg
             record = fs.image_get_record(slot)[offset:offset + wire.MAX_DATA]
@@ -135,9 +146,12 @@ class SimulatedUSB:
             return OK + struct.pack('<BBBI', 2, quota['enabled'], self.quota_fault, quota['remaining'])
         raise AssertionError(f'unexpected USB command: 0x{cmd:02x}')
 
-    def find(self, **kwargs):
-        if not self.powered:
-            return iter(()) if kwargs.get('find_all') else None
+    def find(self, *, find_all=False, custom_match=None, **kwargs):
+        devices = (unit.descriptor() for unit in (self, *self.other_devices) if unit.powered)
+        matches = (dev for dev in devices if custom_match is None or custom_match(dev))
+        return matches if find_all else next(matches, None)
+
+    def descriptor(self):
         generation = self.generation
         packet = b''
 
@@ -158,6 +172,7 @@ class SimulatedUSB:
                 self.held.set()
                 if not self.release.wait(5):
                     raise AssertionError('test did not release transfer')
+                check_handle()
             reply = self._reply(packet)
             if packet[0] == self.drop_reply:
                 self.drop_reply = None
@@ -168,10 +183,10 @@ class SimulatedUSB:
 
         endpoints = [Mock(bEndpointAddress=wire.EP_OUT, write=write),
                      Mock(bEndpointAddress=wire.EP_IN, read=read)]
-        dev = Mock(serial_number='TEST-01', bus=1, port_numbers=(4, 1))
+        dev = Mock(serial_number=self.serial, bus=1, port_numbers=(4, 1))
         dev.is_kernel_driver_active.return_value = False
         dev.get_active_configuration.return_value = {(wire.CUSTOMBULK_INTERFACE, 0): endpoints}
-        return iter([dev]) if kwargs.get('find_all') else dev
+        return dev
 
     def requests(self, command):
         return [packet for _, packet in self.packets if packet[0] == command]
@@ -289,6 +304,54 @@ class HostReconnectTests(unittest.TestCase):
                 self.assertEqual(self.usb.requests(wire.CMD_SET_BURN_QUOTA), [limit])
                 self.assertEqual(len(self.usb.requests(table.CMD_IMAGE_COMMIT)), 1)
 
+    def test_nx32f002ts_download_replaces_ciphertext_read_packets_with_three_digests(self):
+        image = LoadedProgram(self.bin.name, bytes(range(256)) * 128).as_remote_image(
+            2, 'MM32SPIN0230', '', False, True, 12, b'\xa5\x5a\x00\xff')
+        read_counts = []
+        for supports_digest in (False, True):
+            self.device.disconnect()
+            self.usb = SimulatedUSB()
+            self.usb.supports_file_sha256 = supports_digest
+            self.discovery.side_effect = self.usb.find
+            ok, message = self.install(image)
+            self.assertTrue(ok, message)
+            rec = assert_sealed_install(self, self.usb, image)
+            read_counts.append(len(self.usb.requests(wire.CMD_READ_DATA)))
+            digests = self.usb.requests(table.CMD_FILE_SHA256)
+            expected = [(ALGO + rec['algo']), (BIN + rec['bin']), (BIN + table.opt_name_for(rec['bin']))]
+            self.assertEqual([packet[1:].decode('ascii') for packet in digests], expected if supports_digest else [])
+            self.assertEqual(len(self.usb.requests(table.CMD_IMAGE_COMMIT)), 1)
+        ciphertext_reads = sum((len(self.usb.storage.files[path]) + wire.MAX_DATA - 1) // wire.MAX_DATA
+                               for path in expected)
+        self.assertGreater(ciphertext_reads, 600)
+        self.assertEqual(read_counts[0] - read_counts[1], ciphertext_reads)
+
+    def test_advertised_digest_error_or_mismatch_never_falls_back_or_commits(self):
+        ok, message = self.install(self.image())
+        self.assertTrue(ok, message)
+        original_records = self.usb.storage.records.copy()
+        self.usb.supports_file_sha256 = True
+        reply = self.usb._reply
+        for change in (lambda _: ERR, lambda r: r[:1] + bytes(4) + r[5:],
+                       lambda r: r[:-1] + bytes([r[-1] ^ 1])):
+            with self.subTest(change=change):
+                self.usb.packets.clear()
+
+                def fail_digest(packet):
+                    result = reply(packet)
+                    return change(result) if packet[0] == table.CMD_FILE_SHA256 else result
+
+                with patch.object(self.usb, '_reply', side_effect=fail_digest):
+                    ok, message = self.install(self.image(slot=1))
+                self.assertFalse(ok, message)
+                self.assertIn('回读', message)
+                self.assertEqual(len(self.usb.requests(table.CMD_FILE_SHA256)), 1)
+                self.assertFalse(self.usb.requests(wire.CMD_READ_DATA))
+                self.assertFalse(self.usb.requests(wire.CMD_SET_BURN_QUOTA))
+                self.assertFalse(self.usb.requests(table.CMD_IMAGE_COMMIT))
+                self.assertEqual(self.usb.storage.current, 0)
+                self.assertEqual(self.usb.storage.records, original_records)
+
     def test_replacing_a_numbered_slot_preserves_others_and_uses_fresh_ciphertext(self):
         saved = {}
         for slot, desc, channel in ((0, 'A', False), (99, 'B', True), (0, 'A rev2', True)):
@@ -331,7 +394,6 @@ class HostReconnectTests(unittest.TestCase):
 
     def test_invalid_note_or_oversized_program_stops_before_device_writes(self):
         window = self.window()
-        window.btn_connect.trigger()
         self.until(window._can_use_usb)
         window.cmb_chip.setCurrentText('NX32F002TS')
         for note, size in (('汉' * 17, 1), ('', table.IMAGE_FW_MAX + 1)):
@@ -345,9 +407,29 @@ class HostReconnectTests(unittest.TestCase):
                 self.assertFalse(self.usb.requests(wire.CMD_SET_BURN_QUOTA))
                 self.assertFalse(window.import_in_progress)
 
+    def test_gui_keeps_indeterminate_progress_until_commit_is_confirmed(self):
+        window = self.window()
+        self.until(window._can_use_usb)
+        window.cmb_chip.setCurrentText('NX32F002TS')
+        window.loaded_program = LoadedProgram.from_file(self.bin)
+        self.usb.hold_command = table.CMD_IMAGE_COMMIT
+        self.usb.supports_file_sha256 = True
+        with patch.object(host.QMessageBox, 'information') as done:
+            window._on_inject_program()
+            try:
+                self.until(lambda: self.usb.held.is_set() and '提交镜像' in window.statusBar().currentMessage())
+                self.assertEqual((window.progress.minimum(), window.progress.maximum()), (0, 0))
+                self.assertTrue(window.import_in_progress)
+                done.assert_not_called()
+            finally:
+                self.usb.release.set()
+                self.until(lambda: not window._usb_busy)
+        done.assert_called_once()
+        self.assertIn('耗时', done.call_args.args[2])
+        self.assertIn('设备认证并提交镜像', window.statusBar().toolTip())
+
     def test_gui_imports_hex_with_selected_model_note_and_exact_opt(self):
         window = self.window()
-        window.btn_connect.trigger()
         self.until(window._can_use_usb)
         window.cmb_chip.setCurrentText('NX32F002TS')
         window.cmb_image.setCurrentText('006')
@@ -389,7 +471,6 @@ class HostReconnectTests(unittest.TestCase):
         source = self.bin.with_name('风扇控制器测试版本甲乙_Release.bin')
         source.write_bytes(self.bin.read_bytes())
         window = self.window()
-        window.btn_connect.trigger()
         self.until(window._can_use_usb)
         window.cmb_chip.setCurrentText('NX32F002TS')
         with patch.object(QFileDialog, 'getOpenFileName', return_value=(str(source), '')), \
@@ -446,21 +527,158 @@ class HostReconnectTests(unittest.TestCase):
                 else:
                     self.assertEqual(self.usb.storage.seq, 1)  # COMMIT was executed exactly once.
 
-    def test_gui_power_cycle_transfer_and_manual_disconnect(self):
+    def poll_once(self, window):
+        window._poll_connection()
+        self.until(lambda: window._connection_job is None)
+
+    def test_startup_discovers_late_device_without_manual_actions(self):
+        self.usb.powered = False
+        window = self.window()
+        self.assertEqual([a.text() for a in window.toolbar.actions() if not a.isSeparator()],
+                         ['U盘', '主界面', '打开Flash文件', 'OPT 配置', '上传升级文件'])
+        self.assertFalse(hasattr(window, 'btn_connect'))
+        self.assertFalse(hasattr(window, 'btn_disconnect'))
+        self.assertTrue(window._connection_timer.isActive())
+        self.until(lambda: window.lbl_status_text.text() == '等待烧录器重新连接…')
+        self.assertFalse(window.btn_disk.isEnabled())
+        self.assertTrue(window.btn_remote_image.isEnabled())
+        self.usb.powered = True
+        window._connection_timer.setInterval(40)
+        self.until(window._can_use_usb)
+        self.assertEqual(window.device.identity, ('serial', self.usb.serial))
+        self.assertEqual(window.lbl_status_text.text(), '已连接')
+
+    def test_idle_replacement_waits_for_absence_and_still_prefers_the_original(self):
+        window = self.window()
+        self.until(window._can_use_usb)
+        window._connection_timer.stop()  # Drive ticks to distinguish individual discovery attempts.
+        replacement = SimulatedUSB('TEST-02')
+        replacement.other_devices.append(self.usb)  # The alternative is enumerated first.
+        self.discovery.side_effect = replacement.find
+        original = ('serial', self.usb.serial)
+
+        self.usb.status_reply = ERR
+        for _ in range(3):
+            self.poll_once(window)
+        self.assertFalse(window._can_use_usb())
+        self.assertEqual(window.device.identity, original)
+        self.assertFalse(replacement.packets)  # USB status failure is not physical absence.
+
+        self.usb.powered = False
+        self.poll_once(window)
+        self.assertEqual(window.device.identity, original)
+        self.assertFalse(replacement.packets)  # First missed enumeration only starts the grace period.
+        self.usb.status_reply = OK + bytes(9)
+        self.usb.powered = True
+        self.poll_once(window)
+        self.assertTrue(window._can_use_usb())
+        self.assertEqual(window.device.identity, original)
+        self.assertFalse(replacement.packets)
+
+        self.usb.powered = False
+        self.poll_once(window)  # Stale handle.
+        self.poll_once(window)  # Pinned discovery finds no original device.
+        self.assertFalse(replacement.packets)
+        self.poll_once(window)
+        self.assertTrue(window._can_use_usb())
+        self.assertEqual(window.device.identity, ('serial', replacement.serial))
+        self.assertEqual(replacement.requests(wire.CMD_GET_STATUS), [bytes([wire.CMD_GET_STATUS])])
+
+    def test_replacement_rejects_ambiguous_identity_and_keeps_pin_on_invalid_status(self):
+        self.device.connect()
+        original = self.device.identity
+        self.usb.powered = False
+        replacement = SimulatedUSB(None)
+        self.usb.other_devices = [replacement]
+        with self.assertRaises(wire.ProgrammerNotFound):
+            self.device.connect(allow_replacement=True)
+        unknown = SimulatedUSB('TEST-03')
+        replacement.serial = 'TEST-02'
+        self.usb.other_devices.append(unknown)
+        with self.assertRaises(wire.ProgrammerNotFound):
+            self.device.connect(allow_replacement=True)
+        self.assertFalse(replacement.packets or unknown.packets)
+        unknown.powered = False
+        replacement.status_reply = ERR
+        with self.assertRaisesRegex(ConnectionError, '设备状态响应无效'):
+            self.device.connect(allow_replacement=True)
+        self.assertEqual(self.device.identity, original)
+        self.assertFalse(self.device.is_connected())
+
+    def test_operation_does_not_reconnect_to_a_different_serial(self):
+        self.device.connect()
+        original = self.device.identity
+        self.usb.powered = False
+        replacement = SimulatedUSB('TEST-02')
+        self.usb.other_devices = [replacement]
+        ok, message = self.install(self.image())
+        self.assertFalse(ok)
+        self.assertIn('未找到烧录器', message)
+        self.assertEqual(self.device.identity, original)
+        self.assertFalse(replacement.packets)
+
+    def test_startup_and_polling_are_paused_while_a_modal_is_open(self):
+        window = self.window()
+        dialog = QDialog(window)
+        self.addCleanup(dialog.close)
+        dialog.setModal(True)
+        dialog.show()
+        self.assertIs(QApplication.activeModalWidget(), dialog)
+        window._connection_timer.setInterval(40)
+        ticks = QSignalSpy(window._connection_timer.timeout)
+        self.until(lambda: len(ticks) >= 2)
+        self.discovery.assert_not_called()
+        dialog.close()
+        self.until(window._can_use_usb)
+
+    def test_close_before_initial_poll_cancels_discovery(self):
+        window = self.window()
+        window._connection_timer.setInterval(40)
+        self.assertTrue(window.close())
+        self.assertFalse(window._startup_connection_timer.isActive())
+        self.assertFalse(window._connection_timer.isActive())
+        QTest.qWait(100)
+        self.discovery.assert_not_called()
+
+    def test_close_joins_in_flight_probe_before_disposing_handle(self):
+        window = self.window()
+        self.until(window._can_use_usb)
+        self.usb.hold_command = wire.CMD_GET_STATUS
+        window._poll_connection()
+        self.until(self.usb.held.is_set)
+        job = window._connection_job
+        handle = window.device.dev
+        release = threading.Timer(0.05, self.usb.release.set)
+        release.start()
+        try:
+            self.assertFalse(window._can_use_usb())
+            self.assertTrue(window.close())
+            self.assertTrue(self.usb.release.is_set())
+            self.assertFalse(job.isRunning())
+        finally:
+            self.usb.release.set()
+            release.join()
+        self.dispose.assert_called_once_with(handle)
+        self.assertIsNone(window._connection_job)
+        self.assertFalse(window.device.is_connected())
+        self.assertFalse(window._connection_timer.isActive())
+        self.app.processEvents()  # The queued finished callback may arrive after close.
+        self.dispose.assert_called_once_with(handle)
+
+    def test_gui_auto_reconnect_preserves_settings_and_pauses_during_transfer(self):
         window = self.window()
         window._connection_timer.setInterval(40)
         try:
             with patch.object(QFileDialog, 'getOpenFileName', return_value=(str(self.bin), '')):
                 window.btn_load_program.trigger()
             window.cmb_chip.setCurrentIndex(1)
-            window.btn_connect.trigger()
             self.until(window.btn_inject_program.isEnabled)
             window.chk_quota.setChecked(True)
             window.spin_quota.setValue(63)
             window.cmb_image.setCurrentIndex(window.cmb_image.findData(0))
             window.edit_image_desc.setText('REV-A')
             self.usb.powered = False
-            self.until(lambda: not window.device.is_connected() and not window.btn_inject_program.isEnabled())
+            self.until(lambda: window._connection_job is None and not window._can_use_usb())
             self.assertTrue(window.btn_load_program.isEnabled())
             self.assertEqual(window.lbl_status_text.text(), '等待烧录器重新连接…')
             self.usb.generation += 1
@@ -483,15 +701,11 @@ class HostReconnectTests(unittest.TestCase):
             self.until(lambda: len(ticks) >= 2)
             self.assertEqual(len(self.usb.requests(wire.CMD_GET_STATUS)), probes)
             self.assertFalse(window.btn_inject_program.isEnabled())
+            self.assertFalse(window.close())  # The active transfer owns the handle until it finishes.
             self.usb.release.set()
-            self.until(lambda: window.btn_disconnect.isEnabled() and window.btn_inject_program.isEnabled())
+            self.until(window.btn_inject_program.isEnabled)
             self.assertFalse(warning.called, warning.call_args)
             self.assertIn('000', information.call_args.args[2])
-            window.btn_disconnect.trigger()
-            attempts = self.discovery.call_count
-            QTest.qWait(150)
-            self.assertFalse(window.device.is_connected())
-            self.assertEqual(self.discovery.call_count, attempts)
         finally:
             self.usb.release.set()
             window._connection_timer.stop()

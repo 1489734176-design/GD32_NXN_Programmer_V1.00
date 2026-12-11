@@ -35,6 +35,20 @@ class ProbeMemoryTests(unittest.TestCase):
         packets = [bytes(call.args[0]) for call in self.device.ep_out.write.call_args_list]
         self.assertEqual(packets, list(expected))
 
+    def test_sealed_file_digest_requests_one_closed_file_and_checks_reply_framing(self):
+        from hashlib import sha256
+        digest = sha256(b'test ciphertext').digest()
+        packet = b'\x22' + PATH.encode('ascii')
+        self.exchange(OK + (1234).to_bytes(4, 'little') + digest)
+        self.assertEqual(self.device.file_sha256(PATH), (1234, digest))
+        self.assertPackets(packet)
+        for reply in (b'', OK, OK + bytes(35), OK + bytes(37), ERROR, BUSY):
+            with self.subTest(reply=reply):
+                self.exchange(reply)
+                with self.assertRaises(RuntimeError):
+                    self.device.file_sha256(PATH)
+                self.assertPackets(packet)
+
     def test_sealed_readiness_returns_only_status(self):
         self.exchange(OK)
         self.assertIsNone(self.device.check_sealed_image_support())

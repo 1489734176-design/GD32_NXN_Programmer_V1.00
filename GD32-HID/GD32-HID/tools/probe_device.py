@@ -12,8 +12,9 @@ import libusb_package
 
 from image_tool import (
     CMD_IMAGE_INFO, CMD_IMAGE_COMMIT, CMD_IMAGE_ABORT, CMD_QUOTA_PEEK,
-    CMD_GET_FREE, CMD_IMAGE_GET_RECORD, CMD_SEALED_IMAGE_READY, IMAGE_TIMEOUT, IMAGE_RECORD_SIZE,
-    IMAGE_SLOTS, IMAGE_ID_NONE, IMAGE_CAP_DISPLAY_NAME, ImageCommitError,
+    CMD_GET_FREE, CMD_IMAGE_GET_RECORD, CMD_SEALED_IMAGE_READY, CMD_FILE_SHA256,
+    IMAGE_TIMEOUT, IMAGE_RECORD_SIZE, IMAGE_SLOTS, IMAGE_ID_NONE,
+    IMAGE_CAP_DISPLAY_NAME, IMAGE_CAP_FILE_SHA256, ImageCommitError,
 )
 
 # ─── USB Protocol Constants ────────────────────────────────────────────────────
@@ -86,6 +87,10 @@ class FirmwareUpdateRejected(RuntimeError):
 
 # ─── USB Device Driver ─────────────────────────────────────────────────────────
 
+class ProgrammerNotFound(ConnectionError):
+    """Enumeration found no eligible application USB device, not a failed status check."""
+
+
 class DAPLinkDevice:
     def __init__(self):
         self.dev = None
@@ -94,14 +99,15 @@ class DAPLinkDevice:
         self._command_lock = threading.RLock()
         self.identity = None
 
-    def connect(self):
+    def connect(self, *, allow_replacement=False):
+        """Keep the pin unless the idle writer explicitly permits a verified replacement."""
         with self._command_lock:
             self.disconnect()
             try:
+                self.dev, identity = self._find(allow_replacement)
                 self._open()
                 self.check_status()
-                if self.identity is None:
-                    self.identity = self._identity(self.dev)
+                self.identity = identity if identity is not None else self._identity(self.dev)
             except Exception:
                 self.disconnect()
                 raise
@@ -118,11 +124,32 @@ class DAPLinkDevice:
             return ('port', dev.bus, tuple(dev.port_numbers))
         return None
 
+    def _find(self, allow_replacement):
+        pin = self.identity
+        filters = dict(idVendor=VID, idProduct=PID, backend=libusb_package.get_libusb1_backend())
+        if not pin or not allow_replacement:
+            match = (lambda d: self._identity(d) == pin) if pin else None
+            return usb.core.find(custom_match=match, **filters), pin
+
+        # Prefer the original unit even if more than one USB device is found.
+        candidates = []
+        for dev in usb.core.find(find_all=True, **filters):
+            identity = self._identity(dev)
+            if identity == pin:
+                return dev, pin
+            candidates.append((dev, identity))
+        if len(candidates) > 1:
+            raise ProgrammerNotFound("未找到原烧录器；换机时请只连接目标烧录器。")
+        if candidates:
+            dev, identity = candidates[0]
+            # A missing serial descriptor cannot prove the old serial is absent.
+            if identity is not None and (pin[0] != 'serial' or identity[0] == 'serial'):
+                return dev, identity
+        return None, pin
+
     def _open(self):
-        match = (lambda d: self._identity(d) == self.identity) if self.identity else None
-        self.dev = usb.core.find(idVendor=VID, idProduct=PID, custom_match=match, backend=libusb_package.get_libusb1_backend())
         if self.dev is None:
-            raise ConnectionError("未找到烧录器，请检查供电和 USB 连接。")
+            raise ProgrammerNotFound("未找到烧录器，请检查供电和 USB 连接。")
         try:
             if self.dev.is_kernel_driver_active(CUSTOMBULK_INTERFACE):
                 self.dev.detach_kernel_driver(CUSTOMBULK_INTERFACE)
@@ -479,9 +506,22 @@ class DAPLinkDevice:
             raise RuntimeError("设备不支持镜像功能，请升级固件")
         if len(resp) < 9:
             raise RuntimeError("镜像 INFO 响应无效")
+        capabilities = resp[9] if len(resp) >= 10 else 0
         return dict(version=resp[1], slots=resp[2], current=resp[3],
                     flags=resp[4], seq=struct.unpack_from('<I', resp, 5)[0],
-                    display_name=len(resp) >= 10 and bool(resp[9] & IMAGE_CAP_DISPLAY_NAME))
+                    display_name=bool(capabilities & IMAGE_CAP_DISPLAY_NAME),
+                    file_sha256=bool(capabilities & IMAGE_CAP_FILE_SHA256))
+
+    def file_sha256(self, path):
+        request = bytes([CMD_FILE_SHA256]) + self._fix_path(path).encode('ascii')
+        if len(request) > PACKET_SIZE:
+            raise ValueError(f"设备文件路径过长：{path}")
+        resp = self._send_cmd(request)
+        if resp == bytes([STATUS_BUSY]):
+            raise RuntimeError("设备正忙，无法回读校验密文")
+        if len(resp) != 37 or resp[0] != STATUS_OK:
+            raise RuntimeError(f"设备密文 SHA-256 回读失败：{path}")
+        return struct.unpack_from('<I', resp, 1)[0], resp[5:]
 
     def image_get_record(self, index):
         if not 0 <= index < IMAGE_SLOTS:

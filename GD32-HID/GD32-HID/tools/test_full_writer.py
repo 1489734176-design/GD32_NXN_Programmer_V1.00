@@ -38,6 +38,9 @@ class FullWriterTests(unittest.TestCase):
         self.assertEqual(writer.SERVICE_PORT, urlsplit(client.DEFAULT_URL).port)
         # Port zero delegates port allocation to the OS; no tests take over port 8765.
         self.enterContext(patch.object(writer, 'SERVICE_PORT', 0))
+        no_device = self.enterContext(patch('daplink_manager.DAPLinkDevice')).return_value
+        no_device.is_connected.return_value = False
+        no_device.connect.side_effect = ConnectionError('No simulated programmer connected')
         self.window = writer.FullWriter()
         self.addCleanup(self.window.deleteLater)
         self.addCleanup(self.window.close)

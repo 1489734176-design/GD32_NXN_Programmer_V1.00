@@ -8,29 +8,14 @@ import argparse
 from pathlib import Path
 from unittest.mock import patch
 
-# Qt 插件路径修复（必须在 import PyQt5 之前）：工程路径含中文时 Qt 的 ANSI 路径解析
-# 会变成 "???"，导致 "no Qt platform plugin could be initialized"。
-import os as _os
-def _fix_qt_plugin_path():
-    try:
-        import PyQt5 as _pyqt5
-        _pkg = _os.path.dirname(_os.path.abspath(_pyqt5.__file__))
-        _plugins = _os.path.join(_pkg, "Qt5", "plugins")
-        _platforms = _os.path.join(_plugins, "platforms")
-        if _os.path.isdir(_platforms):
-            _os.environ["QT_PLUGIN_PATH"] = _plugins
-            _os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = _platforms
-    except Exception:
-        pass
-
-_fix_qt_plugin_path()
+from desktop_qt import configure_high_dpi
 
 from PyQt5.QtCore import QPoint, QPointF, QRect, Qt
 from PyQt5.QtGui import QFont, QPalette, QWheelEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QGroupBox, QLabel, QSplitter,
-    QStyle, QStyleOptionGroupBox, QTreeWidget,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QGroupBox, QLabel, QRadioButton, QSplitter,
+    QStyle, QStyleOptionGroupBox, QToolButton, QTreeWidget,
 )
 
 from daplink_manager import DAPLinkManager
@@ -51,11 +36,15 @@ def check_main_layout(window):
     assert not window.findChildren(QSplitter) and not window.findChildren(QTreeWidget)
     actions = [action for action in window.toolbar.actions() if not action.isSeparator()]
     names = [action.text() for action in actions]
-    assert names == ['🔌 连接', '⏏ 断开', 'U盘', '主界面', '打开Flash文件', 'OPT 配置', '上传升级文件'], names
+    assert names == ['U盘', '主界面', '打开Flash文件', 'OPT 配置', '上传升级文件'], names
     assert window.btn_main_page.isChecked() and not window.btn_opt_page.isChecked()
-    toolbar = [window.toolbar.widgetForAction(action) for action in actions]
-    assert all(button.isVisible() for button in toolbar)
-    assert all(a.geometry().right() < b.x() for a, b in zip(toolbar, toolbar[1:]))
+    visible = [window.toolbar.widgetForAction(a) for a in actions if window.toolbar.widgetForAction(a).isVisible()]
+    hidden = [a for a in actions if not window.toolbar.widgetForAction(a).isVisible()]
+    if hidden:
+        extension = window.toolbar.findChild(QToolButton, 'qt_toolbar_ext_button')
+        assert extension and extension.isVisible() and extension.menu(), names
+        assert all(action in extension.menu().actions() for action in hidden), [a.text() for a in hidden]
+    assert all(a.geometry().right() < b.x() for a, b in zip(visible, visible[1:]))
     assert bounds(window.banner, window).bottom() < bounds(window.toolbar, window).top()
     assert bounds(window.toolbar, window).bottom() < bounds(window.pages, window).top()
     assert window.lbl_status_text.font().pointSize() > window.font().pointSize() >= 12
@@ -122,18 +111,15 @@ def check_opt_layout(window):
             assert child.height() >= window.control_height
             if isinstance(child, QLabel):
                 assert child.width() >= child.fontMetrics().horizontalAdvance(child.text())
-            if hasattr(child, '_btn_group'):
-                buttons = child._btn_group.buttons()
-                columns = tuple(sorted(button.mapTo(group, QPoint()).x() for button in buttons))
-                assert len(columns) == 2 and columns[0] < columns[1]
-                if radio_columns is None:
-                    radio_columns = columns
-                assert columns == radio_columns, (group.title(), columns, radio_columns)
-                for j, button in enumerate(buttons):
-                    assert button.width() >= button.minimumSizeHint().width()
-                    assert child.rect().contains(button.geometry())
-                    for other in buttons[j + 1:]:
-                        assert not button.geometry().intersects(other.geometry())
+            if isinstance(child, QRadioButton):
+                assert child.width() >= child.minimumSizeHint().width(), (child.text(), child.width())
+        for buttons in group.findChildren(QButtonGroup):
+            left, right = sorted(buttons.buttons(), key=lambda b: b.x())
+            columns = left.x(), right.x()
+            assert left.geometry().right() < right.x()
+            if radio_columns is None:
+                radio_columns = columns
+            assert columns == radio_columns, (group.title(), columns, radio_columns)
 
     bar = window.opt_scroll.verticalScrollBar()
     assert bar.maximum() > 0
@@ -201,7 +187,8 @@ def check_brand_and_quota(window):
     labels = [label.text() for label in window.banner.findChildren(QLabel)]
     assert 'NX Writer' in labels and not any('CMSIS' in text for text in labels)
     assert not window.windowIcon().pixmap(32, 32).isNull()
-    assert [window.cmb_chip.itemText(i) for i in range(1, window.cmb_chip.count())] == ['NX32F001T', 'NX32F002TS']
+    assert [window.cmb_chip.itemText(i) for i in range(1, window.cmb_chip.count())] == ['NX32F001T', 'NX32F002TS', 'NX32F003TS']
+    assert [window.cmb_chip.itemData(i, Qt.ToolTipRole) for i in (2, 3)] == ['28 引脚', '24 引脚']
     assert all('算法' not in w.text() for w in window.main_page.findChildren(QLabel))
     assert window.cmb_image.count() == 100 and window.cmb_image.currentData() == 0
     assert window.edit_image_desc.isEnabled()
@@ -233,8 +220,8 @@ def check_preview(window):
                 widget.setCurrentIndex((widget.currentIndex() + 1) % widget.count())
             elif isinstance(widget, QCheckBox):
                 widget.click()
-            elif hasattr(widget, '_btn_group'):
-                next(b for b in widget._btn_group.buttons() if not b.isChecked()).click()
+            elif isinstance(widget, QButtonGroup):
+                next(b for b in widget.buttons() if not b.isChecked()).click()
             else:
                 continue
             settle()
@@ -275,6 +262,7 @@ def main():
     args = parser.parse_args()
     if args.screenshots:
         args.screenshots.mkdir(parents=True, exist_ok=True)
+    configure_high_dpi()
     app = QApplication([])
     app.setStyle('Fusion')
     # Reproduce a large system font instead of relying on a friendly default.
@@ -285,14 +273,16 @@ def main():
 
 
 def run_checks(app, screenshots):
-    window = DAPLinkManager()
+    window = DAPLinkManager(auto_connect=False)
     window.show()
     window.activateWindow()
-    settle()
+    # Let the initial work-area fit finish before testing explicit window sizes.
+    QTest.qWait(120)
     try:
         check_brand_and_quota(window)
         models = window.opt_config.get_chip_models()
-        for width, height in ((900, 600), (1000, 650), (1280, 800)):
+        sizes = ((640, 430), (900, 600), (1000, 650), (1280, 800))
+        for width, height in sizes:
             window.resize(width, height)
             for model in models:
                 window.cmb_chip.setCurrentIndex(window.cmb_chip.findData(model))
@@ -339,7 +329,7 @@ def run_checks(app, screenshots):
         assert not window.lbl_opt_preview.isVisible() and not window.lbl_opt_preview.text()
         assert not window.btn_opt_page.isEnabled() and window.btn_main_page.isChecked()
         assert not window.device.is_connected()
-        print(f'PASS {len(models)} chips x 3 window sizes; main row order, bottom actions, shared header and toolbar')
+        print(f'PASS {len(models)} chips x {len(sizes)} window sizes; main row order, bottom actions, shared header and toolbar')
         print('PASS dedicated OPT page, pinned preview, last register, defaults and chip switching')
         print('PASS chip/OPT popup colors, mouse selection and keyboard navigation')
         print('PASS RPO wheel safety, no file browser, default slot 000, radio columns and offline quota')

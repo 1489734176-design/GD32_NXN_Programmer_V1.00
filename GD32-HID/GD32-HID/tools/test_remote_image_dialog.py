@@ -7,7 +7,7 @@ import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -52,7 +52,7 @@ class RemoteImageDialogTests(unittest.TestCase):
         self.assertTrue(predicate(), "等待窗口操作完成超时")
 
     def test_entry_defaults_to_slot_zero_and_requires_exclusive_access_even_while_offline(self):
-        window = host.DAPLinkManager()
+        window = host.DAPLinkManager(auto_connect=False)
         self.addCleanup(window.close)
         button = next((b for b in window.findChildren(QPushButton) if b.text() == "云端镜像推取"), None)
         self.assertIsNotNone(button, "主界面缺少云端镜像推取入口")
@@ -72,7 +72,10 @@ class RemoteImageDialogTests(unittest.TestCase):
         self.assertTrue(button.isEnabled())
 
     def test_main_pauses_connection_checks_for_dialog_and_releases_device_on_close(self):
-        window = host.DAPLinkManager()
+        device = Mock()
+        device.is_connected.return_value = False
+        device.connect.side_effect = ConnectionError('No simulated programmer connected')
+        window = host.DAPLinkManager(device=device)
         self.addCleanup(window.close)
         window.cmb_image.setCurrentIndex(window.cmb_image.findData(7))
         opened = []
@@ -80,11 +83,7 @@ class RemoteImageDialogTests(unittest.TestCase):
         def inspect(dialog):
             opened.append((dialog.slot, dialog.device is window.device,
                            window._usb_busy, window.btn_remote_image.isEnabled()))
-            window._watch_connection = True
-            try:
-                window._poll_connection()
-            finally:
-                window._watch_connection = False
+            window._poll_connection()
             return QDialog.Rejected
 
         with patch.object(QDialog, "exec_", inspect), patch.object(host, "ConnectionWorker") as poll:
@@ -272,6 +271,51 @@ class RemoteImageDialogTests(unittest.TestCase):
         self.assertNotIn("烧录器显示", log)
         for hidden in ("MM32G0001A", "算法", "mm32.bin", "OPT"):
             self.assertNotIn(hidden, log)
+
+    def test_003_key_survives_publish_and_pull_with_shared_0230_algorithm(self):
+        from image_tool import unpack_record
+        from local_program import LoadedProgram
+        from test_remote_image_device import MemoryProbe
+
+        chip = "NX32F003TS"
+        image = LoadedProgram("blue.bin", b"variant").as_remote_image(
+            7, chip, "Blue board", True, False, 0, None)
+        probe = MemoryProbe()
+        dialog = self.open_dialog(lambda: image, probe)
+        dialog.edit_server.setText("https://nx-writer.invalid")
+        dialog.edit_key.setText(KEY)
+        dialog.spin_limit.setValue(2)
+        publication = {}
+
+        def exchange(action, payload, _headers, _maximum, check):
+            if action == "publish":
+                summary = payload["summary"]
+                self.assertEqual(summary["chip"], chip)
+                self.assertEqual(summary["algorithm_name"], "MM32SPIN0230-OPT_ext.bin")
+                publication.update(info=dict(summary, published_at=INFO["published_at"],
+                                             limit=2, used=0, remaining=2), package=payload["package"])
+            info = publication["info"]
+            if action == "claim":
+                self.assertEqual(payload["revision"], info["revision"])
+                reply = dict(publication, info=dict(info, used=1, remaining=1))
+            else:
+                reply = {"info": info}
+            check(reply)
+            return reply
+
+        with patch("image_reader.ImageReader._exchange", side_effect=exchange) as transport, \
+                patch("publisher_secret.load_sealing_key", return_value=bytes(range(32))), \
+                patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            for action, button in (("推送", dialog.btn_publish), ("拉取", dialog.btn_pull)):
+                dialog.log.clear()
+                button.click()
+                self.until(lambda: dialog.worker is None)
+                log = dialog.log.toPlainText()
+                self.assertIn(f"{action}成功", log)
+                self.assertRegex(log, r"芯片\s+NX32F003TS")
+                self.assertNotIn("NX32F002TS", log)
+        self.assertEqual([call.args[0] for call in transport.call_args_list], ["publish", "query", "claim"])
+        self.assertEqual(unpack_record(probe.records[7])["chip"], chip)
 
     def test_config_error_stays_on_gui_without_network_or_charge(self):
         def build_image():

@@ -14,10 +14,12 @@
 #define SEALED_LEGACY_V2_MAGIC "NXS2"
 #define SEALED_LEGACY_V3_MAGIC "NXS3"
 #define SEALED_REVISION_SIZE   16U
+#define SEALED_HEADER_SIZE     26U
+#define SEALED_BLOCK_SIZE      512U
 
 typedef struct {
     FIL file;
-    uint8_t header[26];
+    uint8_t header[SEALED_HEADER_SIZE];
     uint8_t enc_key[32];
     uint8_t mac_key[32];
     uint32_t length;

@@ -51,7 +51,7 @@ class OfflinePublicationTest(unittest.TestCase):
         self.url = self.enterContext(running(create_server("127.0.0.1", 0, self.folder / "db", "publisher")))
         self.enterContext(patch.object(remote_ui, "DEFAULT_URL", self.url))
         self.enterContext(patch.object(remote_ui, "DEFAULT_KEY_PATH", self.folder / "unused-key"))
-        self.window = host.DAPLinkManager()
+        self.window = host.DAPLinkManager(auto_connect=False)
         self.addCleanup(self.window.close)
 
     def publish_and_query(self):
@@ -144,6 +144,7 @@ class OfflinePublicationTest(unittest.TestCase):
 
     def test_saved_slot_can_still_be_published_with_the_selected_burn_limit(self):
         probe = MemoryProbe()
+        probe.identity = ('serial', 'TEST-DEVICE')
         probe.add_image(70, chip="MM32SPIN0230", desc="ON-DEVICE", data=b"saved slot")
         self.window.cmb_image.setCurrentIndex(self.window.cmb_image.findData(70))
         self.window.chk_quota.setChecked(True)

@@ -69,6 +69,10 @@ def _read(device, path, maximum):
     size = device.file_size(path)
     if size is None or not 0 < size <= maximum:
         raise RuntimeError(f"设备文件缺失或长度无效：{path}")
+    return _read_exact(device, path, size)
+
+
+def _read_exact(device, path, size):
     data = device.pull_bytes(path, size)
     if len(data) != size:
         raise RuntimeError(f"设备文件读取不完整：{path}（{len(data)}/{size} B）")
@@ -303,17 +307,36 @@ def preflight(device, slot, info):
     _prepare(device, slot, info)
 
 
-def _push(device, path, data, callback=None):
+def _write(device, path, data, callback=None):
     sent = device.push_bytes(path, data) if callback is None else device.push_bytes(path, data, callback)
-    if sent != len(data) or device.file_size(path) != len(data):
+    if sent != len(data):
         raise RuntimeError(f"设备文件写入不完整：{path}")
 
 
-def _commit(device, previous, slot, records):
+def _push(device, path, data):
+    _write(device, path, data)
+    if device.file_size(path) != len(data):
+        raise RuntimeError(f"设备文件写入不完整：{path}")
+
+
+def _verify_write(device, path, data, digest=False):
+    if digest:
+        matches = device.file_sha256(path) == (len(data), sha256(data).digest())
+    else:
+        matches = _read_exact(device, path, len(data)) == data
+    if not matches:
+        raise RuntimeError(f"设备文件回读校验失败：{path}")
+
+
+def _commit(device, previous, slot, records, phase=None):
     seq = (previous + 1) & 0xFFFFFFFF
     bank = build_bank(seq, slot, records)
     crc = bank_crc(bank)
+    if phase:
+        phase("写入镜像索引")
     _push(device, STAGE, bank)
+    if phase:
+        phase("设备认证并提交镜像")
     result = device.image_commit(previous, crc)
     if result["detail"]:
         raise RuntimeError(commit_detail_text(result["detail"]))
@@ -404,12 +427,14 @@ def _confirm(device, slot, seq, record, name, balance, program_name):
         raise CommittedImageError(f"镜像已写入，无法确认最终状态。请在烧录器核对当前选择：{exc}") from exc
 
 
-def install_image(device, slot, image, *, sealed_info=None, name_bank=None, progress=None):
+def install_image(device, slot, image, *, sealed_info=None, name_bank=None, progress=None, phase=None):
     """Apply a claimed package. Never reconnect or retry a lost USB write.
 
-    name_bank is an optional NXFN display bank for the physical BIN, and
-    progress(sent, total) reports the bytes of the image files written so far.
+    name_bank is an optional NXFN display bank for the physical BIN. progress
+    counts asset upload bytes only; phase also covers verification and commit.
     """
+    phase = phase or (lambda _: None)
+    phase("检查镜像表和空间")
     summary = sealed_info if sealed_info is not None else image.summary()
     info, old, algo, name, files = _prepare(device, slot, summary)
     flags = IMAGE_REC_VALID | IMAGE_REC_SUM
@@ -459,13 +484,19 @@ def install_image(device, slot, image, *, sealed_info=None, name_bank=None, prog
                     data = image.assets[file.kind]
                 else:
                     data = getattr(image, file.kind)
+                if len(data) != file.size:
+                    raise RuntimeError(f"镜像文件长度与清单不符：{file.path}")
                 callback = None if progress is None else (lambda sent, _, base=done: progress(base + sent, total))
-                _push(device, file.path, data, callback)
+                phase("传输镜像文件")
+                _write(device, file.path, data, callback)
                 done += len(data)
                 if progress is not None:
                     progress(done, total)
-                if _read(device, file.path, file.size) != data:
-                    raise RuntimeError(f"设备文件回读校验失败：{file.path}")
+                phase("回读校验文件")
+                use_digest = (sealed_info is not None and file.kind != "display_name"
+                              and info.get("file_sha256", False))
+                _verify_write(device, file.path, data, use_digest)
+        phase("保存显示信息和烧录次数")
         note_path = f"{DOWNLOAD}note/{slot:03d}.bin"
         note = note_payload(summary["note"]) if summary.get("note") else None
         size = device.file_size(note_path)
@@ -499,7 +530,7 @@ def install_image(device, slot, image, *, sealed_info=None, name_bank=None, prog
         elif device.file_size(name_path) is not None:
             device.rm(name_path)
         device.set_burn_quota(*balance, name)
-        seq = _commit(device, info["seq"], slot, records)
+        seq = _commit(device, info["seq"], slot, records, phase)
     except Exception as error:
         if not started:
             raise
@@ -513,10 +544,12 @@ def install_image(device, slot, image, *, sealed_info=None, name_bank=None, prog
             raise RuntimeError(f"{error}{manual_hint}") from error
         raise
 
+    phase("核对当前镜像")
     _confirm(device, slot, seq, records[slot], name, balance, program_name)
     obsolete = list(_obsolete_paths(old[slot], records))
     warning = None
     if obsolete:
+        phase("清理旧镜像文件")
         try:
             for path in obsolete:
                 if device.file_size(path) is not None:
@@ -534,6 +567,7 @@ def install_image(device, slot, image, *, sealed_info=None, name_bank=None, prog
                 raise RuntimeError("恢复当前选择失败")
         except Exception as exc:
             raise CommittedImageError(f"镜像已写入，请在烧录器核对当前选择：{exc}") from exc
+        phase("核对当前镜像")
         _confirm(device, slot, seq, records[slot], name, balance, program_name)
     screen_name = program_name if info.get("display_name", False) else name
     return InstalledImage(display_program_name(slot, screen_name), warning)

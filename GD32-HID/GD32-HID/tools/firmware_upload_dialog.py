@@ -3,6 +3,7 @@ from datetime import datetime
 from pathlib import Path
 import re
 
+from desktop_qt import ScreenFitMixin
 from PyQt5.QtCore import QThread, Qt
 from PyQt5.QtGui import QFont
 from PyQt5.QtWidgets import (QDialog, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel,
@@ -35,7 +36,7 @@ class FirmwareUploadWorker(QThread):
             self.error = message
 
 
-class FirmwareUploadDialog(QDialog):
+class FirmwareUploadDialog(ScreenFitMixin, QDialog):
     def __init__(self, parent=None, open_file=None):
         super().__init__(parent)
         self.open_file = open_file or self._ask_file

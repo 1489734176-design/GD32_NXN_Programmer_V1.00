@@ -1,10 +1,13 @@
 [CmdletBinding()]
 param(
-    [ValidateSet('both', 'full', 'customer')][string]$Role = 'both',
+    [ValidateSet('both', 'full', 'customer', 'commercial')][string]$Role = 'both',
     [switch]$VerifyOnly,
     [switch]$StageOnly,
     [string]$BootloaderTemplate,
-    [string]$ReuseBootloader
+    [string]$ReuseBootloader,
+    [string]$LicensePublicKey,
+    [string]$SmokeLicense,
+    [string]$SmokeFleetKey
 )
 $ErrorActionPreference = 'Stop'
 $python = Join-Path (Split-Path $PSScriptRoot) '.venv/Scripts/python.exe'
@@ -13,5 +16,8 @@ if ($VerifyOnly) { $cliArgs += '--verify-only' }
 if ($StageOnly) { $cliArgs += '--stage-only' }
 if ($BootloaderTemplate) { $cliArgs += @('--bootloader-template', $BootloaderTemplate) }
 if ($ReuseBootloader) { $cliArgs += @('--reuse-bootloader', $ReuseBootloader) }
+if ($LicensePublicKey) { $cliArgs += @('--license-public-key', $LicensePublicKey) }
+if ($SmokeLicense) { $cliArgs += @('--smoke-license', $SmokeLicense) }
+if ($SmokeFleetKey) { $cliArgs += @('--smoke-fleet-key', $SmokeFleetKey) }
 & $python @cliArgs
 exit $LASTEXITCODE

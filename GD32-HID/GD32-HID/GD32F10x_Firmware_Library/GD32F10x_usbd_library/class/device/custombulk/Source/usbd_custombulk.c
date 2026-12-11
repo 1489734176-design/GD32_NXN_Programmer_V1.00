@@ -8,8 +8,10 @@
 #include "image_task.h"
 #include "secure_device.h"
 #include "maintenance_auth.h"
+#include "quota_auth.h"
+#include "sealed_asset.h"
 
-extern uint8_t image_apply(uint8_t id);
+extern TaskHandle_t RunTask_Handler;
 
 /* External FatFs objects from run.c */
 extern FATFS fs;
@@ -177,6 +179,13 @@ static void custombulk_data_out(usb_dev *udev, uint8_t ep_num)
     file_request_length = len;
     file_request_busy = g_programming_active;
     file_request_pending = 1;
+    /* USB LP IRQ priority 6 permits FreeRTOS ISR calls (threshold 5).
+     * Keep filesystem work in the main task, but don't poll per packet. */
+    if(RunTask_Handler) {
+        BaseType_t woken = pdFALSE;
+        vTaskNotifyGiveFromISR(RunTask_Handler, &woken);
+        portYIELD_FROM_ISR(woken);
+    }
 }
 
 /* Send response back to host */
@@ -829,7 +838,7 @@ static void cmd_image_info(usb_dev *udev)
     resp[3] = flags;
     resp[4] = (uint8_t)seq; resp[5] = (uint8_t)(seq >> 8);
     resp[6] = (uint8_t)(seq >> 16); resp[7] = (uint8_t)(seq >> 24);
-    resp[8] = IMAGE_CAP_DISPLAY_NAME;
+    resp[8] = IMAGE_CAP_DISPLAY_NAME | IMAGE_CAP_FILE_SHA256;
     send_response(udev, STATUS_OK, resp, sizeof(resp));
 }
 
@@ -847,18 +856,13 @@ static void cmd_image_commit(usb_dev *udev, uint8_t *buf, uint16_t len)
         send_response(udev, STATUS_BUSY, NULL, 0); return;
     }
     image_clear_import_session();
-    if(f_open(&cb_fd, "0:/download/stg.dat", FA_READ) != FR_OK) {
+    if(f_open(&cb_fd, IMAGE_STAGE_FILE, FA_READ) != FR_OK) {
         detail = 6;
         send_response(udev, STATUS_ERR, &detail, 1); return;
     }
-    if(!image_store_commit_from_file(&cb_fd, seq, crc, &detail)) {
-        f_close(&cb_fd);
-        image_store_init();
-        (void)image_apply(image_store_current());
+    if(!image_commit_and_apply(&cb_fd, seq, crc, &detail, &err)) {
         send_response(udev, STATUS_ERR, &detail, 1); return;
     }
-    f_close(&cb_fd);
-    err = image_apply(image_store_current());
     if(err != IMG_OK) detail = (uint8_t)(0x80U | err);
     new_seq = image_store_seq();
     bank_crc = image_store_crc();
@@ -1133,6 +1137,77 @@ uint8_t custombulk_fw_update_reboot_ready(void)
     return (uint8_t)(reboot_request && !cb_handler.transfer_active);
 }
 
+/* A physical NXS4 basename only: no alternate volume, subdirectories,
+ * traversal, non-ASCII, or aliases via trailing spaces/dots. */
+static uint8_t sealed_digest_path(const char *path, uint16_t len)
+{
+    static const char bin_dir[] = "0:/download/bin/";
+    static const char algo_dir[] = "0:/download/firmware/";
+    uint16_t i, prefix;
+    if(len > sizeof(bin_dir) - 1U && !memcmp(path, bin_dir, sizeof(bin_dir) - 1U))
+        prefix = sizeof(bin_dir) - 1U;
+    else if(len > sizeof(algo_dir) - 1U && !memcmp(path, algo_dir, sizeof(algo_dir) - 1U))
+        prefix = sizeof(algo_dir) - 1U;
+    else return 0;
+    if(len - prefix <= 4 || len - prefix > CB_MAX_NAME || path[prefix] == '.' ||
+       memcmp(path + len - 4U, ".bin", 4U)) return 0;
+    for(i = prefix; i < len; ++i) {
+        unsigned c = (unsigned char)path[i];
+        if(!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+             (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_')) return 0;
+    }
+    return 1;
+}
+
+#define SEALED_DIGEST_MAX (SEALED_HEADER_SIZE + IMAGE_FW_MAX + \
+    ((IMAGE_FW_MAX + SEALED_BLOCK_SIZE - 1U) / SEALED_BLOCK_SIZE) * QUOTA_AUTH_TAG_SIZE)
+
+/* FILE_SHA256 [ASCII path] -> [physical length:4][SHA-256:32]. Reopen only
+ * after CLOSE, so this reads persisted ciphertext, not write/RX buffers.
+ * This is a transport check; IMAGE_COMMIT still authenticates every block. */
+static void cmd_file_sha256(usb_dev *udev, const uint8_t *buf, uint16_t len)
+{
+    char path[CB_MAX_PATH];
+    uint8_t resp[36];
+    uint32_t length, remaining;
+    quota_sha256_ctx_t sha;
+    uint16_t path_len = len - 1U;
+
+    if(cb_handler.file_opened || cb_fd.obj.fs) {
+        send_response(udev, STATUS_BUSY, NULL, 0); return;
+    }
+    if(path_len == 0 || path_len >= sizeof(path)) {
+        send_response(udev, STATUS_ERR, NULL, 0); return;
+    }
+    memcpy(path, buf + 1, path_len);
+    path[path_len] = 0;
+    if(!sealed_digest_path(path, path_len) || f_open(&cb_fd, path, FA_READ) != FR_OK) {
+        send_response(udev, STATUS_ERR, NULL, 0); return;
+    }
+    length = f_size(&cb_fd);
+    if(length <= SEALED_HEADER_SIZE + QUOTA_AUTH_TAG_SIZE || length > SEALED_DIGEST_MAX) {
+        (void)f_close(&cb_fd);
+        send_response(udev, STATUS_ERR, NULL, 0); return;
+    }
+
+    quota_sha256_init(&sha);
+    remaining = length;
+    while(remaining) {
+        UINT got, n = remaining > sizeof(DATA_BUFFER) ? sizeof(DATA_BUFFER) : (UINT)remaining;
+        if(file_cleanup_pending || f_read(&cb_fd, DATA_BUFFER, n, &got) != FR_OK || got != n ||
+           (remaining == length && memcmp(DATA_BUFFER, SEALED_MAGIC, 4U))) break;
+        quota_sha256_update(&sha, DATA_BUFFER, n);
+        remaining -= n;
+    }
+    if(f_close(&cb_fd) != FR_OK || remaining) {
+        send_response(udev, STATUS_ERR, NULL, 0); return;
+    }
+    resp[0] = (uint8_t)length; resp[1] = (uint8_t)(length >> 8);
+    resp[2] = (uint8_t)(length >> 16); resp[3] = (uint8_t)(length >> 24);
+    quota_sha256_final(&sha, resp + 4);
+    send_response(udev, STATUS_OK, resp, sizeof(resp));
+}
+
 /* Command dispatcher */
 static void process_command(usb_dev *udev, uint8_t *buf, uint16_t len)
 {
@@ -1194,6 +1269,9 @@ static void process_command(usb_dev *udev, uint8_t *buf, uint16_t len)
         break;
     case CMD_IMAGE_ABORT:
         cmd_image_abort(udev);
+        break;
+    case CMD_FILE_SHA256:
+        cmd_file_sha256(udev, buf, len);
         break;
     case CMD_QUOTA_PEEK:
         cmd_quota_peek(udev, buf, len);

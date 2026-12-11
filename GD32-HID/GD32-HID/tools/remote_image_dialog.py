@@ -2,6 +2,7 @@
 from datetime import datetime
 import re
 
+from desktop_qt import ScreenFitMixin
 from PyQt5.QtCore import QThread, Qt
 from PyQt5.QtWidgets import (
     QComboBox, QDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
@@ -65,7 +66,7 @@ class RemoteImageWorker(QThread):
             self.error = message
 
 
-class RemoteImageDialog(QDialog):
+class RemoteImageDialog(ScreenFitMixin, QDialog):
     def __init__(self, slot, device, parent=None, build_image=None, device_publish_quota=None):
         super().__init__(parent)
         self.slot = slot

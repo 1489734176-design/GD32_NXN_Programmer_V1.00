@@ -14,10 +14,10 @@ Requires: PyQt5, pyusb, libusb-package
 import sys
 import os
 from pathlib import Path
+from time import perf_counter
 from uuid import uuid4
 
-from desktop_qt import _fix_qt_plugin_path
-_fix_qt_plugin_path()
+from desktop_qt import ScreenFitMixin, configure_high_dpi
 
 import usb.core
 import usb.util
@@ -37,25 +37,36 @@ from opt_config import OptConfig, CHIP_DISPLAY_NAMES, decode_opt_bin, encode_opt
 from local_program import LoadedProgram
 import publisher_disk
 from image_tool import IMAGE_SLOTS, display_program_name, sum32
-from probe_device import BURN_QUOTA_MAX, DAPLinkDevice
+from probe_device import BURN_QUOTA_MAX, DAPLinkDevice, ProgrammerNotFound
 
 # ─── Worker Threads ─────────────────────────────────────────────────────────────
 
 class ConnectionWorker(QThread):
-    def __init__(self, device):
+    def __init__(self, device, *, allow_replacement=False):
         super().__init__()
         self.device = device
-        self.probed_handle = device.dev
         self.probe = device.is_connected()
+        self.identity = device.identity
+        self.allow_replacement = allow_replacement
+        self.not_found = False
         self.error = ''
 
     def run(self):
+        if self.isInterruptionRequested():
+            return
         try:
             if self.probe:
-                self.device.check_status()
+                try:
+                    self.device.check_status()
+                except Exception:
+                    self.device.disconnect()
+                    raise
+            elif self.allow_replacement:
+                self.device.connect(allow_replacement=True)
             else:
                 self.device.connect()
         except Exception as exc:
+            self.not_found = isinstance(exc, ProgrammerNotFound)
             self.error = str(exc) or type(exc).__name__
 
 
@@ -104,8 +115,29 @@ class LocalImageWorker(QThread):
         self.image = image
         self.display_name = display_name
         self.installed = None
+        self.timings = {}
+        self.elapsed = 0.0
 
     def run(self):
+        start = since = perf_counter()
+        stage = "检查烧录器"
+        last_percent = -1
+
+        def phase(label):
+            nonlocal stage, since, last_percent
+            now = perf_counter()
+            self.timings[stage] = self.timings.get(stage, 0.0) + now - since
+            stage, since, last_percent = label, now, -1
+            if label:
+                self.log.emit(label + "…")
+
+        def transfer(sent, total):
+            nonlocal last_percent
+            percent = sent * 100 // total
+            if percent != last_percent:
+                last_percent = percent
+                self.progress.emit(sent, total)
+
         try:
             self.device.ensure_connection()
             self.device.check_sealed_image_support()
@@ -117,20 +149,22 @@ class LocalImageWorker(QThread):
             from remote_image_device import install_image
             from sealed_image import SealedImage
 
-            self.log.emit(f"正在加密镜像 {self.slot:03d}…")
+            phase("加密镜像")
             package, summary = seal_image(self.image, load_sealing_key(), uuid4())
             sealed = SealedImage.decode(package, summary)
             bank = None
             if self.display_name != display_program_name(self.slot, self.image.program_name):
                 from note_font import build_filename
                 bank = build_filename(self.display_name, sum32(self.image.program))
-            self.log.emit(f"正在写入并校验加密镜像 {self.slot:03d}…")
             self.installed = install_image(self.device, self.slot, sealed, sealed_info=summary,
-                                           name_bank=bank, progress=self.progress.emit)
+                                           name_bank=bank, progress=transfer, phase=phase)
         except Exception as exc:
-            self.finished.emit(False, str(exc) or type(exc).__name__)
+            ok, message = False, str(exc) or type(exc).__name__
         else:
-            self.finished.emit(True, self.installed.warning or "")
+            ok, message = True, self.installed.warning or ""
+        phase("")
+        self.elapsed = since - start
+        self.finished.emit(ok, message)
 
 
 # ─── Main Window ───────────────────────────────────────────────────────────────
@@ -183,10 +217,10 @@ class OptIncludeSwitch(QCheckBox):
             self.style().drawPrimitive(QStyle.PE_FrameFocusRect, focus, painter, self)
 
 
-class DAPLinkManager(QMainWindow):
-    def __init__(self):
+class DAPLinkManager(ScreenFitMixin, QMainWindow):
+    def __init__(self, *, device=None, auto_connect=True):
         super().__init__()
-        self.device = DAPLinkDevice()
+        self.device = device if device is not None else DAPLinkDevice()
         self.worker = None
 
         # OPT configuration
@@ -195,26 +229,35 @@ class DAPLinkManager(QMainWindow):
         self.current_model = ''
         self.loaded_program = None
         self.import_in_progress = False
-        self._watch_connection = False
+        self._auto_connect = auto_connect
+        self._closing = False
         self._connection_job = None
-        self._remote_dialog = None
+        self._allow_idle_replacement = False
         self._maintenance_disk = None
+        self._maintenance_pin = False
+        self._remote_dialog = None
         self._usb_busy = False
         self._opt_widgets = {}
         self._opt_settings = {}  # 按芯片保留本次运行的字段和包含开关，不写入磁盘。
         self._connection_timer = QTimer(self)
         self._connection_timer.setInterval(2000)
         self._connection_timer.timeout.connect(self._poll_connection)
+        self._startup_connection_timer = QTimer(self)
+        self._startup_connection_timer.setSingleShot(True)
+        self._startup_connection_timer.timeout.connect(self._poll_connection)
 
         self.setWindowTitle("NX Writer")
         self.setFont(QFont("Microsoft YaHei", 12))
-        self.control_height = max(36, self.fontMetrics().height() + 14)
-        self.setMinimumSize(900, 600)
+        self.control_height = 36  # Logical minimum; layouts may grow with their text.
         self.resize(1000, 760)
 
         self._init_ui()
         self._apply_style()
         self._update_toolbar_state()
+        if auto_connect:
+            self._show_offline("正在查找烧录器…")
+            self._connection_timer.start()
+            self._startup_connection_timer.start(0)
 
     def _init_ui(self):
         central = QWidget()
@@ -240,14 +283,6 @@ class DAPLinkManager(QMainWindow):
         self.toolbar = QToolBar("主工具栏")
         self.toolbar.setIconSize(QSize(20, 20))
         self.toolbar.setMovable(False)
-
-        self.btn_connect = QAction("🔌 连接", self)
-        self.btn_connect.triggered.connect(self._on_connect)
-        self.toolbar.addAction(self.btn_connect)
-
-        self.btn_disconnect = QAction("⏏ 断开", self)
-        self.btn_disconnect.triggered.connect(self._on_disconnect)
-        self.toolbar.addAction(self.btn_disconnect)
 
         self.btn_disk = QAction("U盘", self)
         self.btn_disk.triggered.connect(self._on_disk)
@@ -284,10 +319,10 @@ class DAPLinkManager(QMainWindow):
         wordmark = QPixmap(os.path.join(os.path.dirname(__file__), 'nxn_brand.png'))
         logo = wordmark.copy(0, 0, wordmark.height(), wordmark.height())
         self.setWindowIcon(QIcon(logo))
-        dpr = self.devicePixelRatioF()
-        logo = logo.scaledToHeight(round(44 * dpr), Qt.SmoothTransformation)
-        logo.setDevicePixelRatio(dpr)
+        # Leave the source at full resolution; QLabel paints it for the current screen.
         brand = QLabel()
+        brand.setFixedSize(44, 44)
+        brand.setScaledContents(True)
         brand.setPixmap(logo)
         banner_layout.addWidget(brand)
         product = QLabel(self.windowTitle())
@@ -313,7 +348,6 @@ class DAPLinkManager(QMainWindow):
         self.main_scroll = QScrollArea()
         self.main_scroll.setObjectName("mainScroll")
         self.main_scroll.setWidgetResizable(True)
-        self.main_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         settings = QWidget()
         settings.setObjectName("mainSettings")
         settings_layout = QVBoxLayout(settings)
@@ -370,6 +404,9 @@ class DAPLinkManager(QMainWindow):
         self.cmb_chip.addItem("请选择芯片")
         for model in self.opt_config.get_chip_models():
             self.cmb_chip.addItem(CHIP_DISPLAY_NAMES.get(model, model), model)
+            pins = self.opt_config.get_pin_count(model)
+            if pins is not None:
+                self.cmb_chip.setItemData(self.cmb_chip.count() - 1, f"{pins} 引脚", Qt.ToolTipRole)
         self.cmb_chip.currentIndexChanged.connect(self._on_chip_changed)
         chip_bar.addWidget(self.cmb_chip, 0, 1)
 
@@ -470,7 +507,7 @@ class DAPLinkManager(QMainWindow):
         preview_label.setBuddy(self.lbl_opt_preview)
         preview_layout.addWidget(self.lbl_opt_preview, 1)
         self.lbl_rdp_state = QLabel()
-        self.lbl_rdp_state.setMinimumWidth(self.fontMetrics().horizontalAdvance("读保护已开启") + 16)
+        self.lbl_rdp_state.setContentsMargins(8, 0, 8, 0)
         self.lbl_rdp_state.setToolTip("当前 OPT 配置预览，不是芯片回读结果。")
         self.lbl_rdp_state.setAlignment(Qt.AlignCenter)
         self.lbl_rdp_state.setMinimumHeight(self.control_height)
@@ -612,15 +649,14 @@ class DAPLinkManager(QMainWindow):
         """)
 
     def _update_toolbar_state(self):
-        idle = not self.import_in_progress and not self._usb_busy
+        idle = not self._closing and not self.import_in_progress and not self._usb_busy
         ready = self._can_use_usb()
-        self.btn_connect.setEnabled(not self._watch_connection and self._connection_job is None and idle)
         disk_mode = self._maintenance_disk is not None
-        self.btn_disconnect.setEnabled(self._watch_connection and idle and not disk_mode)
         self.btn_disk.setText("弹出U盘" if disk_mode else "U盘")
         self.btn_disk.setToolTip("安全弹出U盘，返回烧录器主界面。" if disk_mode else "打开当前烧录器的维护U盘。")
-        self.btn_disk.setEnabled(idle and self._connection_job is None and (disk_mode or ready))
+        self.btn_disk.setEnabled(ready or (idle and disk_mode))
         self.btn_load_program.setEnabled(idle)
+        self.btn_firmware_upload.setEnabled(idle)
         self.btn_inject_program.setEnabled(ready and self.loaded_program is not None and self.current_chip is not None)
         self.cmb_chip.setEnabled(idle)
         opt_enabled = idle and self.current_chip is not None
@@ -645,40 +681,46 @@ class DAPLinkManager(QMainWindow):
         self._update_toolbar_state()
 
     def _on_firmware_upload(self):
+        if not self.btn_firmware_upload.isEnabled():
+            return
         from firmware_upload_dialog import FirmwareUploadDialog
 
         # Upload uses only the network; the programmer connection is not touched.
         FirmwareUploadDialog(self).exec_()
 
     def _on_disk(self, checked=False, *, close_after=False):
-        if (self._connection_job is not None or self._usb_busy or self.import_in_progress or
+        if (self._closing or self._connection_job is not None or self._usb_busy or self.import_in_progress or
                 (self._maintenance_disk is None and not self._can_use_usb())):
             return
         self.statusBar().showMessage("正在安全弹出U盘…" if self._maintenance_disk else "正在验证烧录器并等待U盘…")
 
         def done(disk, error):
             self._maintenance_disk = disk
-            if not self.device.is_connected():
-                self._show_offline("U盘模式" if disk else "等待烧录器重新连接…")
-            self._update_toolbar_state()
+            if disk is not None or not self.device.is_connected():
+                # Includes a lost OPEN reply or a timeout finding the authorized volume.
+                # Only the same programmer's return ends the maintenance transition.
+                self._maintenance_pin = True
+                self._show_offline("U盘模式" if disk else "等待原烧录器重新连接…")
             if error:
                 self.statusBar().showMessage(error)
                 QMessageBox.warning(self, "烧录器U盘", error)
             elif disk:
-                self.statusBar().showMessage(f"已打开 {disk.root}。使用完毕后请安全弹出U盘。")
-            if close_after and disk is None:
-                self.close()
+                self.statusBar().showMessage(f"已打开 {disk.root}。使用完毕后请在 NX Writer 中安全弹出U盘。")
+            return close_after and disk is None
 
-        self._start_worker(MaintenanceDiskWorker(self.device, self._maintenance_disk), done)
+        try:
+            self._start_worker(MaintenanceDiskWorker(self.device, self._maintenance_disk), done)
+        except Exception as exc:
+            QMessageBox.warning(self, "烧录器U盘", str(exc))
 
     def _on_remote_image(self):
         from remote_image_dialog import RemoteImageDialog
 
-        if self.import_in_progress or self._usb_busy or self._maintenance_disk is not None:
+        if self._closing or self.import_in_progress or self._usb_busy or self._maintenance_disk is not None:
             return
         slot = self._selected_slot()
-        was_connected = self.device.is_connected()
         job = self._connection_job
+        was_connected = (job is None or job.probe) and self._has_usb_target()
         build_image = None
         if self.loaded_program is not None and self.current_chip is not None:
             build_image = lambda: self._build_remote_image(slot)
@@ -687,8 +729,8 @@ class DAPLinkManager(QMainWindow):
             device_quota = (self.chk_quota.isChecked(), self.spin_quota.value())
         dialog = RemoteImageDialog(slot, self.device, parent=self, build_image=build_image,
                                    device_publish_quota=device_quota)
-        if job is not None:
-            dialog.set_pull_available(False)
+        # Network/local work stays available, but pulls must start with a known USB target.
+        dialog.set_pull_available(job is None and was_connected)
         self._remote_dialog = dialog
         self._usb_busy = True
         self._update_toolbar_state()
@@ -697,14 +739,8 @@ class DAPLinkManager(QMainWindow):
         finally:
             self._usb_busy = False
             self._remote_dialog = None
-            if dialog.last_pull is not None:
-                if not self._watch_connection:
-                    self.device.disconnect()
-                    self.device.identity = None
-                elif not self.device.is_connected():
-                    self._show_offline("等待烧录器重新连接…")
-                else:
-                    self._show_connected()
+            if (was_connected or dialog.last_pull is not None) and not self.device.is_connected():
+                self._show_offline("等待烧录器重新连接…")
             dialog.deleteLater()
             self._update_toolbar_state()
 
@@ -726,61 +762,72 @@ class DAPLinkManager(QMainWindow):
     def _worker_done(self, *result):
         worker = self.worker
         callback = self._worker_callback
-        self._worker_callback = None
         worker.wait()  # The result signal is emitted just before run() returns.
-        self._usb_busy = False
-        self._update_toolbar_state()
-        callback(*result)
-        if self.worker is worker:
-            self.worker = None
-        worker.deleteLater()
+        try:
+            close_after = callback(*result)
+        finally:
+            self.worker = self._worker_callback = None
+            self._usb_busy = False
+            worker.deleteLater()
+            self._update_toolbar_state()
+        if close_after:  # Safe eject requested by closeEvent has completed.
+            self.close()
 
     def _poll_connection(self):
-        if (not self._watch_connection or self._connection_job is not None or self._usb_busy
-                or self.import_in_progress or QApplication.activeModalWidget() is not None):
+        if (not self._auto_connect or self._closing or self._connection_job is not None
+                or self._usb_busy or self.import_in_progress or self._maintenance_disk is not None
+                or QApplication.activeModalWidget() is not None):
             return
-        self._connection_job = ConnectionWorker(self.device)
-        self._connection_job.finished.connect(self._connection_done)
+        job = ConnectionWorker(self.device, allow_replacement=(self._allow_idle_replacement
+                                                               and not self._maintenance_pin))
+        self._connection_job = job
+        job.finished.connect(self._connection_done)
         self._update_toolbar_state()
-        self._connection_job.start()
+        try:
+            job.start()
+        except Exception as exc:
+            self._connection_job = None
+            job.deleteLater()
+            self.lbl_status_text.setToolTip(str(exc))
+            self._update_toolbar_state()
+
+    def _has_usb_target(self):
+        return self.device.is_connected() and self.device.identity is not None
 
     def _can_use_usb(self):
-        return (self._watch_connection and self._maintenance_disk is None and self.device.is_connected()
-                and (self._connection_job is None or self._connection_job.probe)
-                and not self._usb_busy and not self.import_in_progress)
-
-    def _on_connect(self):
-        self._watch_connection = True
-        self._connection_timer.start()
-        self.statusBar().showMessage("正在连接烧录器…")
-        self._poll_connection()
+        return (not self._closing and self._connection_job is None and self._maintenance_disk is None
+                and not self._usb_busy and not self.import_in_progress and self._has_usb_target())
 
     def _connection_done(self):
         job = self._connection_job
+        if job is None:  # closeEvent may already have joined this worker.
+            return
+        job.wait()
         self._connection_job = None
         job.deleteLater()
-        if not self._watch_connection:
-            self.device.disconnect()
-            self.device.identity = None
-        elif job.error:
-            # A click can start an operation after its idle probe has been sent.
-            if (self._remote_dialog is None and job.probe
-                    and ((self.device.is_connected() and self.device.dev is not job.probed_handle)
-                         or self._usb_busy or self.import_in_progress or QApplication.activeModalWidget() is not None)):
-                self._update_toolbar_state()
-                return
-            self.device.disconnect()
-            if self._maintenance_disk is None:
-                self._show_offline("等待烧录器重新连接…")
-                self.lbl_status_text.setToolTip(job.error)
-        elif not job.probe:
-            self._maintenance_disk = None  # Also handles safe eject from Windows Explorer.
-            self._show_connected()
-        if self._remote_dialog is not None:
-            self._remote_dialog.set_pull_available(True)
+        # A failed status request alone never releases a pin. First give the old
+        # unit an entire polling interval to come back after a missed discovery.
+        self._allow_idle_replacement = job.not_found and self.device.identity is not None
+        if job.error:
+            waiting = "等待原烧录器重新连接…" if self._maintenance_pin else "等待烧录器重新连接…"
+            if self.lbl_status_text.text() != waiting:
+                self._show_offline(waiting)
+            self.lbl_status_text.setToolTip(job.error)
+        else:
+            self._maintenance_pin = False
+            if not job.probe:
+                self._show_connected()
+        if self._remote_dialog is not None and not job.error and job.identity is not None:
+            # A modal opened while discovery was in flight cannot inherit a different device.
+            if self.device.identity == job.identity and self._has_usb_target():
+                self._remote_dialog.set_pull_available(True)
         self._update_toolbar_state()
 
     def _show_connected(self):
+        if self.device.identity is None:
+            self._show_offline("无法确认烧录器身份")
+            self.lbl_status_text.setToolTip("未读取到 USB 序列号或端口，无法安全执行设备操作。")
+            return
         self.lbl_status_icon.setStyleSheet("color: #21814d;")
         self.lbl_status_text.setText("已连接")
         self.lbl_status_text.setToolTip("断电后会自动重新连接")
@@ -791,15 +838,6 @@ class DAPLinkManager(QMainWindow):
         self.lbl_status_text.setText(text)
         self.lbl_status_text.setToolTip("")
         self.statusBar().showMessage(text)
-
-    def _on_disconnect(self):
-        self._watch_connection = False
-        self._connection_timer.stop()
-        if self._connection_job is None:
-            self.device.disconnect()
-            self.device.identity = None
-        self._show_offline("已断开")
-        self._update_toolbar_state()
 
     # ── Progress ──
 
@@ -812,11 +850,15 @@ class DAPLinkManager(QMainWindow):
         else:
             return f"{size/1024/1024:.1f} MB"
 
+    def _import_phase(self, text):
+        self.progress.setRange(0, 0)
+        self.statusBar().showMessage(text)
+
     def _transfer_progress(self, current, total):
-        if total > 0:
-            pct = current * 100 // total
-            self.progress.setValue(pct)
-            self.progress.setFormat(f"{self._format_size(current)} / {self._format_size(total)} ({pct}%)")
+        pct = current * 100 // total
+        self.progress.setRange(0, 100)
+        self.progress.setValue(pct)
+        self.progress.setFormat(f"传输镜像文件：{self._format_size(current)} / {self._format_size(total)} ({pct}%)")
 
     def _sync_page_buttons(self):
         active = self.btn_opt_page if self.pages.currentWidget() is self.opt_page else self.btn_main_page
@@ -893,43 +935,34 @@ class DAPLinkManager(QMainWindow):
         layout.setSpacing(12)
         layout.setSizeConstraint(QLayout.SetMinimumSize)
 
-        words = self.current_chip.get('opt_words', [])
-        label_width = max([120] + [
-            self.fontMetrics().horizontalAdvance(field['name']) + 12
-            for word in words for field in word.get('fields', [])
-        ])
-        for w in words:
+        for w in self.current_chip.get('opt_words', []):
             grp = QGroupBox(f"{w['name']}  ({w['address']})", self.opt_content)
             grp.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-            grp_layout = QGridLayout(grp)
-            grp_layout.setContentsMargins(12, 12, 12, 12)
-            grp_layout.setHorizontalSpacing(16)
-            grp_layout.setVerticalSpacing(10)
-            grp_layout.setColumnStretch(1, 1)
+            grid = QGridLayout(grp)
+            grid.setContentsMargins(12, 12, 12, 12)
+            grid.setHorizontalSpacing(16)
+            grid.setVerticalSpacing(10)
+            grid.setColumnMinimumWidth(0, 120)
+            grid.setColumnStretch(3, 1)
 
-            radio_rows = []
+            # A register shares label/choice columns. Qt can remeasure all the
+            # text after a font/screen change without rebuilding edited fields.
             for row, field in enumerate(w.get('fields', [])):
-                value = values.get(field['name'], field.get('default'))
-                widget = self._build_field_widget(field, grp, value)
-                widget.setAccessibleName(field['name'])
-                if hasattr(widget, '_btn_group'):
-                    radio_rows.append(widget._btn_group.buttons())
-                widget.setMinimumHeight(self.control_height)
-                label = QLabel(field['name'], grp)
-                label.setFixedWidth(label_width)
+                name = field['name']
+                label = QLabel(name, grp)
                 label.setMinimumHeight(self.control_height)
-                grp_layout.addWidget(label, row, 0, Qt.AlignVCenter)
-                grp_layout.addWidget(widget, row, 1)
-                self._opt_widgets[field['name']] = widget
-                # Connect change signals for live preview
-                self._connect_opt_signal(widget)
-
-            # Match the widest first choice in the group, not the text in each row.
-            if radio_rows:
-                for column in zip(*radio_rows):
-                    width = max(button.sizeHint().width() for button in column)
-                    for button in column:
-                        button.setFixedWidth(width)
+                grid.addWidget(label, row, 0, Qt.AlignVCenter)
+                control = self._build_field_widget(field, grp, values.get(name, field.get('default')))
+                if isinstance(control, QButtonGroup):
+                    for col, button in enumerate(control.buttons(), 1):
+                        button.setMinimumHeight(self.control_height)
+                        grid.addWidget(button, row, col, Qt.AlignLeft | Qt.AlignVCenter)
+                else:
+                    control.setAccessibleName(name)
+                    control.setMinimumHeight(self.control_height)
+                    grid.addWidget(control, row, 1, 1, 3)
+                self._opt_widgets[name] = control
+                self._connect_opt_signal(control)
             layout.addWidget(grp)
 
         layout.addStretch()
@@ -941,8 +974,8 @@ class DAPLinkManager(QMainWindow):
             widget.currentIndexChanged.connect(self._update_opt_preview)
         elif isinstance(widget, QCheckBox):
             widget.stateChanged.connect(self._update_opt_preview)
-        elif isinstance(widget, QWidget) and hasattr(widget, '_btn_group'):
-            widget._btn_group.buttonClicked.connect(self._update_opt_preview)
+        elif isinstance(widget, QButtonGroup):
+            widget.buttonClicked.connect(self._update_opt_preview)
 
     def _update_opt_preview(self, *args):
         """Compute current OPT bin and show hex in preview."""
@@ -980,7 +1013,6 @@ class DAPLinkManager(QMainWindow):
         if field.get('byte'):
             combo = ScrollSafeCombo(parent)
             combo.setView(QListView())
-            combo.setFixedHeight(self.control_height)
             selected_idx = 0
             for i, opt in enumerate(options):
                 combo.addItem(opt['label'], opt['value'])
@@ -992,20 +1024,13 @@ class DAPLinkManager(QMainWindow):
         if 'bit' in field:
             has_labels = any(o['label'] not in ('0', '1') for o in options)
             if has_labels:
-                # Wrap radio buttons in a container widget for proper parent chain
-                container = QWidget(parent)
-                hbox = QHBoxLayout(container)
-                hbox.setContentsMargins(0, 0, 0, 0)
-                hbox.setSpacing(20)
-                group = QButtonGroup(container)
+                group = QButtonGroup(parent)
                 for opt in options:
-                    radio = QRadioButton(opt['label'], container)
+                    radio = QRadioButton(opt['label'], parent)
+                    radio.setAccessibleName(f"{field['name']}：{opt['label']}")
                     group.addButton(radio, opt['value'])
-                    hbox.addWidget(radio)
                     radio.setChecked(opt['value'] == selected)
-                hbox.addStretch()
-                container._btn_group = group
-                return container
+                return group
             else:
                 cb = QCheckBox(parent)
                 cb.setChecked(bool(selected))
@@ -1019,11 +1044,8 @@ class DAPLinkManager(QMainWindow):
             return None
         if isinstance(widget, QComboBox):
             return widget.currentData()
-        if hasattr(widget, '_btn_group'):
-            btn = widget._btn_group.checkedButton()
-            if btn:
-                return widget._btn_group.id(btn)
-            return None
+        if isinstance(widget, QButtonGroup):
+            return widget.checkedId() if widget.checkedButton() else None
         if isinstance(widget, QCheckBox):
             return 1 if widget.isChecked() else 0
         return None
@@ -1072,11 +1094,10 @@ class DAPLinkManager(QMainWindow):
             return
 
         self.progress.setVisible(True)
-        self.progress.setValue(0)
-        self.statusBar().showMessage("正在检查烧录器…")
+        self._import_phase("正在检查烧录器…")
         self._set_import_state(True)
         worker.progress.connect(self._transfer_progress)
-        worker.log.connect(self.statusBar().showMessage)
+        worker.log.connect(self._import_phase)
         try:
             self._start_worker(worker, self._import_done)
         except Exception as exc:
@@ -1087,8 +1108,12 @@ class DAPLinkManager(QMainWindow):
 
     def _import_done(self, ok, msg):
         self.progress.setVisible(False)
+        timings = self.worker.timings if self.worker is not None else {}
+        self.progress.setToolTip("\n".join(f"{phase}：{seconds:.2f} 秒" for phase, seconds in timings.items()))
+        self.statusBar().setToolTip(self.progress.toolTip())
         if ok:
-            ready = f"加密镜像 {self.worker.slot:03d} 已写入并设为当前镜像。"
+            ready = (f"加密镜像 {self.worker.slot:03d} 已写入并设为当前镜像。"
+                     f"耗时 {self.worker.elapsed:.1f} 秒。")
             self.statusBar().showMessage(ready + msg)
             if msg:
                 QMessageBox.warning(self, "注入完成，清理未完成", ready + "\n" + msg)
@@ -1104,28 +1129,31 @@ class DAPLinkManager(QMainWindow):
     # ── Close ──
 
     def closeEvent(self, event):
-        if self._usb_busy or self.import_in_progress:
-            self.statusBar().showMessage("请等待设备操作完成后关闭窗口。")
+        if self._usb_busy or self.import_in_progress or QApplication.activeModalWidget() is not None:
+            self.statusBar().showMessage("请等待当前操作完成后关闭窗口。")
             event.ignore()
             return
         if self._maintenance_disk is not None:
             event.ignore()
-            if self._connection_job is not None:
-                QTimer.singleShot(100, self.close)  # finished may already be queued.
-            else:
-                self._on_disk(close_after=True)
+            self._on_disk(close_after=True)
             return
-        self._connection_timer.stop()
-        self._watch_connection = False
-        if self._connection_job is not None:
-            self._connection_job.wait()
-        self.device.disconnect()
+        if not self._closing:
+            self._closing = True
+            self._startup_connection_timer.stop()
+            self._connection_timer.stop()
+            job, self._connection_job = self._connection_job, None
+            if job is not None:
+                job.requestInterruption()
+                job.wait()
+                job.deleteLater()
+            self.device.disconnect()
         event.accept()
 
 
 # ─── Entry Point ───────────────────────────────────────────────────────────────
 
 def main():
+    configure_high_dpi()
     app = QApplication(sys.argv)
     app.setApplicationName("NX Writer")
     app.setStyle("Fusion")

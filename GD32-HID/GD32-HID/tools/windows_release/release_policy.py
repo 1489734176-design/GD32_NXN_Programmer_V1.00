@@ -3,17 +3,34 @@ from pathlib import Path, PurePosixPath
 import re
 from zipfile import ZIP_DEFLATED, ZipFile
 
-NAMES = {'full': 'NX-Writer', 'customer': 'NX-Image-Client'}
+NAMES = {'full': 'NX-Writer', 'customer': 'NX-Image-Client', 'commercial': 'NX-Writer'}
 BOOTLOADER_NAME = 'NX-Bootloader.bin'
 SEAL_MODULE = '_nx_release_seal'
+LICENSE_PUBLIC_MODULE = '_nx_license_public'
+COMMON_EXCLUDES = ('issue_license',)
 CUSTOMER_EXCLUDES = ('daplink_manager', 'full_writer', 'remote_image_server',
                      'remote_image_client', 'remote_image_dialog', 'firmware_upload_dialog',
                      'publisher_disk', 'publisher_wipe', 'publisher_seal', 'publisher_secret', SEAL_MODULE)
+LICENSE_MODULES = ('license_activation', 'license_core', 'fleet_binding', LICENSE_PUBLIC_MODULE)
+COMMERCIAL_EXCLUDES = tuple(m for m in CUSTOMER_EXCLUDES if m not in {
+    'daplink_manager', 'publisher_seal', 'publisher_secret', 'publisher_disk'
+}) + ('customer_writer', 'customer_entry', 'full_entry')
 REQUIRED = {'full': {'full_writer', 'remote_image_server', 'remote_image_client', 'daplink_manager',
                      'publisher_seal', 'publisher_secret', 'firmware_upload_dialog',
                      'firmware_package', 'publisher_disk', 'publisher_wipe'},
             'customer': {'customer_writer', 'image_reader', 'probe_device', 'sealed_image',
-                         'firmware_upgrade', 'firmware_package'}}
+                         'firmware_upgrade', 'firmware_package'},
+            'commercial': {'daplink_manager', 'local_program', 'remote_image_device', 'probe_device',
+                           'sealed_image', 'publisher_seal', 'publisher_secret', *LICENSE_MODULES}}
+
+
+def excluded_modules(role):
+    per_role = {'full': (*LICENSE_MODULES, 'commercial_entry'),
+                'customer': (*CUSTOMER_EXCLUDES, *LICENSE_MODULES, 'commercial_entry', 'full_entry'),
+                'commercial': COMMERCIAL_EXCLUDES}
+    return COMMON_EXCLUDES + per_role[role]
+
+
 DLL = 'libusb_package/libusb-1.0.dll'
 SERVER_FILES = (
     'firmware_package.py', 'image_reader.py', 'image_tool.py', 'nx-image-server.service',
@@ -43,11 +60,13 @@ def check_factory_bootloader(code):
 def project_assets(root, role):
     root = Path(root).resolve()
     names = ['nxn_brand.png']
-    if role == 'full':
+    if role in ('full', 'commercial'):
         algos = sorted((root / 'algorithms').glob('*.bin'))
         if not algos:
             raise ValueError('Missing algorithms/*.bin')
-        names.extend(['chip_config.json', 'boot_logo.bin', *(p.relative_to(root).as_posix() for p in algos)])
+        names.extend(['chip_config.json', *(p.relative_to(root).as_posix() for p in algos)])
+    if role == 'full':
+        names.append('boot_logo.bin')
     for name in names:
         path = root / name
         if not path.is_file() or path.resolve() != path or not path.stat().st_size:
@@ -56,19 +75,24 @@ def project_assets(root, role):
 
 
 def check_names(names, role):
+    excluded = excluded_modules(role)
     for name in names:
         path = PurePosixPath(name.replace('\\', '/').lower())
-        if role == 'customer' and (path.name in ('chip_config.json', 'boot_logo.bin') or 'algorithms' in path.parts):
-            raise ValueError(f'Full-only asset in customer bundle: {name}')
+        if (role != 'full' and path.name == 'boot_logo.bin' or
+                role == 'customer' and (path.name == 'chip_config.json' or 'algorithms' in path.parts)):
+            raise ValueError(f'Unapproved project asset for {role}: {name}')
         if ('.remote_image_service' in path.parts or path.name.startswith('.env')
                 or re.fullmatch(r'nx-bootloader(?:-[\w-]+)?\.bin', path.name)
                 or path.name in ('daplink.bin', 'daplink-usbdisk.bin')
-                or re.search(r'\.(key|pem|p12|pfx|db|sqlite3?)(-(wal|shm|journal))?$', path.name)):
+                or re.search(r'\.(key|pem|p12|pfx|nxlic|dpapi|db|sqlite3?)(-(wal|shm|journal))?$', path.name)):
             raise ValueError(f'Private data in bundle: {name}')
-        if role == 'customer' and any(component in CUSTOMER_EXCLUDES for part in path.parts
-                                      for component in part.split('.')):
-            raise ValueError(f'Forbidden customer module: {name}')
+        if any(component in excluded for part in path.parts for component in part.split('.')):
+            raise ValueError(f'Forbidden {role} module: {name}')
 
 
 def sealing_module_source(key):
     return f'SEALING_KEY = {key!r}\n'
+
+
+def license_module_source(modulus):
+    return f'RSA_MODULUS = {modulus!r}\n'

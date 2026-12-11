@@ -13,6 +13,7 @@ from intelhex import IntelHex
 
 from image_tool import IMAGE_FW_MAX
 from local_program import LoadedProgram
+from opt_config import OptConfig
 
 
 class LocalProgramTests(unittest.TestCase):
@@ -108,14 +109,22 @@ class LocalProgramTests(unittest.TestCase):
         with self.assertRaises(OSError):
             LoadedProgram.from_file(self.directory / "missing.bin")
 
-    def test_packages_exact_algorithm_options_and_settings_for_both_internal_models(self):
+    def test_003_uses_the_legacy_0230_opt_config(self):
+        config = OptConfig()
+        self.assertIn("NX32F003TS", config.get_chip_models())
+        self.assertIsNotNone(config.get_chip("MM32SPIN0230"))
+        self.assertIs(config.get_chip("NX32F003TS"), config.get_chip("MM32SPIN0230"))
+        self.assertEqual(config.get_algorithm("NX32F003TS"), config.get_algorithm("MM32SPIN0230"))
+
+    def test_packages_exact_algorithm_options_and_settings_for_each_internal_model(self):
         loaded = LoadedProgram("board rev-3.bin", b"\x01\x20\xff")
         options = b"\xa5\x5a\x77\x88"
+        spin_digest = "b64983398d8b2be78aef7254c7d9989b6eb810d399b266b3505d4414dd586160"
         for model, filename, digest in (
                 ("MM32G0001A", "MM32G001-OPT_ext.bin",
                  "e57044eef0df86f37b894929260e94e0b990f1f0ff8e9664b11da109a3201012"),
-                ("MM32SPIN0230", "MM32SPIN0230-OPT_ext.bin",
-                 "b64983398d8b2be78aef7254c7d9989b6eb810d399b266b3505d4414dd586160")):
+                ("MM32SPIN0230", "MM32SPIN0230-OPT_ext.bin", spin_digest),
+                ("NX32F003TS", "MM32SPIN0230-OPT_ext.bin", spin_digest)):
             with self.subTest(model=model):
                 image = loaded.as_remote_image(7, model, "line A", True, True, 99, options)
                 self.assertEqual((image.slot, image.chip, image.desc, image.channel_b), (7, model, "line A", True))

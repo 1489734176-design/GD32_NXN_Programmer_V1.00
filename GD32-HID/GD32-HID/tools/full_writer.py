@@ -4,6 +4,7 @@ import sqlite3
 import sys
 
 from daplink_manager import DAPLinkManager  # Sets the Qt plugin paths before importing Qt.
+from desktop_qt import ScreenFitMixin, configure_high_dpi
 from PyQt5.QtCore import QThread, pyqtSignal
 from PyQt5.QtNetwork import QAbstractSocket, QNetworkInterface
 from PyQt5.QtWidgets import (
@@ -65,7 +66,7 @@ class _ServiceThread(QThread):
             self.error = '启动失败，请检查本机发布密钥、镜像数据库及目录权限。'
 
 
-class _ServiceDialog(QDialog):
+class _ServiceDialog(ScreenFitMixin, QDialog):
     def __init__(self, parent):
         super().__init__(parent)
         self.setWindowTitle('镜像服务')
@@ -237,6 +238,7 @@ class FullWriter(DAPLinkManager):
 
 
 def main():
+    configure_high_dpi()
     app = QApplication(sys.argv)
     app.setApplicationName('NX Writer')
     app.setStyle('Fusion')

@@ -178,13 +178,14 @@ class WipeMenuTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
-        self.w = self.writer.FullWriter()
+        device = Mock(identity=IDENTITY)
+        device.is_connected.return_value = False
+        with patch('daplink_manager.DAPLinkDevice', return_value=device):
+            self.w = self.writer.FullWriter()
         self.addCleanup(self.w.deleteLater)
         self.addCleanup(self.w.close)
-        self.w.device = Mock(identity=IDENTITY)
-        self.w.device.is_connected.return_value = True
         self.assertFalse(self.w.wipe_action.isEnabled())
-        self.w._watch_connection = True
+        device.is_connected.return_value = True
         self.w._update_toolbar_state()
 
     def test_only_full_menu_and_cancel_is_default(self):
@@ -195,7 +196,7 @@ class WipeMenuTests(unittest.TestCase):
         self.assertNotIn('清空烧录器存储', [a.text() for a in customer.menuBar().actions()])
         self.assertIn(self.w.wipe_action, self.w.menuBar().actions())
         self.assertEqual([a.text() for a in self.w.toolbar.actions() if not a.isSeparator()],
-                         ['🔌 连接', '⏏ 断开', 'U盘', '主界面', '打开Flash文件', 'OPT 配置', '上传升级文件'])
+                         ['U盘', '主界面', '打开Flash文件', 'OPT 配置', '上传升级文件'])
         with patch.object(QMessageBox, 'warning', return_value=QMessageBox.No) as confirm, \
                 patch.object(wipe, 'wipe_storage') as execute:
             self.w.wipe_action.trigger()
@@ -232,7 +233,7 @@ class WipeMenuTests(unittest.TestCase):
                 self.assertTrue(entered.wait(3))
                 self.assertFalse(self.w.wipe_action.isEnabled())
                 self.assertFalse(self.w.btn_disk.isEnabled())
-                self.assertFalse(self.w.btn_disconnect.isEnabled())
+                self.assertFalse(self.w._can_use_usb())
                 self.w._poll_connection()
                 self.w._on_wipe_storage()
                 self.assertIsNone(self.w._connection_job)

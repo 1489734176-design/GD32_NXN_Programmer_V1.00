@@ -320,19 +320,21 @@ uint8_t image_store_set_current(uint8_t id)
 uint32_t image_store_seq(void) { return g_valid ? g_hdr.seq : 0; }
 uint32_t image_store_crc(void) { return g_valid ? g_active_crc : 0; }
 
-/* 上位机提交：先把整表写入非活动 bank，再回读校验。
+/* 上位机提交：验证暂存表及当前密文，再写入非活动 bank 并回读校验。
  * 表内容由上位机按 11,220B 精确生成；设备只校验，不改写 seq/current。 */
 uint8_t image_store_commit_from_file(FIL *fil, uint32_t expected_seq,
-                                     uint32_t expected_crc, uint8_t *detail)
+                                     uint32_t expected_crc, uint8_t *detail,
+                                     uint32_t *verified_sum)
 {
-    image_bank_header_t hdr;
+    image_bank_header_t hdr, verify;
+    image_record_t checked;
     uint8_t hb[IMAGE_BANK_HEADER_SIZE], tail[4];
-    uint32_t crc = 0xFFFFFFFFUL, stored, target, off, n;
+    uint32_t crc = 0xFFFFFFFFUL, stored, target, off, n, sum = 0;
     UINT br;
     uint8_t sec;
 
     if(detail) *detail = 0;
-    if(!fil) { if(detail) *detail = 2; return 0; }
+    if(!fil || !verified_sum) { if(detail) *detail = 2; return 0; }
     if(f_size(fil) != IMAGE_BANK_SIZE) { if(detail) *detail = 1; return 0; }
     if(f_lseek(fil, 0) != FR_OK) { if(detail) *detail = 2; return 0; }
     if(f_read(fil, hb, sizeof(hb), &br) != FR_OK || br != sizeof(hb))
@@ -353,10 +355,10 @@ uint8_t image_store_commit_from_file(FIL *fil, uint32_t expected_seq,
     while(off < IMAGE_BANK_DATA_SIZE)
     {
         n = IMAGE_BANK_DATA_SIZE - off;
-        if(n > sizeof(g_io)) n = sizeof(g_io);
-        if(f_read(fil, g_io, (UINT)n, &br) != FR_OK || br != n)
+        if(n > sizeof(DATA_BUFFER)) n = sizeof(DATA_BUFFER);
+        if(f_read(fil, DATA_BUFFER, (UINT)n, &br) != FR_OK || br != n)
         { if(detail) *detail = 2; return 0; }
-        crc = image_crc32_update(crc, g_io, (uint16_t)n);
+        crc = image_crc32_update(crc, DATA_BUFFER, (uint16_t)n);
         off += n;
     }
     crc ^= 0xFFFFFFFFUL;
@@ -369,35 +371,54 @@ uint8_t image_store_commit_from_file(FIL *fil, uint32_t expected_seq,
 
     if(hdr.current != IMAGE_ID_NONE)
     {
-        image_record_t rec;
         uint8_t result;
         off = IMAGE_BANK_HEADER_SIZE + (uint32_t)hdr.current * IMAGE_RECORD_SIZE;
         if(f_lseek(fil, off) != FR_OK ||
-           f_read(fil, &rec, sizeof(rec), &br) != FR_OK || br != sizeof(rec))
+           f_read(fil, &checked, sizeof(checked), &br) != FR_OK || br != sizeof(checked))
         { if(detail) *detail = 2; return 0; }
         /* Only a sealed record can become current; plaintext imports are retired. */
-        result = (rec.flags & IMAGE_REC_FLAG_SEALED) && rec.id == hdr.current ?
-                 image_validate_record(&rec, NULL) : IMG_ERR_FMT;
+        result = (checked.flags & IMAGE_REC_FLAG_SEALED) && checked.id == hdr.current ?
+                 image_validate_record(&checked, &sum) : IMG_ERR_FMT;
         if(result != IMG_OK)
         { if(detail) *detail = 7U; return 0; }
     }
 
+    if(!g_valid && !chip_supports_raw()) { if(detail) *detail = 4; return 0; }
     target = (g_valid && g_active_addr == IMAGE_BANK_A_ADDR) ? IMAGE_BANK_B_ADDR : IMAGE_BANK_A_ADDR;
     if(f_lseek(fil, 0) != FR_OK) { if(detail) *detail = 2; return 0; }
     for(sec = 0; sec < IMAGE_BANK_SECTORS; sec++)
     {
-        memset(DATA_BUFFER, 0xFF, IMAGE_SECTOR_SIZE);
         n = (sec == 2U) ? (IMAGE_BANK_SIZE - 2U * IMAGE_SECTOR_SIZE) : IMAGE_SECTOR_SIZE;
         if(f_read(fil, DATA_BUFFER, (UINT)n, &br) != FR_OK || br != n)
         { if(detail) *detail = 2; return 0; }
         GD25QXX_Erase_Sector((target + (uint32_t)sec * IMAGE_SECTOR_SIZE) / IMAGE_SECTOR_SIZE);
+        /* The bytes after the stored CRC are reserved and were just erased. */
         GD25QXX_Write_NoCheck(DATA_BUFFER, target + (uint32_t)sec * IMAGE_SECTOR_SIZE,
-                              IMAGE_SECTOR_SIZE);
+                              (uint16_t)n);
     }
 
-    image_store_init();
-    if(g_valid && g_active_addr == target && g_hdr.seq == hdr.seq)
-        return 1;
-    if(detail) *detail = 4;
-    return 0;
+    /* Verify the whole destination before publishing it. The previous bank is
+     * untouched; the caller re-scans both banks on failure, as does power-up. */
+    if(!bank_valid(target, &verify, &stored) || stored != expected_crc ||
+       memcmp(&hdr, &verify, sizeof(hdr)))
+    { if(detail) *detail = 4; return 0; }
+    if(hdr.current != IMAGE_ID_NONE)
+    {
+        GD25QXX_Read(g_io, target + IMAGE_BANK_HEADER_SIZE +
+                     (uint32_t)hdr.current * IMAGE_RECORD_SIZE, IMAGE_RECORD_SIZE);
+        /* Reuse the pre-write validation only for the exact record read back. */
+        if(memcmp(g_io, &checked, sizeof(checked)))
+        { if(detail) *detail = 4; return 0; }
+        g_current_rec = checked;
+    }
+    else memset(&g_current_rec, 0, sizeof(g_current_rec));
+
+    g_active_addr = target;
+    g_active_crc = stored;
+    g_hdr = hdr;
+    g_valid = 1;
+    g_fault = 0;
+    g_current = hdr.current;
+    *verified_sum = sum;
+    return 1;
 }
