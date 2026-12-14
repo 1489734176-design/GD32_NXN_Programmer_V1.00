@@ -52,13 +52,11 @@ def read_paired_bootloader(path):
 
 def load_sealing_key():
     if getattr(sys, "frozen", False):
-        try:
-            from _nx_release_seal import SEALING_KEY
-        except ImportError:
-            raise ValueError("NX-Writer was built without its sealing key") from None
-        if not _valid_key(SEALING_KEY):
+        from writer_resources import read_resource
+        key = read_resource('fleet')
+        if not _valid_key(key):
             raise ValueError("NX-Writer has an invalid sealing key")
-        return SEALING_KEY
+        return key
     path = os.environ.get("NX_PUBLISHER_BOOTLOADER")
     if not path:
         raise ValueError("Set NX_PUBLISHER_BOOTLOADER to the paired bootloader when running from source")

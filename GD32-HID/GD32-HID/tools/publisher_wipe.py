@@ -3,6 +3,7 @@ import hmac
 from pathlib import Path
 import re
 import struct
+import sys
 import time
 
 from image_tool import IMAGE_ID_NONE
@@ -32,8 +33,12 @@ def serial_for_confirmation(identity):
 def _read_logo():
     # Check the bundled resource before authorizing anything irreversible.
     try:
-        data = LOGO.read_bytes()
-    except OSError as exc:
+        if getattr(sys, 'frozen', False):
+            from writer_resources import read_resource
+            data = read_resource('boot_logo.bin')
+        else:
+            data = LOGO.read_bytes()
+    except (OSError, ValueError) as exc:
         raise WipeError('无法读取随附的开机 Logo，未发送清空命令。') from exc
     if data[:4] == b'NXN1' and len(data) >= 48:
         rle, w, h, cw, ch, stride = struct.unpack_from('<6H', data, 4)

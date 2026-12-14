@@ -6,6 +6,7 @@ Loads chip model and OPT byte definitions from chip_config.json.
 
 import json
 import os
+import sys
 
 
 # 镜像记录保留独立型号键；不同封装可共用硬件配置与算法。
@@ -86,10 +87,14 @@ class OptConfig:
     """读取芯片OPT配置与固定配套算法。"""
 
     def __init__(self, json_path=None, bindings_path=None):
-        if json_path is None:
-            json_path = os.path.join(os.path.dirname(__file__), 'chip_config.json')
-        with open(json_path, 'r', encoding='utf-8') as f:
-            self.data = json.load(f)
+        if getattr(sys, 'frozen', False):
+            from writer_resources import read_resource
+            self.data = json.loads(read_resource('chip_config.json'))
+        else:
+            if json_path is None:
+                json_path = os.path.join(os.path.dirname(__file__), 'chip_config.json')
+            with open(json_path, 'r', encoding='utf-8') as f:
+                self.data = json.load(f)
         for variant, hardware in _CHIP_HARDWARE_MODELS.items():
             if hardware in self.data:
                 self.data[variant] = self.data[hardware]

@@ -51,6 +51,8 @@ _nx_release_seal.py
 # Local authorized publisher EXE and station-only paired bootloaders (not customer files).
 /output/nx-writer-sealed-storage-*/
 /工位私有/
+/output/nx-writer-protected/
+/output/nx-writer-windows-smoke/protected/
 
 # ===== 资料目录下的 Keil 编译中间产物 =====
 资料/**/Objects/

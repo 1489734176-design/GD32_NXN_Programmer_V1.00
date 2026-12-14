@@ -4,6 +4,7 @@ from io import TextIOWrapper
 import os
 from pathlib import Path, PureWindowsPath
 import re
+import sys
 
 from intelhex import IntelHex, IntelHexError
 
@@ -90,7 +91,11 @@ class LoadedProgram:
         algorithm_name = CHIP_ALGORITHMS.get(chip)
         if not algorithm_name:
             raise ValueError(f"芯片 {chip!r} 没有配套的本地算法")
-        algorithm = (_ALGORITHMS / algorithm_name).read_bytes()
+        if getattr(sys, 'frozen', False):
+            from writer_resources import read_resource
+            algorithm = read_resource('algorithms/' + algorithm_name)
+        else:
+            algorithm = (_ALGORITHMS / algorithm_name).read_bytes()
         return RemoteImage(slot=slot, chip=chip, desc=desc,
                            program_name=unique_firmware_name(slot, base_hint=self.name),
                            algorithm_name=algorithm_name, channel_b=channel_b,

@@ -11,19 +11,22 @@ import subprocess
 import sys
 import tempfile
 import traceback
+from uuid import uuid4
 
 from license_core import fleet_code, license_file, machine_code, read_license, read_public_key, verify_license
-from release_policy import (BOOTLOADER_NAME, LICENSE_PUBLIC_MODULE, NAMES, REQUIRED, SEAL_MODULE,
-                            check_factory_bootloader, license_module_source, sealing_module_source)
+from release_policy import (BOOTLOADER_NAME, LICENSE_PUBLIC_MODULE, NAMES, REQUIRED, WRITERS,
+                            check_factory_bootloader, license_module_source)
 
 HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parent
 ROOT = TOOLS.parents[2]
 RELEASE = {'full': ROOT / '工位私有/nx-writer-internal',
+           'nodisk': ROOT / 'output/nx-writer-protected',
            'customer': ROOT / 'output/nx-unbound-image-release/customer',
            'commercial': ROOT / 'output/nx-writer-commercial'}
-EVIDENCE = ROOT / 'output/nx-writer-windows-smoke'
-WORK = ROOT / '.planning/nx-freeze'
+EVIDENCE = ROOT / 'output/nx-writer-windows-smoke/protected'
+WORK = ROOT / '工位私有/nx-build'
+PRIVATE_BOOT = RELEASE['full'] / BOOTLOADER_NAME
 
 sys.path.insert(1, str(TOOLS))
 from publisher_secret import BOOT_MARKER, FLEET_RECORD_OFFSET, pair_bootloader, read_paired_bootloader
@@ -61,11 +64,13 @@ def _tampered_license(raw):
     return b'.'.join((prefix, other + payload[1:], signature)) + b'\n'
 
 
-def verify(role, exe, work, evidence, env, sealing_key, modulus, smoke_license, smoke_key, *, no_disk=False):
+def verify(role, exe, work, evidence, env, sealing_key, modulus, smoke_license, smoke_key, *,
+           native_hashes=None):
     from inspect_archive import inspect_exe
 
     archive = inspect_exe(exe, TOOLS, role, evidence / f'{role}-inventory.json', sealing_key,
-                          modulus=modulus, smoke_license=smoke_license, smoke_key=smoke_key, no_disk=no_disk)
+                          modulus=modulus, smoke_license=smoke_license, smoke_key=smoke_key,
+                          native_hashes=native_hashes)
     save(evidence / f'{role}-archive.json', archive)
     cwd = work / (role + '-空目录')
     cwd.mkdir()
@@ -112,10 +117,27 @@ def verify(role, exe, work, evidence, env, sealing_key, modulus, smoke_license, 
         store_fleet(key_store, hashlib.sha256(smoke_key).digest())
         startup('fleet')
         store_fleet(key_store, smoke_key)
+    revision = uuid4()
+    smoke_env['NX_SMOKE_REVISION'] = revision.hex
     actual = startup()
+    if role != 'customer':
+        from publisher_seal import seal_image
+        from local_program import LoadedProgram
+        probe = LoadedProgram('check.bin', bytes(range(64)))
+        sample = probe.as_remote_image(1, 'NX32F003TS', '', False, False, 0, None)
+        package, _ = seal_image(sample, smoke_key if role == 'commercial' else sealing_key, revision)
+        if actual.get('seal_check') != hashlib.sha256(package).hexdigest():
+            raise RuntimeError('Frozen sealing output does not match the expected batch')
+    if role in WRITERS:
+        import struct
+        from publisher_seal import seal_firmware
+        app = struct.pack('<II', 0x20001000, 0x0800C009) + bytes(range(64))
+        firmware, _ = seal_firmware(app, 'DAPlink.bin', sealing_key, revision)
+        if (actual.get('firmware_check') != hashlib.sha256(firmware).hexdigest()
+                or actual.get('publishing_dialogs') != ['FirmwareUploadDialog', 'RemoteImageDialog']
+                or actual.get('usb_disk') != (role == 'full')):
+            raise RuntimeError(f'{role}: wrong disk, firmware or image publishing configuration')
     if not (actual['assets'] == archive['assets']
-            and (role != 'full' or (actual.get('release_seal_loaded') is True
-                                    and actual.get('usb_disk') == (not no_disk)))
             and (role != 'commercial' or actual.get('isolated_fleet') == fleet_code(smoke_key))):
         raise RuntimeError(f'{role}: invalid frozen startup receipt')
     return archive['exe_sha256']
@@ -124,9 +146,8 @@ def verify(role, exe, work, evidence, env, sealing_key, modulus, smoke_license, 
 def parse_args(argv=None):
     opts = argparse.ArgumentParser(description=__doc__)
     opts.add_argument('--role', choices=['both', *NAMES], default='both',
-                      help='both = private full writer and unlicensed pull-only image client')
-    opts.add_argument('--no-usb-disk', action='store_true',
-                      help='Build the full writer without the maintenance disk module or button')
+                      help='both = development and customer NoDisk writers, using one pair')
+    opts.add_argument('--no-usb-disk', action='store_true', help='Omit maintenance disk support')
     mode = opts.add_mutually_exclusive_group()
     mode.add_argument('--verify-only', action='store_true')
     mode.add_argument('--stage-only', action='store_true')
@@ -137,16 +158,19 @@ def parse_args(argv=None):
     opts.add_argument('--smoke-license', type=Path, help='.nxlic signed for this build PC and the synthetic smoke key')
     opts.add_argument('--smoke-fleet-key', type=Path, help='Synthetic 32-byte smoke fixture, never bundled')
     args = opts.parse_args(argv)
-    roles = ['full', 'customer'] if args.role == 'both' else [args.role]
-    if args.no_usb_disk and args.role != 'full':
-        opts.error('--no-usb-disk requires --role full')
-    if 'full' in roles:
-        if args.verify_only and args.reuse_bootloader is None:
-            opts.error('Verification of the full writer requires --reuse-bootloader')
-        if args.bootloader_template is None and args.reuse_bootloader is None:
-            opts.error('Building the full writer requires --bootloader-template or --reuse-bootloader')
+    if args.no_usb_disk:
+        if args.role not in ('full', 'nodisk'):
+            opts.error('--no-usb-disk only applies to a single writer')
+        args.role = 'nodisk'
+    roles = list(WRITERS) if args.role == 'both' else [args.role]
+    if any(role in WRITERS for role in roles):
+        if args.bootloader_template:
+            if args.verify_only or 'nodisk' in roles:
+                opts.error('Verification and customer releases require the existing paired bootloader')
+        elif args.reuse_bootloader is None:
+            args.reuse_bootloader = PRIVATE_BOOT
     elif args.bootloader_template or args.reuse_bootloader:
-        opts.error('Bootloader pairing arguments require the private full writer role')
+        opts.error('Bootloader pairing arguments require NX Writer')
     licensing = (args.license_public_key, args.smoke_license, args.smoke_fleet_key)
     if 'commercial' in roles and not all(licensing):
         opts.error('Commercial role requires --license-public-key, --smoke-license and --smoke-fleet-key')
@@ -172,6 +196,9 @@ def main(argv=None):
         modulus = smoke_license = smoke_key = None
         if args.bootloader_template or args.reuse_bootloader:
             boot, sealing_key = release_pair(args.bootloader_template, args.reuse_bootloader)
+            if 'nodisk' in roles and args.reuse_bootloader.resolve() != PRIVATE_BOOT.resolve():
+                if release_pair(None, PRIVATE_BOOT)[1] != sealing_key:
+                    raise ValueError('NoDisk must match the existing internal pair')
         if 'commercial' in roles:
             modulus = read_public_key(args.license_public_key)
             smoke_license = read_license(args.smoke_license)
@@ -180,7 +207,7 @@ def main(argv=None):
             verify_license(smoke_license, modulus, machine_code(), fleet_code(smoke_key))
         log['packages'] = {p: metadata.version(p) for p in ('PyInstaller', 'pyinstaller-hooks-contrib',
                            'PyQt5', 'PyQt5-Qt5', 'PyQt5-sip', 'PyUSB', 'libusb-package', 'intelhex',
-                           'Pillow')}
+                           'Pillow', 'Cython', 'ziglang', 'cryptography')}
         tmp = work / 'tmp'
         tmp.mkdir()
         env = os.environ.copy()
@@ -194,11 +221,12 @@ def main(argv=None):
         pending = {}
         for role in roles:
             try:
-                name = NAMES[role] + ('-NoDisk.exe' if args.no_usb_disk else '.exe')
+                name = NAMES[role] + '.exe'
                 release_dir = RELEASE[role]
                 if release_dir.resolve() != release_dir:
                     raise ValueError(f'{role}: release directory must not be redirected')
                 exe = release_dir / name if args.verify_only else work / 'dist' / role / name
+                native_hashes = None
                 if not args.verify_only:
                     required = REQUIRED[role] - {LICENSE_PUBLIC_MODULE}
                     missing = [m + '.py' for m in sorted(required)
@@ -209,17 +237,14 @@ def main(argv=None):
                         build_env = env
                         freeze_dir = work / role
                         spec_args = [role]
-                        if role == 'full':
-                            # Full PyInstaller intermediates also contain the key.
+                        if role != 'customer':
+                            from native_build import prepare
                             private = Path(temporary.enter_context(tempfile.TemporaryDirectory(dir=work)))
-                            (private / (SEAL_MODULE + '.py')).write_text(
-                                sealing_module_source(sealing_key), encoding='ascii')
                             freeze_dir = private / 'freeze'
                             build_env = dict(env, PYINSTALLER_CONFIG_DIR=str(private / 'cache'))
-                            spec_args.extend(['--seal-module-dir', private])
-                            if args.no_usb_disk:
-                                spec_args.append('--no-usb-disk')
-                        elif role == 'commercial':
+                            native_hashes = prepare(TOOLS, private, role, sealing_key, build_env)
+                            spec_args.extend(['--protected-dir', private])
+                        if role == 'commercial':
                             public = work / 'license-public'
                             public.mkdir()
                             (public / (LICENSE_PUBLIC_MODULE + '.py')).write_text(
@@ -229,7 +254,7 @@ def main(argv=None):
                              '--workpath', freeze_dir, HERE / 'writer.spec', '--', *spec_args],
                             work, build_env, evidence / f'{role}-build.log', 600)
                 checksum = verify(role, exe, work, evidence, env, sealing_key, modulus, smoke_license, smoke_key,
-                                  no_disk=args.no_usb_disk)
+                                  native_hashes=native_hashes)
                 pending[role] = exe
                 log['roles'][role] = {'verified_sha256': checksum, 'exe': str(exe)}
             except Exception:
@@ -237,24 +262,25 @@ def main(argv=None):
                 print(f'{role}: {log["roles"][role]["error"]}', file=sys.stderr)
         if len(pending) != len(roles):
             raise RuntimeError('One or more requested builds failed; release directories unchanged')
-        if not args.verify_only and boot is not None:
+        if not args.verify_only and 'full' in roles and args.stage_only:
             private_boot = pending['full'].with_name(BOOTLOADER_NAME)
             private_boot.write_bytes(boot)
-            print(f'Internal only; private paired bootloader: {private_boot}', flush=True)
             log['paired_bootloader'] = str(private_boot)
         if not args.verify_only and not args.stage_only:
-            if boot is not None:
-                released_boot = RELEASE['full'] / BOOTLOADER_NAME
+            if 'full' in roles:
                 released_full = RELEASE['full'] / (NAMES['full'] + '.exe')
-                if released_boot.exists() or released_full.exists():
-                    if not released_boot.is_file() or released_boot.read_bytes() != boot:
+                if PRIVATE_BOOT.exists() or released_full.exists():
+                    if not PRIVATE_BOOT.is_file() or PRIVATE_BOOT.read_bytes() != boot:
                         raise RuntimeError('A different internal pair exists. Use --stage-only for the new pair.')
                 else:
                     RELEASE['full'].mkdir(parents=True, exist_ok=True)
-                    private_boot.replace(released_boot)
+                    with PRIVATE_BOOT.open('xb') as stream:
+                        stream.write(boot)
+                log['paired_bootloader'] = str(PRIVATE_BOOT)
             for role, exe in pending.items():
-                RELEASE[role].mkdir(parents=True, exist_ok=True)
-                destination = RELEASE[role] / exe.name
+                target = RELEASE[role]
+                target.mkdir(parents=True, exist_ok=True)
+                destination = target / exe.name
                 exe.replace(destination)
                 log['roles'][role]['exe'] = str(destination)
         for role, info in log['roles'].items():

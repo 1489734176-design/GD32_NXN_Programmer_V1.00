@@ -6,21 +6,17 @@ import sys
 here = Path(SPECPATH)
 tools = here.parent
 sys.path.insert(0, str(here))
-from release_policy import (LICENSE_PUBLIC_MODULE, NAMES, SEAL_MODULE, check_names,
-                            excluded_modules, project_assets)
+from release_policy import (LICENSE_PUBLIC_MODULE, NAMES, check_names,
+                            entry_module, excluded_modules, native_modules)
 
 parser = argparse.ArgumentParser()
 parser.add_argument('role', choices=NAMES)
-parser.add_argument('--no-usb-disk', action='store_true')
-parser.add_argument('--seal-module-dir', type=Path)
+parser.add_argument('--protected-dir', type=Path)
 parser.add_argument('--license-module-dir', type=Path)
 args = parser.parse_args()
 role = args.role
-if args.no_usb_disk and role != 'full':
-    parser.error('--no-usb-disk requires the full writer')
-spec_material = {'full': (args.seal_module_dir, SEAL_MODULE),
-                 'commercial': (args.license_module_dir, LICENSE_PUBLIC_MODULE)}
-if (role != 'full' and args.seal_module_dir is not None or
+spec_material = {'commercial': (args.license_module_dir, LICENSE_PUBLIC_MODULE)}
+if ((role == 'customer') != (args.protected_dir is None) or
         role != 'commercial' and args.license_module_dir is not None):
     parser.error('Key material was supplied for the wrong release role')
 search_paths = [str(tools), str(here)]
@@ -29,7 +25,11 @@ if role in spec_material:
     if module_dir is None or not (module_dir / (module + '.py')).is_file():
         parser.error(f'The {role} build requires its generated {module} module')
     search_paths.insert(0, str(module_dir))
-assets = project_assets(tools, role)
+assets = ['nxn_brand.png']
+native = native_modules(role)
+data = [(str(tools / 'nxn_brand.png'), '.')]
+if native:
+    data.append((str(args.protected_dir / 'nx.assets'), '.'))
 # Qt 5.15.2's QLibraryInfo can replace non-Latin characters in the prefix
 # with '?'. Rebase its wheel-relative locations before the Qt module hooks run.
 from PyInstaller.utils.hooks.qt import pyqt5_library_info as qt
@@ -43,11 +43,19 @@ if not prefix.is_dir() and '?' in str(prefix) and (correct / 'plugins/platforms/
     qt.qt_inside_package = True
     qt.qt_lib_dir = correct / 'bin'
 analysis = Analysis(
-    [str(here / (role + '_entry.py'))], pathex=search_paths,
-    datas=[(str(tools / name), str(Path(name).parent)) for name in assets],
+    [str(here / (entry_module(role) + '.py'))], pathex=search_paths,
+    datas=data,
+    hiddenimports=sorted(native - {'_nx_asset_key'}),
     hookspath=[str(here / 'hooks')],
-    excludes=list(excluded_modules(role)) + (['publisher_disk'] if args.no_usb_disk else []),
+    excludes=list(excluded_modules(role)),
 )
+# Discover dependencies from source, then ship only the compiled extensions.
+analysis.pure = [entry for entry in analysis.pure if entry[0] not in native]
+for name in sorted(native):
+    binary = args.protected_dir / (name + '.pyd')
+    if not binary.is_file():
+        raise ValueError(f'Missing extension: {name}')
+    analysis.binaries.append((binary.name, str(binary), 'BINARY'))
 # Check original paths as well as final names: renaming private files is not an escape.
 for dest, src, _ in [*analysis.datas, *analysis.binaries]:
     path = Path(src).resolve()
@@ -56,5 +64,5 @@ for dest, src, _ in [*analysis.datas, *analysis.binaries]:
             raise ValueError(f'Unexpected project data: {path.name}')
 check_names([name for name, *_ in [*analysis.scripts, *analysis.pure, *analysis.datas, *analysis.binaries]], role)
 exe = EXE(PYZ(analysis.pure), analysis.scripts, analysis.binaries, analysis.datas, [],
-          name=NAMES[role] + ('-NoDisk' if args.no_usb_disk else ''), manifest=str(here / 'writer.manifest'),
+          name=NAMES[role], manifest=str(here / 'writer.manifest'),
           console=False, upx=False, disable_windowed_traceback=False)

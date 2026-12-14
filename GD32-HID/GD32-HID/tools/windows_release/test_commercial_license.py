@@ -27,7 +27,7 @@ class PolicyTests(unittest.TestCase):
         flags = ['--license-public-key', 'public.pem', '--smoke-license', 'dummy.nxlic',
                  '--smoke-fleet-key', 'dummy.key']
         self.assertEqual(parse_args(['--role', 'commercial', *flags])[1], ['commercial'])
-        self.assertEqual(parse_args(['--reuse-bootloader', 'private.bin'])[1], ['full', 'customer'])
+        self.assertEqual(parse_args(['--reuse-bootloader', 'private.bin'])[1], ['full', 'nodisk'])
         for invalid in (['--role', 'commercial'],
                         ['--role', 'commercial', '--reuse-bootloader', 'private.bin', *flags],
                         ['--role', 'customer', *flags], ['--role', 'full', '--reuse-bootloader', 'private.bin', *flags]):

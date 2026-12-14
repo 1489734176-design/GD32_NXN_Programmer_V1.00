@@ -89,10 +89,13 @@ def launch(start, expected_class):
                     image = QImage(str(root / 'nxn_brand.png'))
                     if image.isNull():
                         raise RuntimeError('Missing or unreadable brand image')
-                    assets = [root / 'nxn_brand.png']
+                    assets = {'nxn_brand.png': hashlib.sha256((root / 'nxn_brand.png').read_bytes()).hexdigest()}
                     config = root / 'chip_config.json'
                     algorithm_dir = root / 'algorithms'
+                    if config.exists() or algorithm_dir.exists() or (root / 'boot_logo.bin').exists():
+                        raise RuntimeError('Private assets extracted in plaintext')
                     if expected_class in ('FullWriter', 'CommercialWriter'):
+                        from writer_resources import read_resource
                         choices = [window.cmb_chip.itemText(i) for i in range(1, window.cmb_chip.count())]
                         if 'NX32F003TS' not in choices or not window._connection_timer.isActive():
                             raise RuntimeError('Missing 24-pin model or automatic discovery')
@@ -115,12 +118,29 @@ def launch(start, expected_class):
                                     window.wipe_action.text() != '清空烧录器存储' or
                                     window.wipe_action in window.toolbar.actions()):
                                 raise RuntimeError('Missing full-only storage maintenance menu action')
-                            if window.btn_firmware_upload not in window.toolbar.actions():
-                                raise RuntimeError('Missing firmware upload action')
-                            assets.append(root / 'boot_logo.bin')
-                            record['release_seal_loaded'] = True
+                            if (window.btn_firmware_upload not in window.toolbar.actions()
+                                    or not window.btn_firmware_upload.isVisible()
+                                    or not window.btn_remote_image.isVisible()
+                                    or not hasattr(window, 'service_dialog')):
+                                raise RuntimeError('Missing firmware upload or image publishing action')
+                            # Exercise the real menu handlers in the frozen app without any server or device.
+                            dialogs = record['publishing_dialogs'] = []
+                            for trigger, controls in (
+                                    (window.btn_firmware_upload.trigger, ('btn_open', 'btn_upload')),
+                                    (window.btn_remote_image.click, ('btn_publish', 'btn_query', 'btn_pull'))):
+                                def check_dialog(controls=controls):
+                                    dialog = app.activeModalWidget()
+                                    if dialog is not None:
+                                        if all(hasattr(dialog, name) and getattr(dialog, name).isVisible()
+                                               for name in controls):
+                                            dialogs.append(type(dialog).__name__)
+                                        dialog.reject()
+
+                                QTimer.singleShot(0, check_dialog)
+                                trigger()
+                            assets['boot_logo.bin'] = hashlib.sha256(read_resource('boot_logo.bin')).hexdigest()
                         else:
-                            if (window.btn_disk in window.toolbar.actions()
+                            if ((expected_class == 'CommercialWriter' and window.btn_disk in window.toolbar.actions())
                                     or window.btn_firmware_upload in window.toolbar.actions()
                                     or window.btn_remote_image.isVisible() or hasattr(window, 'wipe_action')
                                     or hasattr(window, 'service_dialog') or (root / 'boot_logo.bin').exists()):
@@ -134,18 +154,31 @@ def launch(start, expected_class):
                         if expected_class == 'CommercialWriter':
                             from license_core import fleet_code
                             record['isolated_fleet'] = fleet_code(key)
-                        chips = json.loads(config.read_bytes())
-                        algos = sorted(algorithm_dir.glob('*.bin'))
-                        if not chips or not algos:
-                            raise RuntimeError('Missing full-writer chip data')
-                        assets.extend([config, *algos])
-                        record['chips'] = sorted(chips)
-                    elif config.exists() or algorithm_dir.exists() or (root / 'boot_logo.bin').exists():
-                        raise RuntimeError('Client extracted full-writer chip data')
+                        from local_program import LoadedProgram
+                        from publisher_seal import seal_image
+                        from uuid import UUID
+                        from remote_image_device import install_image
+                        assets['chip_config.json'] = hashlib.sha256(read_resource('chip_config.json')).hexdigest()
+                        probe = LoadedProgram('check.bin', bytes(range(64)))
+                        record['chips'] = window.opt_config.get_chip_models()
+                        for model in record['chips']:
+                            sample = probe.as_remote_image(1, model, '', False, False, 0, None)
+                            assets['algorithms/' + sample.algorithm_name] = hashlib.sha256(sample.algorithm).hexdigest()
+                        # Compare the actual native sealing implementation to a build-side test vector.
+                        sample = probe.as_remote_image(1, 'NX32F003TS', '', False, False, 0, None)
+                        package, _ = seal_image(sample, key, UUID(os.environ['NX_SMOKE_REVISION']))
+                        record['seal_check'] = hashlib.sha256(package).hexdigest()
+                        if expected_class == 'FullWriter':
+                            import struct
+                            from publisher_seal import seal_firmware
+                            payload = struct.pack('<II', 0x20001000, 0x0800C009) + bytes(range(64))
+                            firmware, _ = seal_firmware(payload, 'DAPlink.bin', key, UUID(os.environ['NX_SMOKE_REVISION']))
+                            record['firmware_check'] = hashlib.sha256(firmware).hexdigest()
+                    elif (root / 'nx.assets').exists():
+                        raise RuntimeError('Unexpected protected data in pull-only client')
                     record.update(platform=platform, window=type(window).__name__, title=window.windowTitle(),
                                   brand_size=[image.width(), image.height()],
-                                  assets={p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
-                                          for p in assets}, usb_discovery='disabled', network='disabled')
+                                  assets=assets, usb_discovery='disabled', network='disabled')
                     window.close()
                 except BaseException:
                     record['qt_error'] = traceback.format_exc()

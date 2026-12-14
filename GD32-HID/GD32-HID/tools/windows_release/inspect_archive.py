@@ -11,8 +11,8 @@ import pefile
 from PyInstaller.archive.readers import CArchiveReader
 from PyInstaller.utils.win32.winmanifest import read_manifest_from_executable
 
-from release_policy import (DLL, LICENSE_PUBLIC_MODULE, REQUIRED, SEAL_MODULE, check_names,
-                            license_module_source, project_assets, sealing_module_source)
+from release_policy import (DLL, LICENSE_PUBLIC_MODULE, REQUIRED, check_names,
+                            WRITERS, entry_module, license_module_source, project_assets, native_modules)
 
 from license_core import public_fingerprint
 
@@ -22,7 +22,7 @@ def digest(data):
 
 
 def inspect_exe(exe, tools, role, inventory, sealing_key=None, *, modulus=None, smoke_license=None,
-                smoke_key=None, no_disk=False):
+                smoke_key=None, native_hashes=None):
     with pefile.PE(str(exe), fast_load=True) as pe:
         if pe.OPTIONAL_HEADER.Subsystem != 2:
             raise ValueError('Expected a windowed Windows GUI subsystem executable')
@@ -37,12 +37,16 @@ def inspect_exe(exe, tools, role, inventory, sealing_key=None, *, modulus=None, 
     # Catch renamed and compiled-in private data without recording any key bytes.
     key_file = tools / '.remote_image_service' / 'publisher.key'
     auth_key = key_file.read_bytes().strip() if key_file.is_file() else None
-    if role == 'full' and sealing_key is None:
+    native = native_modules(role)
+    expected = {m + '.pyd' for m in native} | ({'nx.assets'} if native else set())
+    protected = {}
+    if role in WRITERS and sealing_key is None:
         raise ValueError('Full archive verification requires the paired bootloader')
     if role == 'commercial' and modulus is None:
         raise ValueError('Commercial archive verification requires the release public key')
-    seal_matches = public_matches = entry_matches = False
+    public_matches = entry_matches = False
     forbidden_values = tuple(x for x in (auth_key, sealing_key, smoke_license, smoke_key) if x)
+    forbidden_values += tuple((tools / name).read_bytes() for name in assets if name != 'nxn_brand.png')
 
     # Qt/OpenSSL code can legitimately contain the delimiter string. Look for
     # actual encoded PEM content, not a parser's human-readable delimiter.
@@ -62,19 +66,13 @@ def inspect_exe(exe, tools, role, inventory, sealing_key=None, *, modulus=None, 
             pyz = pkg.open_embedded_archive(raw)
             for module in pyz.toc:
                 modules.add(module)
-                if module == SEAL_MODULE and role == 'full':
-                    archived = pyz.extract(module)
-                    expected = compile(sealing_module_source(sealing_key), archived.co_filename,
-                                       'exec', dont_inherit=True)
-                    if archived != expected or seal_matches:
-                        raise ValueError('Frozen NX-Writer does not match its paired bootloader')
-                    seal_matches = True
-                    continue
+                if module in native:
+                    raise ValueError(f'Uncompiled protected module: {module}')
                 if module == LICENSE_PUBLIC_MODULE and role == 'commercial':
                     archived = pyz.extract(module)
-                    expected = compile(license_module_source(modulus), archived.co_filename,
-                                       'exec', dont_inherit=True)
-                    if archived != expected or public_matches:
+                    expected_license = compile(license_module_source(modulus), archived.co_filename,
+                                               'exec', dont_inherit=True)
+                    if archived != expected_license or public_matches:
                         raise ValueError('Frozen commercial trust key differs from the specified public key')
                     public_matches = True
                 inspect_bytes(module, pyz.extract(module, raw=True) or b'')
@@ -90,7 +88,11 @@ def inspect_exe(exe, tools, role, inventory, sealing_key=None, *, modulus=None, 
             continue
         data = pkg.extract(raw)
         inspect_bytes(name, data)
-        if kind == 's' and name == role + '_entry':
+        if name in expected:
+            if not data.startswith(b'NXASSET1' if name == 'nx.assets' else b'MZ'):
+                raise ValueError(f'Incorrect protected entry type: {name}')
+            protected[name] = digest(data)
+        if kind == 's' and name == entry_module(role):
             source = tools / 'windows_release' / (name + '.py')
             text = source.read_bytes()
             archived = marshal.loads(data)
@@ -109,17 +111,13 @@ def inspect_exe(exe, tools, role, inventory, sealing_key=None, *, modulus=None, 
                                      'zip_members': sorted(zip_names)}, indent=2), encoding='utf-8')
     check_names(archive_names | modules | zip_names, role)
     dll_source = tools / '.venv/Lib/site-packages' / DLL
-    if found != {**assets, DLL: digest(dll_source.read_bytes())}:
+    if found != {'nxn_brand.png': assets['nxn_brand.png'], DLL: digest(dll_source.read_bytes())}:
         raise ValueError('Archived project assets or native USB DLL differ from source')
+    if set(protected) != expected or (native_hashes is not None and protected != native_hashes):
+        raise ValueError('Missing or changed native modules or protected assets')
     required = REQUIRED[role] | {'usb.backend.libusb1', 'libusb_package'}
-    if no_disk:
-        if role != 'full' or 'publisher_disk' in modules:
-            raise ValueError('Invalid disk-free full writer archive')
-        required = required - {'publisher_disk'}
-    if not required <= modules:
-        raise ValueError(f'Missing required Python modules: {sorted(required - modules)}')
-    if role == 'full' and not seal_matches:
-        raise ValueError('Missing sealing key in frozen private NX-Writer')
+    if not required <= modules | native:
+        raise ValueError(f'Missing required modules: {sorted(required - modules - native)}')
     if role == 'commercial' and not public_matches:
         raise ValueError('Missing public trust key in frozen commercial writer')
     if not entry_matches:
@@ -131,6 +129,6 @@ def inspect_exe(exe, tools, role, inventory, sealing_key=None, *, modulus=None, 
             'pe_subsystem': 'WINDOWS_GUI', 'dpi_awareness': awareness, 'carchive_entries': len(archive_names),
             'pyz_modules': len(modules), 'zip_members': len(zip_names), 'assets': assets,
             'usb_dll_sha256': found[DLL], 'compared_live_key': bool(auth_key),
-            'paired_bootloader_verified': seal_matches, 'entrypoint_verified': entry_matches,
+            'protected_entries': protected, 'entrypoint_verified': entry_matches,
             'license_public_sha256': public_fingerprint(modulus) if public_matches else None,
             'project_sources': sources}

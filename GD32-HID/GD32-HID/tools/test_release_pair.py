@@ -54,14 +54,14 @@ class ReleasePairTests(unittest.TestCase):
     def test_frozen_publisher_uses_generated_key_even_with_an_external_path(self):
         boot, source_key = pair_bootloader(TEMPLATE)
         self.boot_path.write_bytes(boot)
-        module = ModuleType("_nx_release_seal")
-        module.SEALING_KEY = bytes(range(32))
+        module = ModuleType("writer_resources")
+        module.read_resource = lambda name: bytes(range(32)) if name == 'fleet' else None
         with (patch.object(sys, "frozen", True, create=True),
               patch.dict(sys.modules, {module.__name__: module}),
               patch.dict(os.environ, NX_PUBLISHER_BOOTLOADER=str(self.boot_path))):
-            self.assertEqual(load_sealing_key(), module.SEALING_KEY)
+            self.assertEqual(load_sealing_key(), bytes(range(32)))
             self.assertNotEqual(load_sealing_key(), source_key)
-            module.SEALING_KEY = bytes(32)
+            module.read_resource = lambda name: bytes(32)
             with self.assertRaises(ValueError):
                 load_sealing_key()
 

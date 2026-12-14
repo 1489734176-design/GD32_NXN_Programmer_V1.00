@@ -3,11 +3,11 @@ from pathlib import Path, PurePosixPath
 import re
 from zipfile import ZIP_DEFLATED, ZipFile
 
-NAMES = {'full': 'NX-Writer', 'customer': 'NX-Image-Client', 'commercial': 'NX-Writer'}
+NAMES = {'full': 'NX-Writer', 'customer': 'NX-Image-Client', 'commercial': 'NX-Writer', 'nodisk': 'NX-Writer-NoDisk'}
 BOOTLOADER_NAME = 'NX-Bootloader.bin'
 SEAL_MODULE = '_nx_release_seal'
 LICENSE_PUBLIC_MODULE = '_nx_license_public'
-COMMON_EXCLUDES = ('issue_license',)
+COMMON_EXCLUDES = ('issue_license', SEAL_MODULE)
 CUSTOMER_EXCLUDES = ('daplink_manager', 'full_writer', 'remote_image_server',
                      'remote_image_client', 'remote_image_dialog', 'firmware_upload_dialog',
                      'publisher_disk', 'publisher_wipe', 'publisher_seal', 'publisher_secret', SEAL_MODULE)
@@ -15,9 +15,33 @@ LICENSE_MODULES = ('license_activation', 'license_core', 'fleet_binding', LICENS
 COMMERCIAL_EXCLUDES = tuple(m for m in CUSTOMER_EXCLUDES if m not in {
     'daplink_manager', 'publisher_seal', 'publisher_secret', 'publisher_disk'
 }) + ('customer_writer', 'customer_entry', 'full_entry')
-REQUIRED = {'full': {'full_writer', 'remote_image_server', 'remote_image_client', 'daplink_manager',
-                     'publisher_seal', 'publisher_secret', 'firmware_upload_dialog',
-                     'firmware_package', 'publisher_disk', 'publisher_wipe'},
+NATIVE = {'writer_resources', 'publisher_secret', 'probe_device', 'publisher_seal',
+          'remote_image_device', 'sealed_image', 'opt_config', 'local_program', 'image_tool', 'remote_image'}
+
+
+WRITERS = ('full', 'nodisk')
+
+
+def entry_module(role):
+    return 'full_entry' if role in WRITERS else role + '_entry'
+
+
+def native_modules(role):
+    if role == 'customer':
+        return set()
+    modules = NATIVE | {'_nx_asset_key'}
+    if role in WRITERS:
+        modules.update(('publisher_wipe', 'remote_image_client'))
+    if role == 'full':
+        modules.add('publisher_disk')
+    return modules
+
+
+WRITER_REQUIRED = {'full_writer', 'remote_image_server', 'remote_image_client', 'remote_image_dialog',
+                   'daplink_manager', 'publisher_seal', 'publisher_secret', 'firmware_upload_dialog',
+                   'firmware_package', 'publisher_wipe'}
+REQUIRED = {'full': WRITER_REQUIRED | {'publisher_disk'},
+            'nodisk': WRITER_REQUIRED,
             'customer': {'customer_writer', 'image_reader', 'probe_device', 'sealed_image',
                          'firmware_upgrade', 'firmware_package'},
             'commercial': {'daplink_manager', 'local_program', 'remote_image_device', 'probe_device',
@@ -25,9 +49,12 @@ REQUIRED = {'full': {'full_writer', 'remote_image_server', 'remote_image_client'
 
 
 def excluded_modules(role):
-    per_role = {'full': (*LICENSE_MODULES, 'commercial_entry'),
-                'customer': (*CUSTOMER_EXCLUDES, *LICENSE_MODULES, 'commercial_entry', 'full_entry'),
-                'commercial': COMMERCIAL_EXCLUDES}
+    writer = (*LICENSE_MODULES, 'commercial_entry', 'customer_entry', 'customer_writer')
+    per_role = {'full': writer,
+                'nodisk': (*writer, 'publisher_disk'),
+                'customer': (*CUSTOMER_EXCLUDES, *LICENSE_MODULES, 'commercial_entry', 'full_entry',
+                             'writer_resources', '_nx_asset_key'),
+                'commercial': (*COMMERCIAL_EXCLUDES, 'publisher_disk')}
     return COMMON_EXCLUDES + per_role[role]
 
 
@@ -60,12 +87,12 @@ def check_factory_bootloader(code):
 def project_assets(root, role):
     root = Path(root).resolve()
     names = ['nxn_brand.png']
-    if role in ('full', 'commercial'):
+    if role in WRITERS or role == 'commercial':
         algos = sorted((root / 'algorithms').glob('*.bin'))
         if not algos:
             raise ValueError('Missing algorithms/*.bin')
         names.extend(['chip_config.json', *(p.relative_to(root).as_posix() for p in algos)])
-    if role == 'full':
+    if role in WRITERS:
         names.append('boot_logo.bin')
     for name in names:
         path = root / name
@@ -78,8 +105,8 @@ def check_names(names, role):
     excluded = excluded_modules(role)
     for name in names:
         path = PurePosixPath(name.replace('\\', '/').lower())
-        if (role != 'full' and path.name == 'boot_logo.bin' or
-                role == 'customer' and (path.name == 'chip_config.json' or 'algorithms' in path.parts)):
+        if (path.name in ('boot_logo.bin', 'chip_config.json') or 'algorithms' in path.parts
+                or role == 'customer' and path.name == 'nx.assets'):
             raise ValueError(f'Unapproved project asset for {role}: {name}')
         if ('.remote_image_service' in path.parts or path.name.startswith('.env')
                 or re.fullmatch(r'nx-bootloader(?:-[\w-]+)?\.bin', path.name)
@@ -88,10 +115,6 @@ def check_names(names, role):
             raise ValueError(f'Private data in bundle: {name}')
         if any(component in excluded for part in path.parts for component in part.split('.')):
             raise ValueError(f'Forbidden {role} module: {name}')
-
-
-def sealing_module_source(key):
-    return f'SEALING_KEY = {key!r}\n'
 
 
 def license_module_source(modulus):
