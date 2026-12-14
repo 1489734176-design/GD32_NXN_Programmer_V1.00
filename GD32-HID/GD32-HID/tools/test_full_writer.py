@@ -74,7 +74,7 @@ class FullWriterTests(unittest.TestCase):
         self.assertFalse(self.panel.stop_button.isEnabled())
         self.assertFalse(self.panel.copy_button.isEnabled())
         self.panel.close()
-        self.window.cmb_image.setCurrentIndex(self.window.cmb_image.findData(0))
+        self.window.edit_image.setValue(0)
         self.assertTrue(self.window.btn_remote_image.isEnabled())
 
     def test_main_starts_service_only_with_explicit_switch(self):
@@ -143,7 +143,7 @@ class FullWriterTests(unittest.TestCase):
             self.until(lambda: dialog.worker is None)
             logs.append(dialog.log.toPlainText())
 
-        self.window.cmb_image.setCurrentIndex(self.window.cmb_image.findData(image.slot))
+        self.window.edit_image.setValue(image.slot)
         with patch.object(remote_dialog, 'DEFAULT_URL', url), \
              patch.object(remote_dialog, 'DEFAULT_KEY_PATH', self.key), \
              patch.object(remote_dialog.RemoteImageDialog, 'exec_', query):

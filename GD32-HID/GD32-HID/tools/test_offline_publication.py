@@ -98,7 +98,7 @@ class OfflinePublicationTest(unittest.TestCase):
         image_path.unlink()
         self.assertFalse(window.btn_inject_program.isEnabled())
         window.cmb_chip.setCurrentIndex(window.cmb_chip.findText("NX32F001T"))
-        window.cmb_image.setCurrentIndex(window.cmb_image.findData(70))
+        window.edit_image.setValue(70)
         window.edit_image_desc.setText("LOT-70")
         window.chk_channel_b.setChecked(True)
         window.chk_quota.setChecked(True)
@@ -146,7 +146,7 @@ class OfflinePublicationTest(unittest.TestCase):
         probe = MemoryProbe()
         probe.identity = ('serial', 'TEST-DEVICE')
         probe.add_image(70, chip="MM32SPIN0230", desc="ON-DEVICE", data=b"saved slot")
-        self.window.cmb_image.setCurrentIndex(self.window.cmb_image.findData(70))
+        self.window.edit_image.setValue(70)
         self.window.chk_quota.setChecked(True)
         self.window.spin_quota.setValue(612)
         with patch.object(self.window, "device", probe), \

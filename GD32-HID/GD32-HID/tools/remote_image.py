@@ -15,7 +15,7 @@ _MAGIC = b'RIM1'
 _MAX_MANIFEST = 4096
 _ASSETS = ('program', 'algorithm', 'opt')
 
-NOTE_MAX_BYTES = 1024
+NOTE_MAX_BYTES = 1170  # NXNF v2，兼容原 594 字节短说明
 _NOTE_MAGIC = b'NXNF'
 
 

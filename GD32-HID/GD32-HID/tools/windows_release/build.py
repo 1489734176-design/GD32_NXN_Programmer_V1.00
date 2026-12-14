@@ -61,11 +61,11 @@ def _tampered_license(raw):
     return b'.'.join((prefix, other + payload[1:], signature)) + b'\n'
 
 
-def verify(role, exe, work, evidence, env, sealing_key, modulus, smoke_license, smoke_key):
+def verify(role, exe, work, evidence, env, sealing_key, modulus, smoke_license, smoke_key, *, no_disk=False):
     from inspect_archive import inspect_exe
 
     archive = inspect_exe(exe, TOOLS, role, evidence / f'{role}-inventory.json', sealing_key,
-                          modulus=modulus, smoke_license=smoke_license, smoke_key=smoke_key)
+                          modulus=modulus, smoke_license=smoke_license, smoke_key=smoke_key, no_disk=no_disk)
     save(evidence / f'{role}-archive.json', archive)
     cwd = work / (role + '-空目录')
     cwd.mkdir()
@@ -114,7 +114,8 @@ def verify(role, exe, work, evidence, env, sealing_key, modulus, smoke_license, 
         store_fleet(key_store, smoke_key)
     actual = startup()
     if not (actual['assets'] == archive['assets']
-            and (role != 'full' or actual.get('release_seal_loaded') is True)
+            and (role != 'full' or (actual.get('release_seal_loaded') is True
+                                    and actual.get('usb_disk') == (not no_disk)))
             and (role != 'commercial' or actual.get('isolated_fleet') == fleet_code(smoke_key))):
         raise RuntimeError(f'{role}: invalid frozen startup receipt')
     return archive['exe_sha256']
@@ -124,6 +125,8 @@ def parse_args(argv=None):
     opts = argparse.ArgumentParser(description=__doc__)
     opts.add_argument('--role', choices=['both', *NAMES], default='both',
                       help='both = private full writer and unlicensed pull-only image client')
+    opts.add_argument('--no-usb-disk', action='store_true',
+                      help='Build the full writer without the maintenance disk module or button')
     mode = opts.add_mutually_exclusive_group()
     mode.add_argument('--verify-only', action='store_true')
     mode.add_argument('--stage-only', action='store_true')
@@ -135,6 +138,8 @@ def parse_args(argv=None):
     opts.add_argument('--smoke-fleet-key', type=Path, help='Synthetic 32-byte smoke fixture, never bundled')
     args = opts.parse_args(argv)
     roles = ['full', 'customer'] if args.role == 'both' else [args.role]
+    if args.no_usb_disk and args.role != 'full':
+        opts.error('--no-usb-disk requires --role full')
     if 'full' in roles:
         if args.verify_only and args.reuse_bootloader is None:
             opts.error('Verification of the full writer requires --reuse-bootloader')
@@ -189,7 +194,7 @@ def main(argv=None):
         pending = {}
         for role in roles:
             try:
-                name = NAMES[role] + '.exe'
+                name = NAMES[role] + ('-NoDisk.exe' if args.no_usb_disk else '.exe')
                 release_dir = RELEASE[role]
                 if release_dir.resolve() != release_dir:
                     raise ValueError(f'{role}: release directory must not be redirected')
@@ -212,6 +217,8 @@ def main(argv=None):
                             freeze_dir = private / 'freeze'
                             build_env = dict(env, PYINSTALLER_CONFIG_DIR=str(private / 'cache'))
                             spec_args.extend(['--seal-module-dir', private])
+                            if args.no_usb_disk:
+                                spec_args.append('--no-usb-disk')
                         elif role == 'commercial':
                             public = work / 'license-public'
                             public.mkdir()
@@ -221,7 +228,8 @@ def main(argv=None):
                         run([sys.executable, '-B', '-m', 'PyInstaller', '--noconfirm', '--distpath', exe.parent,
                              '--workpath', freeze_dir, HERE / 'writer.spec', '--', *spec_args],
                             work, build_env, evidence / f'{role}-build.log', 600)
-                checksum = verify(role, exe, work, evidence, env, sealing_key, modulus, smoke_license, smoke_key)
+                checksum = verify(role, exe, work, evidence, env, sealing_key, modulus, smoke_license, smoke_key,
+                                  no_disk=args.no_usb_disk)
                 pending[role] = exe
                 log['roles'][role] = {'verified_sha256': checksum, 'exe': str(exe)}
             except Exception:

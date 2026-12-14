@@ -22,7 +22,7 @@ def digest(data):
 
 
 def inspect_exe(exe, tools, role, inventory, sealing_key=None, *, modulus=None, smoke_license=None,
-                smoke_key=None):
+                smoke_key=None, no_disk=False):
     with pefile.PE(str(exe), fast_load=True) as pe:
         if pe.OPTIONAL_HEADER.Subsystem != 2:
             raise ValueError('Expected a windowed Windows GUI subsystem executable')
@@ -112,6 +112,10 @@ def inspect_exe(exe, tools, role, inventory, sealing_key=None, *, modulus=None, 
     if found != {**assets, DLL: digest(dll_source.read_bytes())}:
         raise ValueError('Archived project assets or native USB DLL differ from source')
     required = REQUIRED[role] | {'usb.backend.libusb1', 'libusb_package'}
+    if no_disk:
+        if role != 'full' or 'publisher_disk' in modules:
+            raise ValueError('Invalid disk-free full writer archive')
+        required = required - {'publisher_disk'}
     if not required <= modules:
         raise ValueError(f'Missing required Python modules: {sorted(required - modules)}')
     if role == 'full' and not seal_matches:

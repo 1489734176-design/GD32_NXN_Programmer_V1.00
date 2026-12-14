@@ -1,0 +1,25 @@
+{
+  "started_utc": "2026-12-14T03:45:56.882064+00:00",
+  "python": "3.12.14 (main, Sep  1 2026, 14:17:39) [MSC v.1944 64 bit (AMD64)]",
+  "mode": "stage-only",
+  "roles": {
+    "full": {
+      "verified_sha256": "7f799bb25cbbf01ab5a664cb444e03fe968f1a50002b9d6f3446d31a7ce5fbaa",
+      "exe": "D:\\mym\\NXN\\6.烧录器\\DAPlink\\.planning\\nx-freeze\\20261214-114556-7eobmbbt\\dist\\full\\NX-Writer-NoDisk.exe"
+    }
+  },
+  "ok": true,
+  "packages": {
+    "PyInstaller": "6.22.3",
+    "pyinstaller-hooks-contrib": "2026.11",
+    "PyQt5": "5.15.11",
+    "PyQt5-Qt5": "5.15.2",
+    "PyQt5-sip": "12.20.1",
+    "PyUSB": "1.3.1",
+    "libusb-package": "1.0.30.1",
+    "intelhex": "2.3.0",
+    "Pillow": "13.0.0"
+  },
+  "paired_bootloader": "D:\\mym\\NXN\\6.烧录器\\DAPlink\\.planning\\nx-freeze\\20261214-114556-7eobmbbt\\dist\\full\\NX-Bootloader.bin",
+  "finished_utc": "2026-12-14T03:47:18.717779+00:00"
+}

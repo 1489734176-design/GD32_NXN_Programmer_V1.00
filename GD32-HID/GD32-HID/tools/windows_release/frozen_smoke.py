@@ -100,8 +100,17 @@ def launch(start, expected_class):
                             raise RuntimeError('Manual connection actions still visible')
                         record['selectable_chips'] = choices
                         if expected_class == 'FullWriter':
-                            if window.btn_disk not in window.toolbar.actions() or window.btn_disk.text() != 'U盘':
-                                raise RuntimeError('Missing publisher disk action')
+                            record['usb_disk'] = window.btn_disk is not None
+                            disk_actions = [a for a in window.toolbar.actions() if a.text() == 'U盘']
+                            if disk_actions != ([window.btn_disk] if record['usb_disk'] else []):
+                                raise RuntimeError('Wrong maintenance disk toolbar configuration')
+                            boxes = (window.cmb_chip, window.spin_quota, window.edit_image, window.edit_image_desc)
+                            if len({(w.x(), w.width(), w.height()) for w in boxes}) != 1:
+                                raise RuntimeError('Burn settings inputs are not aligned')
+                            window.edit_image.selectAll()
+                            window.edit_image.insert('101')
+                            if window.edit_image.text() != '99' or window._selected_slot() != 99:
+                                raise RuntimeError('Slot limit mismatch')
                             if (window.wipe_action not in window.menuBar().actions() or
                                     window.wipe_action.text() != '清空烧录器存储' or
                                     window.wipe_action in window.toolbar.actions()):

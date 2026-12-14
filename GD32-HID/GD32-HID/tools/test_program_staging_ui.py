@@ -97,7 +97,7 @@ class ProgramStagingTests(unittest.TestCase):
 
     def test_default_slot_zero_seals_cached_bytes_and_settings_in_memory(self):
         window = self.use_automatic_connection()
-        self.assertEqual(window.cmb_image.currentText(), '000')
+        self.assertEqual(window.edit_image.text(), '0')
         self.assertEqual(window.btn_inject_program.text(), '下载到 000 号镜像')
         self.load(self.file)
         window.cmb_chip.setCurrentText("NX32F001T")
@@ -168,7 +168,7 @@ class ProgramStagingTests(unittest.TestCase):
         for slot, source_name in ((0, 'Board.BIN'), (85, 'Board.BIN'),
                                   (99, 'board.rev2-' + 'x' * 30 + '.bin')):
             with self.subTest(slot=slot):
-                window.cmb_image.setCurrentIndex(window.cmb_image.findData(slot))
+                window.edit_image.setValue(slot)
                 self.assertEqual(window.btn_inject_program.text(), f'下载到 {slot:03d} 号镜像')
                 source = self.directory / source_name
                 source.write_bytes(b"data")
@@ -285,7 +285,7 @@ class ProgramStagingTests(unittest.TestCase):
         self.until(window._can_use_usb)
         self.load(self.file)
         window.cmb_chip.setCurrentText("NX32F001T")
-        window.cmb_image.setCurrentText("099")
+        window.edit_image.setValue(99)
         self.usb.hold_command = wire.CMD_GET_STATUS
         window._poll_connection()
         self.until(self.usb.held.is_set)

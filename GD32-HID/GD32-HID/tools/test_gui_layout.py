@@ -49,8 +49,10 @@ def check_main_layout(window):
     assert bounds(window.toolbar, window).bottom() < bounds(window.pages, window).top()
     assert window.lbl_status_text.font().pointSize() > window.font().pointSize() >= 12
 
-    widgets = (window.cmb_chip, window.chk_channel_b, window.chk_quota, window.cmb_image,
+    widgets = (window.cmb_chip, window.chk_channel_b, window.spin_quota, window.edit_image,
                window.edit_image_desc, window.data_summary)
+    boxes = (window.cmb_chip, window.spin_quota, window.edit_image, window.edit_image_desc)
+    assert len({(w.x(), w.width(), w.height()) for w in boxes}) == 1
     rows = [bounds(widget, window) for widget in widgets]
     assert all(below.top() - above.bottom() >= 10 for above, below in zip(rows, rows[1:])), rows
     summary = window.data_summary.layout()
@@ -190,13 +192,13 @@ def check_brand_and_quota(window):
     assert [window.cmb_chip.itemText(i) for i in range(1, window.cmb_chip.count())] == ['NX32F001T', 'NX32F002TS', 'NX32F003TS']
     assert [window.cmb_chip.itemData(i, Qt.ToolTipRole) for i in (2, 3)] == ['28 引脚', '24 引脚']
     assert all('算法' not in w.text() for w in window.main_page.findChildren(QLabel))
-    assert window.cmb_image.count() == 100 and window.cmb_image.currentData() == 0
+    assert window.edit_image.validator().maximum == 99 and window.edit_image.value() == 0
     assert window.edit_image_desc.isEnabled()
     for slot in (0, 85, 99):
-        window.cmb_image.setCurrentIndex(window.cmb_image.findData(slot))
-        assert window.cmb_image.currentText() == f'{slot:03d}'
+        window.edit_image.setValue(slot)
+        assert window.edit_image.text() == str(slot)
         assert window.btn_inject_program.text() == f'下载到 {slot:03d} 号镜像'
-    window.cmb_image.setCurrentIndex(0)
+    window.edit_image.setValue(0)
     assert not window.device.is_connected() and window.chk_quota.isEnabled()
     assert not window.chk_quota.isChecked() and not window.spin_quota.isEnabled()
     QTest.mouseClick(window.chk_quota, Qt.LeftButton)
@@ -206,6 +208,21 @@ def check_brand_and_quota(window):
     QTest.keyClicks(spin, '123')
     QTest.keyClick(spin, Qt.Key_Return)
     assert spin.value() == 123
+    for control, typed, maximum in ((spin, '100001', 100000), (window.edit_image, '101', 99)):
+        control.selectAll()
+        QTest.keyClicks(control, typed)
+        assert control.value() == maximum and control.text() == str(maximum)
+        control.selectAll()
+        QApplication.clipboard().setText('9999999999999999999999')
+        control.paste()
+        assert control.value() == maximum and control.text() == str(maximum)
+    assert window.btn_inject_program.text() == '下载到 099 号镜像'
+    window.edit_image.setValue(0)
+    note = window.edit_image_desc
+    note.insert('汉' * 32)
+    note.insert('多')
+    assert note.text() == '汉' * 32
+    note.clear()
     QTest.mouseClick(window.chk_quota, Qt.LeftButton)
     assert not spin.isEnabled()
 

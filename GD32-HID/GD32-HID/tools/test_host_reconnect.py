@@ -396,7 +396,7 @@ class HostReconnectTests(unittest.TestCase):
         window = self.window()
         self.until(window._can_use_usb)
         window.cmb_chip.setCurrentText('NX32F002TS')
-        for note, size in (('汉' * 17, 1), ('', table.IMAGE_FW_MAX + 1)):
+        for note, size in (('汉' * 33, 1), ('', table.IMAGE_FW_MAX + 1)):
             with self.subTest(note=note, size=size):
                 window.loaded_program = LoadedProgram('demo.bin', bytes(size))
                 window.edit_image_desc.setText(note)
@@ -432,7 +432,7 @@ class HostReconnectTests(unittest.TestCase):
         window = self.window()
         self.until(window._can_use_usb)
         window.cmb_chip.setCurrentText('NX32F002TS')
-        window.cmb_image.setCurrentText('006')
+        window.edit_image.setValue(6)
         note = ' Board/rev.B (003) #19 '
         window.edit_image_desc.setText(note)
         window.chk_channel_b.setChecked(True)
@@ -476,9 +476,9 @@ class HostReconnectTests(unittest.TestCase):
         with patch.object(QFileDialog, 'getOpenFileName', return_value=(str(source), '')), \
                 patch.object(host.QMessageBox, 'information'), patch.object(host.QMessageBox, 'warning') as warning:
             window.btn_load_program.trigger()
-            for slot, note in ((0, ''), (6, '自定义备注')):
+            for slot, note in ((0, ''), (6, '自定义备注'), (99, '烧录说明' * 8)):
                 with self.subTest(slot=slot):
-                    window.cmb_image.setCurrentText(f'{slot:03d}')
+                    window.edit_image.setValue(slot)
                     window.edit_image_desc.setText(note)
                     self.assertEqual(window.btn_inject_program.text(), f'下载到 {slot:03d} 号镜像')
                     window.btn_inject_program.click()
@@ -675,7 +675,7 @@ class HostReconnectTests(unittest.TestCase):
             self.until(window.btn_inject_program.isEnabled)
             window.chk_quota.setChecked(True)
             window.spin_quota.setValue(63)
-            window.cmb_image.setCurrentIndex(window.cmb_image.findData(0))
+            window.edit_image.setValue(0)
             window.edit_image_desc.setText('REV-A')
             self.usb.powered = False
             self.until(lambda: window._connection_job is None and not window._can_use_usb())
@@ -686,7 +686,7 @@ class HostReconnectTests(unittest.TestCase):
             self.until(window.btn_inject_program.isEnabled)
             self.assertTrue(window.chk_quota.isChecked())
             self.assertEqual(window.spin_quota.value(), 63)
-            self.assertEqual(window.cmb_image.currentData(), 0)
+            self.assertEqual(window.edit_image.value(), 0)
             self.assertEqual(window.edit_image_desc.text(), 'REV-A')
             self.assertFalse(self.usb.requests(table.CMD_IMAGE_INFO))
             self.assertFalse(self.usb.requests(table.CMD_IMAGE_GET_RECORD))

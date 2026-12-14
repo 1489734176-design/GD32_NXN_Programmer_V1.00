@@ -71,12 +71,27 @@ class NoteBankTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             note_font.build_note("😀")
         with self.assertRaises(ValueError):
-            note_font.build_note("一二三四五六七八九十一二三四五六七")  # 17 个汉字
+            note_font.build_note("汉" * 33)
+        with self.assertRaises(ValueError):
+            note_font.build_note("汉" * 32 + "1")
+
+    def test_long_note_layout_and_capacity(self):
+        import remote_image
+        text = "".join(chr(i) for i in range(0x4e00, 0x4e20))
+        bank, length, glyphs, width = note_font.build_note(text)
+        self.assertEqual((len(bank), length, glyphs, width), (1170, 64, 32, 512))
+        self.assertEqual(len(bank), remote_image.NOTE_MAX_BYTES)
+        self.assertEqual(struct.unpack_from("<4sHHB", bank), (b"NXNF", 2, 64, 32))
+        self.assertEqual(bank[12:78], text.encode("gbk") + b"\0\0")
+        self.assertEqual(struct.unpack_from("<I", bank, 1166)[0], zlib.crc32(bank[:-4]))
+        self.assertEqual(len(note_font.build_note("汉" * 16 + "A")[0]), 594)
+        self.assertEqual(len(note_font.build_note("汉" * 17)[0]), 1170)
+        self.assertEqual(note_font.build_note("A" * 64)[1:3], (64, 0))
 
     def test_summary_round_trip(self):
         import local_program
         import remote_image
-        bank, _, _, _ = note_font.build_note("正在烧录 0230 测试")
+        bank, _, _, _ = note_font.build_note("正在烧录" * 8)
         image = local_program.LoadedProgram("t.bin", b"\x00" * 64).as_remote_image(
             3, "MM32SPIN0230", note_font.ascii_fallback("正在烧录 0230 测试"),
             True, True, 9, None, note=bank)

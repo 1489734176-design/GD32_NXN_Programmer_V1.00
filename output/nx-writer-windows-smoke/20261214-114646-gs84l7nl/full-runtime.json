@@ -1,0 +1,37 @@
+{
+  "ok": true,
+  "expected_window": "FullWriter",
+  "cwd": "D:\\mym\\NXN\\6.烧录器\\DAPlink\\.planning\\nx-freeze\\20261214-114646-gs84l7nl\\full-空目录",
+  "extraction_directory": "D:\\mym\\NXN\\6.烧录器\\DAPlink\\.planning\\nx-freeze\\20261214-114646-gs84l7nl\\tmp\\_MEI00003ed82",
+  "dll": "libusb_package/libusb-1.0.dll",
+  "backend": "usb.backend.libusb1",
+  "qt": "5.15.2",
+  "per_monitor_scaling": true,
+  "selectable_chips": [
+    "NX32F001T",
+    "NX32F002TS",
+    "NX32F003TS"
+  ],
+  "usb_disk": true,
+  "release_seal_loaded": true,
+  "chips": [
+    "MM32G0001A",
+    "MM32SPIN0230"
+  ],
+  "platform": "offscreen",
+  "window": "FullWriter",
+  "title": "NX Writer",
+  "brand_size": [
+    864,
+    224
+  ],
+  "assets": {
+    "nxn_brand.png": "9e90c05448e98674934183ab88f007bd648200fa7675aea1247cfd3df6cb2a14",
+    "boot_logo.bin": "4ea24e86ffd7580feea8176875a386935390c2436a0832a57ecb61e3de6cd1cb",
+    "chip_config.json": "54a2270d5efa45c26a7da78f9352baef1b9e1fc999329eda3d1ec469a4daecab",
+    "algorithms/MM32G001-OPT_ext.bin": "e57044eef0df86f37b894929260e94e0b990f1f0ff8e9664b11da109a3201012",
+    "algorithms/MM32SPIN0230-OPT_ext.bin": "b64983398d8b2be78aef7254c7d9989b6eb810d399b266b3505d4414dd586160"
+  },
+  "usb_discovery": "disabled",
+  "network": "disabled"
+}

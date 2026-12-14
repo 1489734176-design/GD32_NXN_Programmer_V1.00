@@ -19,9 +19,10 @@ from pathlib import Path
 
 NOTE_MAGIC = b"NXNF"
 BANK_VERSION = 1
-NOTE_TEXT_MAX = 34          # bytes, NUL included
-NOTE_GLYPH_MAX = 16
-NOTE_SIZE = 12 + NOTE_TEXT_MAX + NOTE_GLYPH_MAX * 2 + NOTE_GLYPH_MAX * 32 + 4
+NOTE_MAX_GBK = 64          # 32 个汉字，LCD 每行 15 字，共两行
+NOTE_TEXT_MAX = NOTE_MAX_GBK + 2  # NUL 和对齐字节
+NOTE_GLYPH_MAX = 32
+NOTE_SIZE = 12 + NOTE_TEXT_MAX + NOTE_GLYPH_MAX * 34 + 4
 # Name banks add the program SUM32; text fits the main screen's 19 + 28 cells.
 NAME_MAGIC = b"NXFN"
 NAME_TEXT_MAX = 48         # GBK bytes, NUL included
@@ -81,11 +82,13 @@ def build_note(text, font_path=DEFAULT_FONT):
     raw, glyphs, width = encode_text(text)
     if not raw:
         raise ValueError("备注不能为空")
-    if len(raw) >= NOTE_TEXT_MAX:
-        raise ValueError(f"备注最多 {NOTE_TEXT_MAX - 1} 字节（16 个汉字）")
-    if len(glyphs) > NOTE_GLYPH_MAX:
-        raise ValueError(f"最多 {NOTE_GLYPH_MAX} 个不同的汉字")
-    bank = _pack_bank(NOTE_MAGIC, raw, glyphs, NOTE_TEXT_MAX, NOTE_GLYPH_MAX, font_path)
+    if len(raw) > NOTE_MAX_GBK:
+        raise ValueError(f"烧录说明最多 {NOTE_MAX_GBK} 字节（32 个汉字或等宽字符）")
+    # 短说明保留原格式，可由旧固件直接读取。长说明使用 NXNF v2。
+    if len(raw) <= 33:
+        bank = _pack_bank(NOTE_MAGIC, raw, glyphs, 34, 16, font_path)
+    else:
+        bank = _pack_bank(NOTE_MAGIC, raw, glyphs, NOTE_TEXT_MAX, NOTE_GLYPH_MAX, font_path, version=2)
     return bank, len(raw), len(glyphs), width
 
 
@@ -100,9 +103,9 @@ def build_filename(name, checksum, font_path=DEFAULT_FONT):
                       extra_header=struct.pack("<I", checksum))
 
 
-def _pack_bank(magic, raw, glyphs, text_max, glyph_max, font_path, extra_header=b""):
+def _pack_bank(magic, raw, glyphs, text_max, glyph_max, font_path, extra_header=b"", *, version=BANK_VERSION):
     glyphs = sorted(glyphs)
-    header = struct.pack("<4sHHB3x", magic, BANK_VERSION, len(raw), len(glyphs)) + extra_header
+    header = struct.pack("<4sHHB3x", magic, version, len(raw), len(glyphs)) + extra_header
     codes = b"".join(struct.pack("<H", code) for code, _ in glyphs)
     bitmap = b""
     if glyphs:
@@ -139,7 +142,7 @@ def push_note(device, slot, bank):
 
 def main():
     parser = argparse.ArgumentParser(description="生成烧录说明的 16x16 中文字模包")
-    parser.add_argument("text", help="备注文字（UTF-8，最多 16 个不同汉字）")
+    parser.add_argument("text", help="备注文字（UTF-8，最多 32 个汉字或等宽字符）")
     parser.add_argument("-o", "--output", help="输出文件，默认 note.bin")
     parser.add_argument("--font", default=DEFAULT_FONT, help="16px 字体文件")
     parser.add_argument("--push", type=int, metavar="SLOT",
@@ -153,7 +156,7 @@ def main():
     out = Path(args.output or "note.bin")
     out.write_bytes(bank)
     print(f"备注：{text_len} 字节，{count} 个不同汉字，显示宽度 {width}px"
-          f"{'（超过 240px，屏幕会截断）' if width > LCD_LINE_WIDTH else ''}")
+          f"{'（仅显示前两行，其余保留）' if width > 2 * LCD_LINE_WIDTH else ''}")
     print(f"已生成 {out}（{len(bank)} 字节）")
     if args.push is not None:
         from probe_device import DAPLinkDevice

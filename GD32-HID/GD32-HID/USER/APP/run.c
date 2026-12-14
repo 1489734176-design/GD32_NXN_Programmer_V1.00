@@ -3,6 +3,7 @@
 #include "main.h"
 #include "stdio.h"
 #include "string.h"
+#include <stddef.h>
 #include "ff.h"
 #include "DAP_config.h"
 #include "usbd_custombulk.h"
@@ -389,24 +390,31 @@ static void show_counts(void)
     show_quota(228);
 }
 
-#define NOTE_TEXT_MAX 34U
-#define NOTE_GLYPH_MAX 16U
+/* NXNF 短说明沿用 v1。v2 保存 64 字节 GBK 文本（32 个汉字），
+ * 屏幕仍是每行 15 个汉字、两行，末尾预留内容不参与换行。 */
+typedef struct __attribute__((packed))
+{
+    uint8_t magic[4];
+    uint16_t version;
+    uint16_t text_len;
+    uint8_t glyph_count;
+    uint8_t reserved[3];
+    char text[66];  /* 64 字节正文、结束符和对齐字节 */
+    uint16_t codes[32];
+    uint8_t glyphs[32][32];
+    uint32_t crc;
+} note_bank_t;
 
 typedef struct __attribute__((packed))
 {
-    uint8_t magic[4];      /* "NXNF" */
-    uint16_t version;      /* 1 */
-    uint16_t text_len;     /* GBK bytes, NUL excluded */
-    uint8_t glyph_count;   /* <= NOTE_GLYPH_MAX */
-    uint8_t reserved[3];
-    char text[NOTE_TEXT_MAX];
-    uint16_t codes[NOTE_GLYPH_MAX];
-    uint8_t glyphs[NOTE_GLYPH_MAX][32];
-    uint32_t crc;          /* CRC32 over the preceding bytes */
-} note_bank_t;
+    uint8_t header[12];
+    char text[34];
+    uint16_t codes[16];
+    uint8_t glyphs[16][32];
+    uint32_t crc;
+} note_v1_t;
 
-typedef char note_bank_size_check[(sizeof(note_bank_t) == 594U) ? 1 : -1];
-
+typedef char note_size_check[(sizeof(note_bank_t) == 1170U && sizeof(note_v1_t) == 594U) ? 1 : -1];
 static note_bank_t g_note __attribute__((aligned(4)));
 static uint8_t g_note_valid;
 static volatile uint8_t g_display_metadata_dirty;
@@ -424,16 +432,17 @@ static uint32_t glyph_bank_crc32(const uint8_t *p, uint32_t len)
     return crc ^ 0xFFFFFFFFUL;
 }
 
-static uint8_t read_glyph_bank(const char *path, void *bank, UINT size)
+/* 按实际文件长度读取，调用方检查对应版本的精确长度和 CRC。 */
+static UINT read_glyph_bank(const char *path, void *bank, UINT capacity)
 {
     FIL file;
     UINT br = 0;
-    uint8_t ok;
+    FSIZE_t size;
     if(f_open(&file, path, FA_READ) != FR_OK) return 0;
-    ok = (f_size(&file) == (FSIZE_t)size &&
-          f_read(&file, bank, size, &br) == FR_OK && br == size);
+    size = f_size(&file);
+    if(size > capacity || f_read(&file, bank, (UINT)size, &br) != FR_OK || br != size) br = 0;
     if(f_close(&file) != FR_OK) return 0;
-    return ok;
+    return br;
 }
 
 static void use_note_glyphs(void)
@@ -445,7 +454,30 @@ static void use_note_glyphs(void)
         UI_SetDynamicGlyphs(NULL, NULL, 0U);
 }
 
-/* Load the slot's note; a missing or invalid file falls back to the ASCII desc. */
+/* 新旧说明共用缓冲区。旧版通过校验后从后向前移动字模和编码，避免覆盖。 */
+static uint8_t note_decode(UINT size)
+{
+    uint8_t *bytes = (uint8_t *)&g_note;
+    if(size != sizeof(note_v1_t) && size != sizeof(g_note)) return 0;
+    if(memcmp(g_note.magic, "NXNF", 4U)) return 0;
+    if(size == sizeof(note_v1_t))
+    {
+        uint32_t crc;
+        if(g_note.version != 1U || g_note.text_len >= sizeof(((note_v1_t *)0)->text) ||
+           g_note.glyph_count > 16U) return 0;
+        memcpy(&crc, bytes + size - 4U, 4U);
+        if(glyph_bank_crc32(bytes, size - 4U) != crc) return 0;
+        memmove(bytes + offsetof(note_bank_t, glyphs), bytes + offsetof(note_v1_t, glyphs),
+                sizeof(((note_v1_t *)0)->glyphs));
+        memmove(bytes + offsetof(note_bank_t, codes), bytes + offsetof(note_v1_t, codes),
+                sizeof(((note_v1_t *)0)->codes));
+    }
+    else if(g_note.version != 2U || g_note.text_len > 64U || g_note.glyph_count > 32U ||
+            glyph_bank_crc32(bytes, size - 4U) != g_note.crc) return 0;
+    return g_note.text[g_note.text_len] == 0;
+}
+
+/* 文件缺失或损坏时仍使用镜像记录的 ASCII 说明。 */
 static void note_load_current(void)
 {
     char path[32];
@@ -454,12 +486,7 @@ static void note_load_current(void)
     if(id < IMAGE_SLOTS)
     {
         sprintf(path, "0:/download/note/%03u.bin", (unsigned)id);
-        if(read_glyph_bank(path, &g_note, sizeof(g_note)) &&
-           !memcmp(g_note.magic, "NXNF", 4U) && g_note.version == 1U &&
-           g_note.text_len < NOTE_TEXT_MAX && g_note.glyph_count <= NOTE_GLYPH_MAX &&
-           g_note.text[g_note.text_len] == 0 &&
-           glyph_bank_crc32((const uint8_t *)&g_note, sizeof(g_note) - 4U) == g_note.crc)
-            g_note_valid = 1U;
+        g_note_valid = note_decode(read_glyph_bank(path, &g_note, sizeof(g_note)));
     }
     use_note_glyphs();
 }
@@ -475,7 +502,7 @@ static void filename_load_current(void)
     if(g_program_checksum_valid && program[0])
     {
         sprintf(path, "0:/download/name/%s", program);
-        if(read_glyph_bank(path, &g_filename, sizeof(g_filename)) &&
+        if(read_glyph_bank(path, &g_filename, sizeof(g_filename)) == sizeof(g_filename) &&
            !memcmp(g_filename.magic, "NXFN", 4U) && g_filename.version == 1U &&
            g_filename.program_sum == g_program_checksum &&
            g_filename.text_len > 0U && g_filename.text_len < NAME_TEXT_MAX &&
@@ -575,8 +602,9 @@ static void reset_feedback(void)
     g_ui_percent = 0;
     g_ui_percent_b = 0; g_ui_state_b = UI_PROGRESS_IDLE;
     strcpy(g_last_status_b, g_channel_b_enable ? "\xB5\xC8\xB4\xFD\xD0\xBE\xC6\xAC" : "\xCE\xB4\xC6\xF4\xD3\xC3");
+    /* SW4 切换模式时与通道任务统一显示“等待芯片”，避免瞬间闪字。 */
     strcpy(g_last_status, !app_data.bin_name[0] ? "\xC7\xEB\xD1\xA1\xD4\xF1\xB9\xCC\xBC\xFE" :
-                         (g_auto_en ? "\xB5\xC8\xB4\xFD\xD0\xBE\xC6\xAC" : "\xB5\xC8\xB4\xFD\xB2\xD9\xD7\xF7"));
+                         "\xB5\xC8\xB4\xFD\xD0\xBE\xC6\xAC");
 }
 
 /* 成功色只在整体烧录和次数提交都成功后显示，结果保留在主界面底部进度行。 */

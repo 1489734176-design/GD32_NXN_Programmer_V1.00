@@ -27,15 +27,23 @@ from PyQt5.QtWidgets import (
     QToolBar, QAction, QActionGroup, QPushButton, QLabel, QProgressBar, QFileDialog,
     QMessageBox, QFrame,
     QLineEdit, QComboBox, QScrollArea, QGroupBox, QRadioButton,
-    QButtonGroup, QCheckBox, QGridLayout, QListView, QLayout, QSizePolicy, QSpinBox,
+    QButtonGroup, QCheckBox, QGridLayout, QListView, QLayout, QSizePolicy,
     QStackedWidget, QStyle, QStyleOptionButton, QStyleOptionFocusRect,
 )
 from PyQt5.QtCore import Qt, QThread, QTimer, pyqtSignal, QSize, QRectF
-from PyQt5.QtGui import QIcon, QFont, QPixmap, QPainter, QColor
+from PyQt5.QtGui import QIcon, QFont, QPixmap, QPainter, QColor, QValidator
 
 from opt_config import OptConfig, CHIP_DISPLAY_NAMES, decode_opt_bin, encode_opt_bin, opt_bin_size
 from local_program import LoadedProgram
-import publisher_disk
+from note_font import NOTE_MAX_GBK
+
+# 无 U 盘版在打包时排除此模块，界面和调用入口同步关闭。
+try:
+    import publisher_disk
+except ModuleNotFoundError as exc:
+    if exc.name != 'publisher_disk':
+        raise
+    publisher_disk = None
 from image_tool import IMAGE_SLOTS, display_program_name, sum32
 from probe_device import BURN_QUOTA_MAX, DAPLinkDevice, ProgrammerNotFound
 
@@ -174,6 +182,53 @@ class ScrollSafeCombo(QComboBox):
         event.ignore()  # 留给外层滚动区；滚轮不提交配置变更。
 
 
+class LimitedNumber(QValidator):
+    """键入和粘贴都按完整数字限幅，避免超限时只拒绝最后一位。"""
+    def __init__(self, maximum, parent):
+        super().__init__(parent)
+        self.maximum = maximum
+
+    def validate(self, text, pos):
+        if text and (not text.isascii() or not text.isdigit()):
+            return self.Invalid, text, pos
+        digits = text.lstrip('0')
+        if len(digits) > len(str(self.maximum)) or int(digits or '0') > self.maximum:
+            text = str(self.maximum)
+            pos = len(text)
+        return self.Acceptable, text, pos
+
+
+class NumberEdit(QLineEdit):
+    """无箭头的数字框，清空后离开时恢复上次有效值，避免误写 000。"""
+    def __init__(self, maximum, initial=0):
+        super().__init__()
+        self.setValidator(LimitedNumber(maximum, self))
+        self.textChanged.connect(self._remember)
+        self.editingFinished.connect(lambda: self.setValue(self.value()))
+        self.setValue(initial)
+
+    def _remember(self, text):
+        if text and text.isascii() and text.isdigit():
+            digits = text.lstrip('0') or '0'
+            maximum = self.validator().maximum
+            self._value = maximum if len(digits) > len(str(maximum)) else min(int(digits), maximum)
+
+    def setValue(self, value):
+        self.setText(str(max(0, min(value, self.validator().maximum))))
+
+    def value(self):
+        return self._value
+
+
+class NoteValidator(QValidator):
+    def validate(self, text, pos):
+        try:
+            allowed = len(text.encode('gbk')) <= NOTE_MAX_GBK
+        except UnicodeEncodeError:
+            allowed = False
+        return (self.Acceptable if allowed else self.Invalid), text, pos
+
+
 class OptIncludeSwitch(QCheckBox):
     # Keep checkbox keyboard/accessibility behavior; only replace its indicator.
     _track_width = 40
@@ -284,10 +339,12 @@ class DAPLinkManager(ScreenFitMixin, QMainWindow):
         self.toolbar.setIconSize(QSize(20, 20))
         self.toolbar.setMovable(False)
 
-        self.btn_disk = QAction("U盘", self)
-        self.btn_disk.triggered.connect(self._on_disk)
-        self.toolbar.addAction(self.btn_disk)
-        self.toolbar.addSeparator()
+        self.btn_disk = None
+        if publisher_disk is not None:
+            self.btn_disk = QAction("U盘", self)
+            self.btn_disk.triggered.connect(self._on_disk)
+            self.toolbar.addAction(self.btn_disk)
+            self.toolbar.addSeparator()
 
         page_actions = QActionGroup(self)
         self.btn_main_page = QAction("主界面", page_actions)
@@ -394,13 +451,13 @@ class DAPLinkManager(ScreenFitMixin, QMainWindow):
         chip_bar.setContentsMargins(12, 10, 12, 10)
         chip_bar.setHorizontalSpacing(12)
         chip_bar.setVerticalSpacing(12)
-        chip_bar.setColumnStretch(1, 1)
+        # 四个输入框共用一列，右侧保留次数开关和覆盖提醒。
+        chip_bar.setColumnStretch(1, 4)
+        chip_bar.setColumnStretch(3, 1)
         # 芯片显示别名和内部配置键分开，切换型号本身不访问设备。
         chip_bar.addWidget(QLabel("芯片型号："), 0, 0)
         self.cmb_chip = ScrollSafeCombo()
         self.cmb_chip.setView(QListView())
-        self.cmb_chip.setMinimumWidth(220)
-        self.cmb_chip.setMinimumHeight(self.control_height)
         self.cmb_chip.addItem("请选择芯片")
         for model in self.opt_config.get_chip_models():
             self.cmb_chip.addItem(CHIP_DISPLAY_NAMES.get(model, model), model)
@@ -416,47 +473,37 @@ class DAPLinkManager(ScreenFitMixin, QMainWindow):
         chip_bar.addWidget(self.chk_channel_b, 1, 1)
 
         chip_bar.addWidget(QLabel("烧录次数："), 2, 0)
-        quota_row = QHBoxLayout()
-        quota_row.setSpacing(10)
         self.chk_quota = QCheckBox("启用次数限制")
-        self.spin_quota = QSpinBox()
-        self.spin_quota.setRange(0, BURN_QUOTA_MAX)
-        self.spin_quota.setValue(100)
-        self.spin_quota.setSuffix(" 次")
-        self.spin_quota.setToolTip("设备烧录次数随注入或发布的程序保存。0 次表示额度已用尽，不勾选表示不限。")
-        self.spin_quota.setMinimumWidth(110)
+        self.spin_quota = NumberEdit(BURN_QUOTA_MAX, 100)
+        self.spin_quota.setAccessibleName("烧录次数")
+        self.spin_quota.setToolTip(f"输入 0–{BURN_QUOTA_MAX} 次。0 次表示额度已用尽，不勾选表示不限。")
         self.chk_quota.toggled.connect(self._update_toolbar_state)
-        quota_row.addWidget(self.chk_quota)
-        quota_row.addWidget(self.spin_quota)
-        quota_row.addStretch()
-        chip_bar.addLayout(quota_row, 2, 1)
+        chip_bar.addWidget(self.spin_quota, 2, 1)
+        chip_bar.addWidget(self.chk_quota, 2, 2, Qt.AlignLeft)
 
         chip_bar.addWidget(QLabel("镜像号："), 3, 0)
-        image_row = QHBoxLayout()
-        image_row.setSpacing(10)
-        self.cmb_image = ScrollSafeCombo()
-        self.cmb_image.setView(QListView())
-        self.cmb_image.setAccessibleName("镜像号")
-        self.cmb_image.setMinimumWidth(100)
-        for slot in range(IMAGE_SLOTS):
-            self.cmb_image.addItem(f"{slot:03d}", slot)
-        self.cmb_image.setToolTip("默认 000。下载或从云端拉取会覆盖所选槽并切换到该镜像。")
-        self.cmb_image.currentIndexChanged.connect(self._update_toolbar_state)
-        image_row.addWidget(self.cmb_image)
+        self.edit_image = NumberEdit(IMAGE_SLOTS - 1)
+        self.edit_image.setAccessibleName("镜像号")
+        self.edit_image.setToolTip(f"输入 0–{IMAGE_SLOTS - 1}。下载或从云端拉取会覆盖所选槽并切换到该镜像。")
+        self.edit_image.textChanged.connect(self._update_toolbar_state)
+        chip_bar.addWidget(self.edit_image, 3, 1)
         hint = QLabel("下载会覆盖所选镜像号")
         hint.setObjectName("fieldHint")
-        image_row.addWidget(hint)
-        image_row.addStretch()
-        chip_bar.addLayout(image_row, 3, 1)
+        chip_bar.addWidget(hint, 3, 2)
 
         chip_bar.addWidget(QLabel("烧录说明："), 4, 0)
         self.edit_image_desc = QLineEdit()
         self.edit_image_desc.setAccessibleName("烧录说明")
-        self.edit_image_desc.setMaxLength(33)
-        self.edit_image_desc.setPlaceholderText("选填，中文说明（≤16 个汉字或等宽字符）")
-        self.edit_image_desc.setToolTip("写入烧录器主界面的说明行；每条镜像最多 16 个不同汉字，"
-                                        "镜像表里保存 ASCII 简写。")
+        self.edit_image_desc.setMaxLength(NOTE_MAX_GBK)
+        self.edit_image_desc.setValidator(NoteValidator(self.edit_image_desc))
+        self.edit_image_desc.setPlaceholderText("选填，最多 32 个汉字或等宽字符")
+        self.edit_image_desc.setToolTip("保存最多 32 个汉字（64 字节）。烧录器每行显示 15 个汉字，"
+                                        "共两行，超出部分仅保存。")
         chip_bar.addWidget(self.edit_image_desc, 4, 1)
+        for field in (self.cmb_chip, self.spin_quota, self.edit_image, self.edit_image_desc):
+            field.setMinimumWidth(240)
+            field.setMaximumWidth(540)
+            field.setFixedHeight(max(self.control_height, self.fontMetrics().height() + 12))
         return frame
 
     def _build_data_summary(self):
@@ -652,9 +699,10 @@ class DAPLinkManager(ScreenFitMixin, QMainWindow):
         idle = not self._closing and not self.import_in_progress and not self._usb_busy
         ready = self._can_use_usb()
         disk_mode = self._maintenance_disk is not None
-        self.btn_disk.setText("弹出U盘" if disk_mode else "U盘")
-        self.btn_disk.setToolTip("安全弹出U盘，返回烧录器主界面。" if disk_mode else "打开当前烧录器的维护U盘。")
-        self.btn_disk.setEnabled(ready or (idle and disk_mode))
+        if self.btn_disk is not None:
+            self.btn_disk.setText("弹出U盘" if disk_mode else "U盘")
+            self.btn_disk.setToolTip("安全弹出U盘，返回烧录器主界面。" if disk_mode else "打开当前烧录器的维护U盘。")
+            self.btn_disk.setEnabled(ready or (idle and disk_mode))
         self.btn_load_program.setEnabled(idle)
         self.btn_firmware_upload.setEnabled(idle)
         self.btn_inject_program.setEnabled(ready and self.loaded_program is not None and self.current_chip is not None)
@@ -665,7 +713,7 @@ class DAPLinkManager(ScreenFitMixin, QMainWindow):
         self.chk_channel_b.setEnabled(idle)
         self.chk_quota.setEnabled(idle)
         self.spin_quota.setEnabled(idle and self.chk_quota.isChecked())
-        self.cmb_image.setEnabled(idle)
+        self.edit_image.setEnabled(idle)
         self.btn_remote_image.setEnabled(idle and not disk_mode)
         self.edit_image_desc.setEnabled(idle)
         slot = self._selected_slot()
@@ -673,8 +721,7 @@ class DAPLinkManager(ScreenFitMixin, QMainWindow):
         self.btn_inject_program.setToolTip(f"将已载入的程序和当前配置写入镜像 {slot:03d}，覆盖该槽。")
 
     def _selected_slot(self):
-        slot = self.cmb_image.currentData()
-        return 0 if slot is None else slot
+        return self.edit_image.value()
 
     def _set_import_state(self, active):
         self.import_in_progress = active
@@ -689,6 +736,8 @@ class DAPLinkManager(ScreenFitMixin, QMainWindow):
         FirmwareUploadDialog(self).exec_()
 
     def _on_disk(self, checked=False, *, close_after=False):
+        if self.btn_disk is None:
+            return
         if (self._closing or self._connection_job is not None or self._usb_busy or self.import_in_progress or
                 (self._maintenance_disk is None and not self._can_use_usb())):
             return

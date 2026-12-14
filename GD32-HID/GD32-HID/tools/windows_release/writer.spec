@@ -11,10 +11,13 @@ from release_policy import (LICENSE_PUBLIC_MODULE, NAMES, SEAL_MODULE, check_nam
 
 parser = argparse.ArgumentParser()
 parser.add_argument('role', choices=NAMES)
+parser.add_argument('--no-usb-disk', action='store_true')
 parser.add_argument('--seal-module-dir', type=Path)
 parser.add_argument('--license-module-dir', type=Path)
 args = parser.parse_args()
 role = args.role
+if args.no_usb_disk and role != 'full':
+    parser.error('--no-usb-disk requires the full writer')
 spec_material = {'full': (args.seal_module_dir, SEAL_MODULE),
                  'commercial': (args.license_module_dir, LICENSE_PUBLIC_MODULE)}
 if (role != 'full' and args.seal_module_dir is not None or
@@ -43,7 +46,7 @@ analysis = Analysis(
     [str(here / (role + '_entry.py'))], pathex=search_paths,
     datas=[(str(tools / name), str(Path(name).parent)) for name in assets],
     hookspath=[str(here / 'hooks')],
-    excludes=list(excluded_modules(role)),
+    excludes=list(excluded_modules(role)) + (['publisher_disk'] if args.no_usb_disk else []),
 )
 # Check original paths as well as final names: renaming private files is not an escape.
 for dest, src, _ in [*analysis.datas, *analysis.binaries]:
@@ -53,5 +56,5 @@ for dest, src, _ in [*analysis.datas, *analysis.binaries]:
             raise ValueError(f'Unexpected project data: {path.name}')
 check_names([name for name, *_ in [*analysis.scripts, *analysis.pure, *analysis.datas, *analysis.binaries]], role)
 exe = EXE(PYZ(analysis.pure), analysis.scripts, analysis.binaries, analysis.datas, [],
-          name=NAMES[role], manifest=str(here / 'writer.manifest'),
+          name=NAMES[role] + ('-NoDisk' if args.no_usb_disk else ''), manifest=str(here / 'writer.manifest'),
           console=False, upx=False, disable_windowed_traceback=False)

@@ -56,7 +56,7 @@ class RemoteImageDialogTests(unittest.TestCase):
         self.addCleanup(window.close)
         button = next((b for b in window.findChildren(QPushButton) if b.text() == "云端镜像推取"), None)
         self.assertIsNotNone(button, "主界面缺少云端镜像推取入口")
-        self.assertEqual(window.cmb_image.currentData(), 0)
+        self.assertEqual(window.edit_image.value(), 0)
         self.assertTrue(button.isEnabled())
         window._usb_busy = True
         window._update_toolbar_state()
@@ -68,7 +68,7 @@ class RemoteImageDialogTests(unittest.TestCase):
             self.assertTrue(button.isEnabled())
         finally:
             window._connection_job = None
-        window.cmb_image.setCurrentIndex(window.cmb_image.findData(99))
+        window.edit_image.setValue(99)
         self.assertTrue(button.isEnabled())
 
     def test_main_pauses_connection_checks_for_dialog_and_releases_device_on_close(self):
@@ -77,7 +77,7 @@ class RemoteImageDialogTests(unittest.TestCase):
         device.connect.side_effect = ConnectionError('No simulated programmer connected')
         window = host.DAPLinkManager(device=device)
         self.addCleanup(window.close)
-        window.cmb_image.setCurrentIndex(window.cmb_image.findData(7))
+        window.edit_image.setValue(7)
         opened = []
 
         def inspect(dialog):
