@@ -5,12 +5,11 @@ void led_init(void)
 {
 	rcu_periph_clock_enable(RCU_GPIOA);
 	rcu_periph_clock_enable(RCU_GPIOC);
+    /* 三灯低电平点亮。先预置高电平，再切推挽，避免 PC5 在启动时闪亮。 */
+    HID_LED_OFF;
+    MSC_LED_OFF;
+    CDC_LED_OFF;
 	gpio_init(HID_LED_GPIO_Port, GPIO_MODE_OUT_PP, GPIO_OSPEED_50MHZ, HID_LED_Pin);
 	gpio_init(MSC_LED_GPIO_Port, GPIO_MODE_OUT_PP, GPIO_OSPEED_50MHZ, MSC_LED_Pin);
 	gpio_init(CDC_LED_GPIO_Port, GPIO_MODE_OUT_PP, GPIO_OSPEED_50MHZ, CDC_LED_Pin);
-
-	HID_LED_OFF;
-	MSC_LED_OFF;
-	CDC_LED_OFF;
 }
-

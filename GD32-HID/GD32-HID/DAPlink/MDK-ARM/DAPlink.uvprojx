@@ -685,11 +685,6 @@
               <FilePath>..\..\USER\BSP\bsp_gd25qxx.c</FilePath>
             </File>
             <File>
-              <FileName>bsp_adc.c</FileName>
-              <FileType>1</FileType>
-              <FilePath>..\..\USER\BSP\bsp_adc.c</FilePath>
-            </File>
-            <File>
               <FileName>bsp_uart.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\..\USER\BSP\bsp_uart.c</FilePath>

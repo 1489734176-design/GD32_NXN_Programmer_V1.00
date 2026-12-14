@@ -20,7 +20,6 @@ extern "C" {
 #include "bsp_buzzer.h"
 #include "bsp_gd25qxx.h"
 #include "bsp_oled.h"
-#include "bsp_adc.h"
 #include "bsp_uart.h"
 #include "bsp_tim.h"
 #include "swd_host.h"
@@ -40,9 +39,7 @@ extern "C" {
 #define KEY_R_Pin GPIO_PIN_2
 #define KEY_R_GPIO_Port GPIOA
 
-/* 电池检测与外部 SPI Flash */
-#define BAT_ADC_Pin GPIO_PIN_3
-#define BAT_ADC_GPIO_Port GPIOA
+/* 外部 SPI Flash */
 #define SPI_CS_Pin GPIO_PIN_4
 #define SPI_CS_GPIO_Port GPIOA
 #define SPI_SCK_Pin GPIO_PIN_5
@@ -74,11 +71,7 @@ extern "C" {
 #define CDC_LED_Pin GPIO_PIN_5
 #define CDC_LED_GPIO_Port GPIOC
 
-/* 电源与充电状态：CHRG/STDBY 开漏低有效 */
-#define BAT_CHARG_Pin GPIO_PIN_2
-#define BAT_CHARG_GPIO_Port GPIOC
-#define BAT_FULL_Pin GPIO_PIN_3
-#define BAT_FULL_GPIO_Port GPIOC
+/* USB 连接控制和整机电源保持 */
 #define USB_EN_Pin GPIO_PIN_14
 #define USB_EN_GPIO_Port GPIOC
 #define PWR_EN_Pin GPIO_PIN_0

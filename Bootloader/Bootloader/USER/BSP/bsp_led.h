@@ -4,7 +4,7 @@
 #include "main.h"
 
 #define CDC_LED_ON ((void)0)
-#define CDC_LED_OFF ((void)0)
+#define CDC_LED_OFF gpio_bit_set(CDC_LED_GPIO_Port, CDC_LED_Pin)
 #define CDC_LED_TOG     
 #define MSC_LED_ON    	gpio_bit_reset(MSC_LED_GPIO_Port, MSC_LED_Pin)
 #define MSC_LED_OFF     gpio_bit_set(MSC_LED_GPIO_Port, MSC_LED_Pin)

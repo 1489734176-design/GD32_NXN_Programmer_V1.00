@@ -72,8 +72,6 @@ extern void DAP_Setup(void);
 void mode2(void);
 /* 统一烧录流程：先检查额度并开启RAM会话，完整成功才扣一次；失败或中断不扣。 */
 void mode4(void);
-/* 显示USB连接CON/DIS、电池图标和电量；按用户要求连接状态保留英文缩写。 */
-void show_top(uint8_t status);
 uint8_t D[64] = {0};
 
 /* ---- 自动烧录（自动模式）----
@@ -525,15 +523,17 @@ static void show_image_fields(void)
         else sprintf(text, "%03u", (unsigned)id);
     }
     else strcpy(text, "---");
-    desc = note_display_text();
+    desc = rec ? note_display_text() : NULL;
     if(!desc) desc = fallback;
     width = UI_TextWidth(desc, 16);
     if(width > LCD_WIDTH) width = LCD_WIDTH;
-    UI_FieldColor(11, (uint16_t)((LCD_WIDTH - width) / 2U), 28, width, 16, desc, 16, 1, LCD_YELLOW);
+    /* 短说明居中，超宽时按完整 GBK 字符续到第二行，换回短说明时清除旧字。 */
+    UI_FieldColor(11, (uint16_t)((LCD_WIDTH - width) / 2U), 8, width, 32U + UI_LINE_GAP,
+                  desc, 16, 1, LCD_YELLOW);
     UI_FieldColor(9, 64, 48, 168, 16, text, 16, 1, LCD_YELLOW);
 }
 
-/* 静态标题只画一次；状态栏和镜像号之间显示当前镜像的说明。 */
+/* 主界面顶部两行显示镜像说明，镜像号和烧录模式等字段保持原位。 */
 static void draw_main(void)
 {
     if(!g_ui_ready)
@@ -553,7 +553,6 @@ static void draw_main(void)
         UI_TextColor(8, 288, "\xCD\xA8\xB5\xC0\x42\x3A", 16, 1, LCD_BLUE);
         UI_TextColor(80, 68, "3.3V", 16, 1, LCD_YELLOW);
         g_ui_ready = 1;
-        show_top(1);
     }
     show_image_fields();
     show_chip_name(88);
@@ -563,7 +562,6 @@ static void draw_main(void)
     show_counts();
     UI_FieldColor(10, 0, 48, 8, 16, !g_auto_en && app_data.head == 3 ? ">" : "", 16, 1, LCD_YELLOW);
     UI_FieldColor(8, 0, 248, 8, 16, g_auto_en || app_data.head == 2 ? ">" : "", 16, 1, LCD_YELLOW);
-    show_top(0);
     UI_ProgressStatus(80, 268, 152, g_ui_percent, g_ui_state, g_last_status, 0);
     if(g_channel_b_enable)
         UI_ProgressStatus(80, 288, 152, g_ui_percent_b, g_ui_state_b, g_last_status_b, 1);
@@ -1044,28 +1042,15 @@ void start_page(void)
 }
 
 /* 原模式菜单和文件传输页面已移除；文件传输保留为烧录页的USB后台服务。 */
-/* 长按中键关机：保留原充电指示，避免移除一级菜单后无法关机。
- * 关屏、Flash掉电、断开USB后进入死循环；插入充电时循环点亮三色灯。
- * 返回 - 不返回（函数内死循环，直到重新上电） */
+/* 长按 SW3 关机。外部仍有供电时也保持黑屏、灭灯。 */
 static void power_down(void)
 {
-    uint8_t step = 0;
     save_program_selection();
     OLED_DisPlay_Off(); GD25QXX_PowerDown(); usbd_disconnect(&usb_hid);
-    vTaskDelete(LedTask_Handler); POWER_OFF;
-    for(;;)
-    {
-        vTaskDelay(pdMS_TO_TICKS(1000));
-        if(bat_status_get() == 1)
-        {
-            HID_LED_OFF; MSC_LED_OFF; CDC_LED_OFF;
-            if(step == 0) HID_LED_ON;
-            else if(step == 1) MSC_LED_ON;
-            else CDC_LED_ON;
-            step = (step + 1) % 3;
-        }
-        else { HID_LED_ON; MSC_LED_ON; CDC_LED_ON; }
-    }
+    vTaskDelete(LedTask_Handler);
+    HID_LED_OFF; MSC_LED_OFF; CDC_LED_OFF;
+    POWER_OFF;
+    for(;;) vTaskDelay(pdMS_TO_TICKS(1000));
 }
 
 /* 离线选择页：芯片型号只读；手动模式仅镜像号和开始烧录参与按键导航。
@@ -2045,7 +2030,6 @@ void mode5(void)
         UI_TextColor(8, 28, "\xBE\xB5\xCF\xF1\xD1\xA1\xD4\xF1", 16, 1, LCD_BLUE); /* 镜像选择 */
         g_image_list_ready = 1;
         g_image_footer_drawn = NULL;
-        show_top(1);
     }
     if(key_val.mesg)
     {
@@ -2088,7 +2072,7 @@ void mode5(void)
         UI_TextColor(8, 288, footer, 16, 1, g_image_error[0] ? LCD_RED : LCD_BLUE);
         g_image_footer_drawn = footer;
     }
-    show_top(0); oled.Refresh_flag = 0;
+    oled.Refresh_flag = 0;
 }
 
 /* 初始化硬件并创建任务；循环先处理上位机延后请求，再运行当前界面/烧录状态机。
@@ -2348,7 +2332,6 @@ static void fw_update_service(void)
     {
         shown = 1U; since = auto_now_ms();
         UI_EnterPage(14);
-        show_top(1);
         if(disk) UI_TextColor(40, 120, "USB DISK", 32, 1, LCD_YELLOW);
         else if(wipe) UI_TextColor(40, 120, "\xC7\xE5\xBF\xD5\xB4\xE6\xB4\xA2\xD6\xD0", 32, 1, LCD_YELLOW); /* 清空存储中 */
         else UI_TextColor(40, 120, "\xB9\xCC\xBC\xFE\xC9\xFD\xBC\xB6\xD6\xD0", 32, 1, LCD_YELLOW); /* 固件升级中 */
@@ -2800,7 +2783,6 @@ void run_task(void *pvParameters)
 		key_init();
 		OLED_Init();
 		GD25QXX_Init();
-		adc_init();
 		uart_init();
 		time_init();
 	
@@ -2962,37 +2944,4 @@ void key_task(void *pvParameters)
 		}
 		vTaskDelay(pdMS_TO_TICKS(KEY_SCAN_MS));
 	}
-}
-
-
-
-/* 顶行连接、温度、电量独立更新；每秒采样一次，恢复连接和电池图标。
- * force - 1=强制立即重新采样（页面切换时用），0=按1秒周期限频
- * 返回  - 无 */
-void show_top(uint8_t force)
-{
-    static uint32_t sampled;
-    static uint8_t ready, last_power = 255, last_icon = 255;
-    uint32_t now = auto_now_ms();
-    uint8_t power, battery, icon;
-    char temperature[16], percent[8];
-    if(force || !ready || now - sampled >= 1000)
-    { sampled = now; ready = 1; adc_get_val(); adc_trigger(); }
-    power = bat_status_get();
-    if(val.bat_vol <= 3.5f) battery = 0;
-    else if(val.bat_vol >= 4.0f) battery = 100;
-    else battery = (uint8_t)((val.bat_vol - 3.5f) * 200.0f);
-    if(power) battery = 100;
-    icon = battery <= 20 ? 0 : battery <= 40 ? 1 : battery <= 60 ? 2 : battery <= 80 ? 3 : 4;
-    if(force || last_power != power)
-    {
-        UI_Logo(8, 8, power ? 6 : 7);
-        UI_ChargingBolt(140, 8, power == 1 || power == 2);
-        last_power = power;
-    }
-    if(force || last_icon != icon) { UI_Logo(152, 8, icon); last_icon = icon; }
-    sprintf(temperature, "%.1fC", val.chip_temp); sprintf(percent, "%u%%", battery);
-    UI_FieldColor(13, 44, 8, 32, 16, power ? "CON" : "DIS", 16, 1, LCD_YELLOW);
-    UI_FieldColor(14, 84, 8, 56, 16, temperature, 16, 1, LCD_YELLOW);
-    UI_FieldColor(15, 192, 8, 40, 16, percent, 16, 1, LCD_YELLOW);
 }

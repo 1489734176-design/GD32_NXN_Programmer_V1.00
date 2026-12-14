@@ -118,14 +118,6 @@ void UI_TextBox(uint16_t x, uint16_t y, uint16_t width, uint16_t height, const c
  * on     - 1=白色，0=黑色
  * 返回   - 无 */
 void UI_Fill(uint16_t x, uint16_t y, uint16_t width, uint16_t height, uint8_t on);
-/* 显示黄色状态小图标（18×8点阵放大两倍）。
- * x     - 左上角列坐标
- * y     - 左上角行坐标
- * index - 图标序号，对应font.h中的logo表；越界不绘制
- * 返回  - 无 */
-void UI_Logo(uint16_t x, uint16_t y, uint8_t index);
-/* 8x16竖闪电：visible非0画黄色闪电，0清黑；供充电和充满两种状态使用。 */
-void UI_ChargingBolt(uint16_t x, uint16_t y, uint8_t visible);
 /* 将128×64单色开机图标放大两倍显示。
  * data - 128×64点阵数据，列页式存储（每行128字节、共8页）
  * 返回 - 无 */

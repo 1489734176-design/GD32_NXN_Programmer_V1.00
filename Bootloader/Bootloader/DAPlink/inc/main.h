@@ -26,8 +26,6 @@ extern "C" {
 #define KEY_L_GPIO_Port GPIOA
 #define KEY_R_Pin GPIO_PIN_2
 #define KEY_R_GPIO_Port GPIOA
-#define BAT_ADC_Pin GPIO_PIN_3
-#define BAT_ADC_GPIO_Port GPIOA
 #define SPI_CS_Pin GPIO_PIN_4
 #define SPI_CS_GPIO_Port GPIOA
 #define SPI_SCK_Pin GPIO_PIN_5
@@ -74,15 +72,11 @@ extern "C" {
 #define TGT_TCK_GPIO_Port GPIOB
 #define TGT_REREST_Pin GPIO_PIN_12
 #define TGT_REREST_GPIO_Port GPIOB
-/* USB_EN 已改到 PA8（原 PB3，R25 10k 上拉到 3.3V，低有效），PB3 留给 SPI1_SCK */
+/* USB 连接控制 PC14，本机电源保持 PC0。 */
 #define USB_EN_Pin GPIO_PIN_14
 #define USB_EN_GPIO_Port GPIOC
 #define PWR_EN_Pin GPIO_PIN_0
 #define PWR_EN_GPIO_Port GPIOC
-#define BAT_CHARG_Pin GPIO_PIN_2
-#define BAT_CHARG_GPIO_Port GPIOC
-#define BAT_FULL_Pin GPIO_PIN_3
-#define BAT_FULL_GPIO_Port GPIOC
 
 /* 目标双通道供电：Bootloader 不烧录目标，只把两路 PMOS 保持关断。 */
 #define TGT_A_VCC_EN_Pin GPIO_PIN_11

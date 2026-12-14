@@ -137,14 +137,10 @@ boot_mode_t start_up(void)
 	uint32_t ulReadNum;
 #endif
 	pwr_init();
+	led_init(); /* 先熄灭指示灯，再初始化存储和显示，两版共用。 */
 	GD25QXX_Init();
 	OLED_Init();
-	led_init();
 	key_init();
-	
-	CDC_LED_OFF;
-	MSC_LED_OFF;
-	HID_LED_OFF;
 
 #if NX_USB_DISK
 	if (disk_request && !sealed_update_pending() && app_image_valid()) {

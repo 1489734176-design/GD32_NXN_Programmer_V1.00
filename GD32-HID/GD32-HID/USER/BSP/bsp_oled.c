@@ -257,32 +257,6 @@ void UI_Fill(uint16_t x, uint16_t y, uint16_t width, uint16_t height, uint8_t on
     LCD_Fill(x, y, width, height, on ? ui_text_color : LCD_BLACK);
 }
 
-/* 显示状态小图标（18×8点阵放大两倍）。
- * x     - 左上角列坐标
- * y     - 左上角行坐标
- * index - 图标序号，对应font.h中的logo表；越界时不绘制
- * 返回  - 无（LCD_BAREMETAL编译时为空实现） */
-void UI_Logo(uint16_t x, uint16_t y, uint8_t index)
-{
-#ifndef LCD_BAREMETAL
-    if(index < sizeof(logo) / sizeof(logo[0]))
-        LCD_BlitMonoColor(x, y, 18, 8, 18, logo[index], 1, 2, 1, LCD_YELLOW);
-#else
-    (void)x; (void)y; (void)index;
-#endif
-}
-
-/* 电池左侧独立竖闪电，8x16行式单色点阵；拔掉充电器时只清除此矩形。 */
-void UI_ChargingBolt(uint16_t x, uint16_t y, uint8_t visible)
-{
-    static const uint8_t bolt[16] = {
-        0x06, 0x0C, 0x0C, 0x18, 0x18, 0x30, 0x3E, 0x7C,
-        0x1C, 0x18, 0x18, 0x30, 0x30, 0x60, 0x60, 0x40
-    };
-    if(visible) LCD_BlitMonoColor(x, y, 8, 16, 1, bolt, 0, 1, 1, LCD_YELLOW);
-    else LCD_Fill(x, y, 8, 16, LCD_BLACK);
-}
-
 /* 将128×64单色开机图标放大两倍显示在320×240屏幕中央偏上位置。
  * data - 128×64点阵数据，按列页式存储（每行128字节、共8页）
  * 返回 - 无 */

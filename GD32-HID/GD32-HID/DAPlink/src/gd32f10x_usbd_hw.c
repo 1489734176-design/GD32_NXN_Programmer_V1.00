@@ -47,7 +47,6 @@ void rcu_config (void)
     rcu_periph_clock_enable(RCU_USBD);
 		rcu_apb1_clock_config(RCU_APB1_CKAHB_DIV2);
 		rcu_apb2_clock_config(RCU_APB2_CKAHB_DIV1);
-		rcu_adc_clock_config(RCU_CKADC_CKAPB2_DIV8);
 		rcu_periph_clock_enable(RCU_AF);
 		gpio_pin_remap_config(GPIO_SWJ_SWDPENABLE_REMAP,ENABLE);
 		rcu_periph_clock_enable(RCU_DMA0);
