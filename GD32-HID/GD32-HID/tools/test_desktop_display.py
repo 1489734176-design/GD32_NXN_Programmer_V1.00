@@ -30,9 +30,8 @@ def hidden_window(window):
 def select_options(window):
     window.cmb_chip.setCurrentIndex(window.cmb_chip.findData('NX32F003TS'))
     window.btn_opt_page.trigger()
-    window._opt_widgets['RPO'].setCurrentIndex(1)
+    window._opt_widgets['RPO'].setCurrentIndex(0)
     window._opt_widgets['Data0_bit0'].click()
-    window.chk_quota.setChecked(True)
     window.spin_quota.setValue(23)
     window.edit_image_desc.setText('24pin')
     return (window._opt_widgets['RPO'], window.lbl_opt_preview.text())
@@ -41,7 +40,7 @@ def select_options(window):
 def check_options(window, original):
     assert window.pages.currentWidget() is window.opt_page and window.current_model == 'NX32F003TS'
     assert (window._opt_widgets['RPO'], window.lbl_opt_preview.text()) == original
-    assert window.chk_opt.isChecked() and window.chk_quota.isChecked() and window.spin_quota.value() == 23
+    assert window.chk_opt.isChecked() and window.spin_quota.value() == 23
     assert window.edit_image_desc.text() == '24pin'
     for label in window.opt_content.findChildren(QLabel):
         assert label.width() >= label.fontMetrics().horizontalAdvance(label.text()), label.text()

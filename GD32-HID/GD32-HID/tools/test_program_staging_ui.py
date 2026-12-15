@@ -36,9 +36,9 @@ class ProgramStagingTests(unittest.TestCase):
         self.window = host.DAPLinkManager(auto_connect=False)
         self.addCleanup(self.window.close)
 
-    def use_automatic_connection(self):
+    def use_automatic_connection(self, **kwargs):
         self.assertTrue(self.window.close())
-        self.window = host.DAPLinkManager()
+        self.window = host.DAPLinkManager(**kwargs)
         self.addCleanup(self.window.close)
         return self.window
 
@@ -95,6 +95,72 @@ class ProgramStagingTests(unittest.TestCase):
         self.assertTrue(variant.opt)
         self.assertEqual(variant.opt, legacy.opt)
 
+    def test_all_models_start_with_read_protection_and_100_burns(self):
+        window = self.window
+        self.load(self.file)
+        for model in ('NX32F001T', 'NX32F002TS', 'NX32F003TS'):
+            with self.subTest(model=model):
+                window.cmb_chip.setCurrentText(model)
+                image = window._build_remote_image(0)
+                self.assertEqual((image.quota_enabled, image.quota_remaining), (True, 100))
+                self.assertEqual(image.opt[:2], bytes.fromhex('7F 80'))
+                self.assertEqual(window._get_field_value('RPO'), 127)
+                window._opt_widgets['RPO'].setCurrentIndex(0)
+                self.assertEqual(window._build_remote_image(0).opt[:2], bytes.fromhex('A5 5A'))
+                window.btn_opt_reset.click()
+                self.assertEqual(window._build_remote_image(0).opt, image.opt)
+
+    def test_nodisk_download_only_shows_brief_status_and_reports_errors(self):
+        window = self.use_automatic_connection(no_disk=True)
+        self.assertIsNone(window.btn_disk)
+        self.assertIsNone(window.btn_firmware_upload)
+        self.assertNotIn('上传升级文件', [a.text() for a in window.toolbar.actions()])
+        self.load(self.file)
+        window.cmb_chip.setCurrentText('NX32F001T')
+        self.until(window.btn_inject_program.isEnabled)
+        bar = window.statusBar()
+        self.assertEqual(bar.currentMessage(), '')
+        messages = []
+        bar.messageChanged.connect(messages.append)
+        window.btn_inject_program.click()
+        self.assertFalse(window.spin_quota.isEnabled())
+        self.until(lambda: not window.import_in_progress)
+        self.assertEqual(messages, ['进行中', '完成'])
+        self.assertFalse(bar.toolTip() or window.progress.toolTip())
+        self.assertEqual(self.usb.requests(wire.CMD_SET_BURN_QUOTA)[0][1:6], bytes([1, 100, 0, 0, 0]))
+        window._show_connected()
+        self.assertEqual(bar.currentMessage(), '完成')
+        with patch.object(host.LocalImageWorker, 'start', side_effect=OSError('无法启动线程')):
+            window.btn_inject_program.click()
+        self.assertEqual(bar.currentMessage(), '失败')
+        self.assertIn('无法启动线程', self.warning.call_args.args[2])
+
+    def test_nodisk_cloud_status_tracks_only_confirmed_transfers(self):
+        import remote_image_dialog as remote
+        window = self.use_automatic_connection(no_disk=True)
+        self.until(window._can_use_usb)
+        messages = []
+        window.statusBar().messageChanged.connect(messages.append)
+
+        def session(dialog):
+            dialog.edit_code.setText('1234')
+            dialog.edit_key.setText('test')
+            with patch.object(QMessageBox, 'question', return_value=QMessageBox.No):
+                dialog.btn_pull.click()
+            with patch.object(QMessageBox, 'question', return_value=QMessageBox.Yes):
+                for button in (dialog.btn_query, dialog.btn_publish, dialog.btn_pull):
+                    button.click()
+                    self.until(lambda: dialog.worker is None)
+
+        def simulate(worker):
+            if worker.action == 'pull':
+                worker.error = '写入失败'
+
+        with patch.object(remote.RemoteImageDialog, 'exec_', session), \
+                patch.object(remote.RemoteImageWorker, 'run', simulate):
+            window.btn_remote_image.click()
+        self.assertEqual(messages, ['进行中', '完成', '进行中', '失败'])
+
     def test_default_slot_zero_seals_cached_bytes_and_settings_in_memory(self):
         window = self.use_automatic_connection()
         self.assertEqual(window.edit_image.text(), '0')
@@ -102,7 +168,6 @@ class ProgramStagingTests(unittest.TestCase):
         self.load(self.file)
         window.cmb_chip.setCurrentText("NX32F001T")
         self.assertEqual(window.lbl_flash_size.text(), '16,384 字节')
-        window.chk_quota.setChecked(True)
         window.spin_quota.setValue(19)
         window.chk_channel_b.setChecked(True)
         image = window._build_remote_image(0)
@@ -131,7 +196,6 @@ class ProgramStagingTests(unittest.TestCase):
             self.assertIsNone(factory.call_args.kwargs["build_image"])
             self.load(self.file)
             window.cmb_chip.setCurrentText("NX32F001T")
-            window.chk_quota.setChecked(True)
             window.spin_quota.setValue(0)
             window.chk_channel_b.setChecked(True)
             window.edit_image_desc.setText("Rev A")
@@ -140,7 +204,7 @@ class ProgramStagingTests(unittest.TestCase):
             builder = factory.call_args.kwargs["build_image"]
             image = builder()
         self.assertEqual((image.slot, image.program, image.chip, image.desc), (0, b"abc", "MM32G0001A", "Rev A"))
-        self.assertEqual((image.channel_b, image.quota_enabled, image.quota_remaining), (True, True, 0))
+        self.assertEqual((image.channel_b, image.quota_enabled, image.quota_remaining), (True, True, 1))
         self.assertEqual(image.opt, bytes(window._build_opt_bytes()))
         self.discovery.assert_not_called()
 
@@ -245,7 +309,7 @@ class ProgramStagingTests(unittest.TestCase):
         window.cmb_chip.setCurrentText('NX32F002TS')
         defaults_002 = window._build_opt_bytes()
         window.btn_opt_page.trigger()
-        window._opt_widgets['RPO'].setCurrentIndex(1)
+        window._opt_widgets['RPO'].setCurrentIndex(0)
         window._opt_widgets['Data0_bit0'].click()
         window.chk_opt.click()
         edited_002 = window._build_opt_bytes()

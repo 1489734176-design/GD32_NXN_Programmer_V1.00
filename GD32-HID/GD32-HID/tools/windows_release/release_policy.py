@@ -38,9 +38,9 @@ def native_modules(role):
 
 
 WRITER_REQUIRED = {'full_writer', 'remote_image_server', 'remote_image_client', 'remote_image_dialog',
-                   'daplink_manager', 'publisher_seal', 'publisher_secret', 'firmware_upload_dialog',
+                   'daplink_manager', 'publisher_seal', 'publisher_secret',
                    'firmware_package', 'publisher_wipe'}
-REQUIRED = {'full': WRITER_REQUIRED | {'publisher_disk'},
+REQUIRED = {'full': WRITER_REQUIRED | {'publisher_disk', 'firmware_upload_dialog'},
             'nodisk': WRITER_REQUIRED,
             'customer': {'customer_writer', 'image_reader', 'probe_device', 'sealed_image',
                          'firmware_upgrade', 'firmware_package'},
@@ -51,7 +51,7 @@ REQUIRED = {'full': WRITER_REQUIRED | {'publisher_disk'},
 def excluded_modules(role):
     writer = (*LICENSE_MODULES, 'commercial_entry', 'customer_entry', 'customer_writer')
     per_role = {'full': writer,
-                'nodisk': (*writer, 'publisher_disk'),
+                'nodisk': (*writer, 'publisher_disk', 'firmware_upload_dialog'),
                 'customer': (*CUSTOMER_EXCLUDES, *LICENSE_MODULES, 'commercial_entry', 'full_entry',
                              'writer_resources', '_nx_asset_key'),
                 'commercial': (*COMMERCIAL_EXCLUDES, 'publisher_disk')}

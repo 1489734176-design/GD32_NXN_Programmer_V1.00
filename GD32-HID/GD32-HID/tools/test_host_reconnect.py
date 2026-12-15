@@ -436,7 +436,6 @@ class HostReconnectTests(unittest.TestCase):
         note = ' Board/rev.B (003) #19 '
         window.edit_image_desc.setText(note)
         window.chk_channel_b.setChecked(True)
-        window.chk_quota.setChecked(True)
         window.spin_quota.setValue(39)
         rpo = window._opt_widgets['RPO']
         rpo.setCurrentIndex((rpo.currentIndex() + 1) % rpo.count())
@@ -673,7 +672,6 @@ class HostReconnectTests(unittest.TestCase):
                 window.btn_load_program.trigger()
             window.cmb_chip.setCurrentIndex(1)
             self.until(window.btn_inject_program.isEnabled)
-            window.chk_quota.setChecked(True)
             window.spin_quota.setValue(63)
             window.edit_image.setValue(0)
             window.edit_image_desc.setText('REV-A')
@@ -684,7 +682,6 @@ class HostReconnectTests(unittest.TestCase):
             self.usb.generation += 1
             self.usb.powered = True
             self.until(window.btn_inject_program.isEnabled)
-            self.assertTrue(window.chk_quota.isChecked())
             self.assertEqual(window.spin_quota.value(), 63)
             self.assertEqual(window.edit_image.value(), 0)
             self.assertEqual(window.edit_image_desc.text(), 'REV-A')

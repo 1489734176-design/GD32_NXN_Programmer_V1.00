@@ -181,7 +181,7 @@ def check_rpo_wheel(window):
         assert combo.currentIndex() == index and window.lbl_opt_preview.text() == expected_bytes
         if native:
             assert (bar.value() - before) * delta < 0, (before, bar.value(), delta)
-    combo.setCurrentIndex(0)
+    combo.setCurrentIndex(combo.findData(127))
 
 
 def check_brand_and_quota(window):
@@ -199,11 +199,16 @@ def check_brand_and_quota(window):
         assert window.edit_image.text() == str(slot)
         assert window.btn_inject_program.text() == f'下载到 {slot:03d} 号镜像'
     window.edit_image.setValue(0)
-    assert not window.device.is_connected() and window.chk_quota.isEnabled()
-    assert not window.chk_quota.isChecked() and not window.spin_quota.isEnabled()
-    QTest.mouseClick(window.chk_quota, Qt.LeftButton)
-    assert window.spin_quota.isEnabled()
+    assert not window.device.is_connected() and not hasattr(window, 'chk_quota')
     spin = window.spin_quota
+    assert spin.isEnabled() and spin.value() == 100
+    spin.selectAll()
+    QTest.keyClicks(spin, '0')
+    assert spin.value() == 1 and spin.text() == '1'
+    spin.selectAll()
+    QApplication.clipboard().setText('000')
+    spin.paste()
+    assert spin.value() == 1 and spin.text() == '1'
     spin.selectAll()
     QTest.keyClicks(spin, '123')
     QTest.keyClick(spin, Qt.Key_Return)
@@ -223,8 +228,9 @@ def check_brand_and_quota(window):
     note.insert('多')
     assert note.text() == '汉' * 32
     note.clear()
-    QTest.mouseClick(window.chk_quota, Qt.LeftButton)
-    assert not spin.isEnabled()
+    spin.clear()
+    QTest.keyClick(spin, Qt.Key_Return)
+    assert spin.value() == 100000 and spin.text() == '100000'
 
 
 def check_preview(window):

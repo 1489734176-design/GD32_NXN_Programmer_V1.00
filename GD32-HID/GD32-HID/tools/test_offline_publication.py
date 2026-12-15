@@ -101,7 +101,6 @@ class OfflinePublicationTest(unittest.TestCase):
         window.edit_image.setValue(70)
         window.edit_image_desc.setText("LOT-70")
         window.chk_channel_b.setChecked(True)
-        window.chk_quota.setChecked(True)
         window.spin_quota.setValue(561)
         window.chk_opt.setChecked(True)
         expected_opt = window._build_opt_bytes()
@@ -147,7 +146,6 @@ class OfflinePublicationTest(unittest.TestCase):
         probe.identity = ('serial', 'TEST-DEVICE')
         probe.add_image(70, chip="MM32SPIN0230", desc="ON-DEVICE", data=b"saved slot")
         self.window.edit_image.setValue(70)
-        self.window.chk_quota.setChecked(True)
         self.window.spin_quota.setValue(612)
         with patch.object(self.window, "device", probe), \
                 patch.object(probe, "get_burn_quota", side_effect=AssertionError("unexpected quota read")), \

@@ -174,9 +174,14 @@ class _StorageWipeWorker(QThread):
 
 class FullWriter(DAPLinkManager):
     def __init__(self):
-        super().__init__()
+        no_disk = False
+        if getattr(sys, 'frozen', False):
+            from _nx_asset_key import EDITION
+            no_disk = EDITION == 'nodisk'
+        super().__init__(no_disk=no_disk)
         self.service_dialog = _ServiceDialog(self)
-        self.menuBar().addAction('镜像服务', self._show_service)
+        if not self.no_disk:
+            self.menuBar().addAction('镜像服务', self._show_service)
         self.wipe_action = self.menuBar().addAction('清空烧录器存储', self._on_wipe_storage)
         self._update_toolbar_state()
         QApplication.instance().aboutToQuit.connect(self.service_dialog.shutdown)

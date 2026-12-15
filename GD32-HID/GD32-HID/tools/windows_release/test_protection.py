@@ -97,19 +97,22 @@ class ProtectionTests(unittest.TestCase):
         self.assertEqual(RELEASE['nodisk'] / (policy.NAMES['nodisk'] + '.exe'),
                          ROOT / 'output/nx-writer-protected/NX-Writer-NoDisk.exe')
 
-    def test_nodisk_shares_full_publishing_and_protection_except_disk(self):
+    def test_nodisk_keeps_image_publishing_without_disk_or_firmware_upload(self):
         for role in ('full', 'nodisk'):
             self.assertEqual(policy.entry_module(role), 'full_entry')
             policy.check_names(policy.REQUIRED[role], role)
-            self.assertLessEqual({'full_writer', 'firmware_upload_dialog', 'remote_image_dialog',
+            self.assertLessEqual({'full_writer', 'remote_image_dialog',
                                   'remote_image_server', 'remote_image_client', 'publisher_wipe'},
                                  policy.REQUIRED[role])
             self.assertLessEqual({'writer_resources', '_nx_asset_key', 'publisher_secret', 'publisher_seal',
                                   'remote_image_client', 'local_program', 'probe_device'}, policy.native_modules(role))
         self.assertEqual(policy.native_modules('nodisk') | {'publisher_disk'}, policy.native_modules('full'))
         self.assertNotIn('publisher_disk', policy.native_modules('nodisk'))
-        self.assertIn('publisher_disk', policy.excluded_modules('nodisk'))
-        self.assertNotIn('publisher_disk', policy.excluded_modules('full'))
+        for module in ('publisher_disk', 'firmware_upload_dialog'):
+            self.assertIn(module, policy.REQUIRED['full'])
+            self.assertNotIn(module, policy.REQUIRED['nodisk'])
+            self.assertIn(module, policy.excluded_modules('nodisk'))
+            self.assertNotIn(module, policy.excluded_modules('full'))
 
     def test_nodisk_cannot_initialize_a_new_pair_or_select_a_batch(self):
         from contextlib import redirect_stderr

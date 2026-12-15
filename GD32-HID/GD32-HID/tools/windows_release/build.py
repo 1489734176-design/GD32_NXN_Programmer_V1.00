@@ -133,8 +133,9 @@ def verify(role, exe, work, evidence, env, sealing_key, modulus, smoke_license, 
         from publisher_seal import seal_firmware
         app = struct.pack('<II', 0x20001000, 0x0800C009) + bytes(range(64))
         firmware, _ = seal_firmware(app, 'DAPlink.bin', sealing_key, revision)
+        dialogs = ['FirmwareUploadDialog', 'RemoteImageDialog'] if role == 'full' else ['RemoteImageDialog']
         if (actual.get('firmware_check') != hashlib.sha256(firmware).hexdigest()
-                or actual.get('publishing_dialogs') != ['FirmwareUploadDialog', 'RemoteImageDialog']
+                or actual.get('edition') != role or actual.get('publishing_dialogs') != dialogs
                 or actual.get('usb_disk') != (role == 'full')):
             raise RuntimeError(f'{role}: wrong disk, firmware or image publishing configuration')
     if not (actual['assets'] == archive['assets']

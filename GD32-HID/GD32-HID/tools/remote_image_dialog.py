@@ -3,7 +3,7 @@ from datetime import datetime
 import re
 
 from desktop_qt import ScreenFitMixin
-from PyQt5.QtCore import QThread, Qt
+from PyQt5.QtCore import QThread, Qt, pyqtSignal
 from PyQt5.QtWidgets import (
     QComboBox, QDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
     QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QVBoxLayout,
@@ -67,6 +67,8 @@ class RemoteImageWorker(QThread):
 
 
 class RemoteImageDialog(ScreenFitMixin, QDialog):
+    transfer_status = pyqtSignal(str)
+
     def __init__(self, slot, device, parent=None, build_image=None, device_publish_quota=None):
         super().__init__(parent)
         self.slot = slot
@@ -222,11 +224,15 @@ class RemoteImageDialog(ScreenFitMixin, QDialog):
         self.worker.finished.connect(self._finished, Qt.QueuedConnection)
         self._append(f"正在{ACTION_NAMES[action]}镜像 {self.slot:03d}…")
         self._update_controls()
+        if action in ('publish', 'pull'):
+            self.transfer_status.emit('进行中')
         self.worker.start()
 
     def _finished(self):
         worker = self.worker
         name = ACTION_NAMES[worker.action]
+        if worker.action in ('publish', 'pull'):
+            self.transfer_status.emit('失败' if worker.error else '完成')
         if worker.action == "pull":
             self.last_pull = worker.info or {}
         if worker.error:

@@ -16,7 +16,7 @@
             "name": "RPO",
             "byte": true,
             "note": "读保护",
-            "default": 165,
+            "default": 127,
             "options": [
               {"label": "读保护关闭 (芯片数据可读)", "value": 165},
               {"label": "读保护开启 (芯片锁定)",     "value": 127}
@@ -113,7 +113,7 @@
             "name": "RPO",
             "byte": true,
             "note": "读保护",
-            "default": 165,
+            "default": 127,
             "options": [
               {"label": "读保护关闭 (芯片数据可读)", "value": 165},
               {"label": "读保护开启 (芯片锁定)",     "value": 127}

@@ -184,8 +184,9 @@ class ScrollSafeCombo(QComboBox):
 
 class LimitedNumber(QValidator):
     """键入和粘贴都按完整数字限幅，避免超限时只拒绝最后一位。"""
-    def __init__(self, maximum, parent):
+    def __init__(self, maximum, parent, minimum=0):
         super().__init__(parent)
+        self.minimum = minimum
         self.maximum = maximum
 
     def validate(self, text, pos):
@@ -195,14 +196,17 @@ class LimitedNumber(QValidator):
         if len(digits) > len(str(self.maximum)) or int(digits or '0') > self.maximum:
             text = str(self.maximum)
             pos = len(text)
+        elif text and int(digits or '0') < self.minimum:
+            text = str(self.minimum)
+            pos = len(text)
         return self.Acceptable, text, pos
 
 
 class NumberEdit(QLineEdit):
     """无箭头的数字框，清空后离开时恢复上次有效值，避免误写 000。"""
-    def __init__(self, maximum, initial=0):
+    def __init__(self, maximum, initial=0, *, minimum=0):
         super().__init__()
-        self.setValidator(LimitedNumber(maximum, self))
+        self.setValidator(LimitedNumber(maximum, self, minimum))
         self.textChanged.connect(self._remember)
         self.editingFinished.connect(lambda: self.setValue(self.value()))
         self.setValue(initial)
@@ -210,11 +214,12 @@ class NumberEdit(QLineEdit):
     def _remember(self, text):
         if text and text.isascii() and text.isdigit():
             digits = text.lstrip('0') or '0'
-            maximum = self.validator().maximum
-            self._value = maximum if len(digits) > len(str(maximum)) else min(int(digits), maximum)
+            bounds = self.validator()
+            value = bounds.maximum if len(digits) > len(str(bounds.maximum)) else int(digits)
+            self._value = max(bounds.minimum, min(value, bounds.maximum))
 
     def setValue(self, value):
-        self.setText(str(max(0, min(value, self.validator().maximum))))
+        self.setText(str(max(self.validator().minimum, min(value, self.validator().maximum))))
 
     def value(self):
         return self._value
@@ -273,8 +278,9 @@ class OptIncludeSwitch(QCheckBox):
 
 
 class DAPLinkManager(ScreenFitMixin, QMainWindow):
-    def __init__(self, *, device=None, auto_connect=True):
+    def __init__(self, *, device=None, auto_connect=True, no_disk=False):
         super().__init__()
+        self.no_disk = no_disk
         self.device = device if device is not None else DAPLinkDevice()
         self.worker = None
 
@@ -332,7 +338,7 @@ class DAPLinkManager(ScreenFitMixin, QMainWindow):
         self.pages.currentChanged.connect(self._sync_page_buttons)
         self._sync_page_buttons()
         layout.addWidget(self.pages, 1)
-        self.statusBar().showMessage("就绪")
+        self.statusBar().showMessage("" if self.no_disk else "就绪")
 
     def _build_toolbar(self):
         self.toolbar = QToolBar("主工具栏")
@@ -340,7 +346,7 @@ class DAPLinkManager(ScreenFitMixin, QMainWindow):
         self.toolbar.setMovable(False)
 
         self.btn_disk = None
-        if publisher_disk is not None:
+        if not self.no_disk and publisher_disk is not None:
             self.btn_disk = QAction("U盘", self)
             self.btn_disk.triggered.connect(self._on_disk)
             self.toolbar.addAction(self.btn_disk)
@@ -363,10 +369,12 @@ class DAPLinkManager(ScreenFitMixin, QMainWindow):
         self.btn_opt_page.triggered.connect(self._show_opt_page)
         self.toolbar.addAction(self.btn_opt_page)
 
-        self.btn_firmware_upload = QAction("上传升级文件", self)
-        self.btn_firmware_upload.setToolTip("选择烧录器固件 DAPlink.bin，加密后上传到镜像服务，客户凭提取码升级。")
-        self.btn_firmware_upload.triggered.connect(self._on_firmware_upload)
-        self.toolbar.addAction(self.btn_firmware_upload)
+        self.btn_firmware_upload = None
+        if not self.no_disk:
+            self.btn_firmware_upload = QAction("上传升级文件", self)
+            self.btn_firmware_upload.setToolTip("选择烧录器固件 DAPlink.bin，加密后上传到镜像服务，客户凭提取码升级。")
+            self.btn_firmware_upload.triggered.connect(self._on_firmware_upload)
+            self.toolbar.addAction(self.btn_firmware_upload)
 
     def _build_banner(self):
         self.banner = QFrame()
@@ -473,13 +481,10 @@ class DAPLinkManager(ScreenFitMixin, QMainWindow):
         chip_bar.addWidget(self.chk_channel_b, 1, 1)
 
         chip_bar.addWidget(QLabel("烧录次数："), 2, 0)
-        self.chk_quota = QCheckBox("启用次数限制")
-        self.spin_quota = NumberEdit(BURN_QUOTA_MAX, 100)
+        self.spin_quota = NumberEdit(BURN_QUOTA_MAX, 100, minimum=1)
         self.spin_quota.setAccessibleName("烧录次数")
-        self.spin_quota.setToolTip(f"输入 0–{BURN_QUOTA_MAX} 次。0 次表示额度已用尽，不勾选表示不限。")
-        self.chk_quota.toggled.connect(self._update_toolbar_state)
+        self.spin_quota.setToolTip(f"默认 100 次，可设置为 1–{BURN_QUOTA_MAX} 次。")
         chip_bar.addWidget(self.spin_quota, 2, 1)
-        chip_bar.addWidget(self.chk_quota, 2, 2, Qt.AlignLeft)
 
         chip_bar.addWidget(QLabel("镜像号："), 3, 0)
         self.edit_image = NumberEdit(IMAGE_SLOTS - 1)
@@ -704,15 +709,15 @@ class DAPLinkManager(ScreenFitMixin, QMainWindow):
             self.btn_disk.setToolTip("安全弹出U盘，返回烧录器主界面。" if disk_mode else "打开当前烧录器的维护U盘。")
             self.btn_disk.setEnabled(ready or (idle and disk_mode))
         self.btn_load_program.setEnabled(idle)
-        self.btn_firmware_upload.setEnabled(idle)
+        if self.btn_firmware_upload is not None:
+            self.btn_firmware_upload.setEnabled(idle)
         self.btn_inject_program.setEnabled(ready and self.loaded_program is not None and self.current_chip is not None)
         self.cmb_chip.setEnabled(idle)
         opt_enabled = idle and self.current_chip is not None
         self.btn_opt_page.setEnabled(opt_enabled)
         self.opt_page.setEnabled(opt_enabled)
         self.chk_channel_b.setEnabled(idle)
-        self.chk_quota.setEnabled(idle)
-        self.spin_quota.setEnabled(idle and self.chk_quota.isChecked())
+        self.spin_quota.setEnabled(idle)
         self.edit_image.setEnabled(idle)
         self.btn_remote_image.setEnabled(idle and not disk_mode)
         self.edit_image_desc.setEnabled(idle)
@@ -728,7 +733,7 @@ class DAPLinkManager(ScreenFitMixin, QMainWindow):
         self._update_toolbar_state()
 
     def _on_firmware_upload(self):
-        if not self.btn_firmware_upload.isEnabled():
+        if self.btn_firmware_upload is None or not self.btn_firmware_upload.isEnabled():
             return
         from firmware_upload_dialog import FirmwareUploadDialog
 
@@ -775,9 +780,11 @@ class DAPLinkManager(ScreenFitMixin, QMainWindow):
             build_image = lambda: self._build_remote_image(slot)
         device_quota = None
         if was_connected and (self.loaded_program is None or build_image is not None):
-            device_quota = (self.chk_quota.isChecked(), self.spin_quota.value())
+            device_quota = (True, self.spin_quota.value())
         dialog = RemoteImageDialog(slot, self.device, parent=self, build_image=build_image,
                                    device_publish_quota=device_quota)
+        if self.no_disk:
+            dialog.transfer_status.connect(self.statusBar().showMessage)
         # Network/local work stays available, but pulls must start with a known USB target.
         dialog.set_pull_available(job is None and was_connected)
         self._remote_dialog = dialog
@@ -880,13 +887,17 @@ class DAPLinkManager(ScreenFitMixin, QMainWindow):
         self.lbl_status_icon.setStyleSheet("color: #21814d;")
         self.lbl_status_text.setText("已连接")
         self.lbl_status_text.setToolTip("断电后会自动重新连接")
-        self.statusBar().showMessage("烧录器已连接")
+        self._show_detail("烧录器已连接")
 
     def _show_offline(self, text):
         self.lbl_status_icon.setStyleSheet("color: #a36616;")
         self.lbl_status_text.setText(text)
         self.lbl_status_text.setToolTip("")
-        self.statusBar().showMessage(text)
+        self._show_detail(text)
+
+    def _show_detail(self, text):
+        if not self.no_disk:
+            self.statusBar().showMessage(text)
 
     # ── Progress ──
 
@@ -901,7 +912,7 @@ class DAPLinkManager(ScreenFitMixin, QMainWindow):
 
     def _import_phase(self, text):
         self.progress.setRange(0, 0)
-        self.statusBar().showMessage(text)
+        self.statusBar().showMessage("进行中" if self.no_disk else text)
 
     def _transfer_progress(self, current, total):
         pct = current * 100 // total
@@ -925,7 +936,7 @@ class DAPLinkManager(ScreenFitMixin, QMainWindow):
     def _on_reset_opt(self):
         if self.opt_page.isEnabled():
             self._build_opt_ui()
-            self.statusBar().showMessage("已恢复当前芯片的 OPT 默认值。")
+            self._show_detail("已恢复当前芯片的 OPT 默认值。")
 
     def _on_load_opt(self):
         if not self.opt_page.isEnabled():
@@ -941,7 +952,7 @@ class DAPLinkManager(ScreenFitMixin, QMainWindow):
             QMessageBox.warning(self, "OPT 载入失败", str(exc))
             return
         self._build_opt_ui(values)
-        self.statusBar().showMessage(f"已载入 OPT：{Path(file_path).name}")
+        self._show_detail(f"已载入 OPT：{Path(file_path).name}")
 
     def _on_chip_changed(self, index):
         model = self.cmb_chip.itemData(index) or ''
@@ -1126,7 +1137,7 @@ class DAPLinkManager(ScreenFitMixin, QMainWindow):
         note, desc = _note_for_text(self.edit_image_desc.text().strip())
         return self.loaded_program.as_remote_image(
             slot, self.current_model, desc, self.chk_channel_b.isChecked(),
-            self.chk_quota.isChecked(), self.spin_quota.value(),
+            True, self.spin_quota.value(),
             bytes(self._build_opt_bytes()) if self.chk_opt.isChecked() else None,
             note=note or None)
 
@@ -1157,13 +1168,16 @@ class DAPLinkManager(ScreenFitMixin, QMainWindow):
 
     def _import_done(self, ok, msg):
         self.progress.setVisible(False)
-        timings = self.worker.timings if self.worker is not None else {}
-        self.progress.setToolTip("\n".join(f"{phase}：{seconds:.2f} 秒" for phase, seconds in timings.items()))
-        self.statusBar().setToolTip(self.progress.toolTip())
+        if self.no_disk:
+            self.statusBar().showMessage("完成" if ok else "失败")
+        else:
+            timings = self.worker.timings if self.worker is not None else {}
+            self.progress.setToolTip("\n".join(f"{phase}：{seconds:.2f} 秒" for phase, seconds in timings.items()))
+            self.statusBar().setToolTip(self.progress.toolTip())
         if ok:
             ready = (f"加密镜像 {self.worker.slot:03d} 已写入并设为当前镜像。"
                      f"耗时 {self.worker.elapsed:.1f} 秒。")
-            self.statusBar().showMessage(ready + msg)
+            self._show_detail(ready + msg)
             if msg:
                 QMessageBox.warning(self, "注入完成，清理未完成", ready + "\n" + msg)
             else:
@@ -1171,7 +1185,7 @@ class DAPLinkManager(ScreenFitMixin, QMainWindow):
                                         "自动模式检测到芯片后开始烧录；手动模式按中键开始。\n"
                                         "本次烧录次数设置已写入烧录器。")
         else:
-            self.statusBar().showMessage(f"注入失败: {msg}")
+            self._show_detail(f"注入失败: {msg}")
             QMessageBox.warning(self, "注入失败", msg)
         self._set_import_state(False)
 

@@ -103,6 +103,8 @@ def launch(start, expected_class):
                             raise RuntimeError('Manual connection actions still visible')
                         record['selectable_chips'] = choices
                         if expected_class == 'FullWriter':
+                            from _nx_asset_key import EDITION
+                            record['edition'] = EDITION
                             record['usb_disk'] = window.btn_disk is not None
                             disk_actions = [a for a in window.toolbar.actions() if a.text() == 'U盘']
                             if disk_actions != ([window.btn_disk] if record['usb_disk'] else []):
@@ -110,24 +112,55 @@ def launch(start, expected_class):
                             boxes = (window.cmb_chip, window.spin_quota, window.edit_image, window.edit_image_desc)
                             if len({(w.x(), w.width(), w.height()) for w in boxes}) != 1:
                                 raise RuntimeError('Burn settings inputs are not aligned')
+                            quota = window.spin_quota
+                            if hasattr(window, 'chk_quota') or not quota.isEnabled() or quota.value() != 100:
+                                raise RuntimeError('Burn limit must default to 100 without a toggle')
+                            record['burn_limit'] = quota.value()
+                            for typed, bound in [('0', 1), ('100001', 100000)]:
+                                quota.selectAll()
+                                quota.insert(typed)
+                                if quota.value() != bound or quota.text() != str(bound):
+                                    raise RuntimeError('Burn limit out of range')
+                            quota.setValue(100)
+                            record['rpo_defaults'] = {}
+                            for model in ('NX32F001T', 'NX32F002TS', 'NX32F003TS'):
+                                window.cmb_chip.setCurrentText(model)
+                                if (window.cmb_chip.currentText() != model or not window.chk_opt.isChecked()
+                                        or window._build_opt_bytes()[:2] != bytes.fromhex('7f80')):
+                                    raise RuntimeError(f'{model}: read protection disabled by default')
+                                record['rpo_defaults'][model] = window._get_field_value('RPO')
+                            window.cmb_chip.setCurrentIndex(0)
                             window.edit_image.selectAll()
                             window.edit_image.insert('101')
                             if window.edit_image.text() != '99' or window._selected_slot() != 99:
                                 raise RuntimeError('Slot limit mismatch')
+                            record['menu_actions'] = [a.text() for a in window.menuBar().actions()]
+                            if ('镜像服务' in record['menu_actions']) != (EDITION == 'full'):
+                                raise RuntimeError('Wrong image service menu for this edition')
                             if (window.wipe_action not in window.menuBar().actions() or
                                     window.wipe_action.text() != '清空烧录器存储' or
                                     window.wipe_action in window.toolbar.actions()):
                                 raise RuntimeError('Missing full-only storage maintenance menu action')
-                            if (window.btn_firmware_upload not in window.toolbar.actions()
-                                    or not window.btn_firmware_upload.isVisible()
-                                    or not window.btn_remote_image.isVisible()
-                                    or not hasattr(window, 'service_dialog')):
-                                raise RuntimeError('Missing firmware upload or image publishing action')
+                            if not window.btn_remote_image.isVisible() or not hasattr(window, 'service_dialog'):
+                                raise RuntimeError('Missing image publishing action')
                             # Exercise the real menu handlers in the frozen app without any server or device.
                             dialogs = record['publishing_dialogs'] = []
-                            for trigger, controls in (
-                                    (window.btn_firmware_upload.trigger, ('btn_open', 'btn_upload')),
-                                    (window.btn_remote_image.click, ('btn_publish', 'btn_query', 'btn_pull'))):
+                            checks = []
+                            upload = window.btn_firmware_upload
+                            if EDITION == 'nodisk':
+                                if upload is not None or any(a.text() == '上传升级文件' for a in window.toolbar.actions()):
+                                    raise RuntimeError('NoDisk contains firmware upload action')
+                                if window.statusBar().currentMessage():
+                                    raise RuntimeError('NoDisk should start with an empty status bar')
+                                window._import_phase('test phase')
+                                if window.statusBar().currentMessage() != '进行中':
+                                    raise RuntimeError('NoDisk shows detailed download status')
+                            else:
+                                if upload not in window.toolbar.actions() or not upload.isVisible():
+                                    raise RuntimeError('Missing internal firmware upload action')
+                                checks.append((upload.trigger, ('btn_open', 'btn_upload')))
+                            checks.append((window.btn_remote_image.click, ('btn_publish', 'btn_query', 'btn_pull')))
+                            for trigger, controls in checks:
                                 def check_dialog(controls=controls):
                                     dialog = app.activeModalWidget()
                                     if dialog is not None:
