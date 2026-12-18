@@ -5,7 +5,6 @@ import hashlib
 import http.client
 import json
 import os
-import secrets
 import sqlite3
 import struct
 import tempfile
@@ -18,7 +17,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from remote_image_client import ClaimOutcomeUnknown, RemoteImageClient, RemoteImageError, RemoteImageRejected
-from remote_image_server import _code_hash, create_server, load_or_create_key, main
+from remote_image_server import _code_hash, create_server, main
 from remote_image import RemoteImage
 from sealed_image import SealedImage
 
@@ -39,11 +38,10 @@ class ServiceTests(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.db = Path(directory) / "images.sqlite3"
-        self.key = "publisher-only-key"
         self.fleet_key_data = bytes(range(32))
-        self.server = create_server("127.0.0.1", 0, self.db, self.key)
+        self.server = create_server("127.0.0.1", 0, self.db)
         self.url = self.enterContext(running(self.server))
-        self.client = RemoteImageClient(self.url, self.key, sealing_key=self.fleet_key_data)
+        self.client = RemoteImageClient(self.url, sealing_key=self.fleet_key_data)
         self.reader = RemoteImageClient(self.url)
         fixtures = Path(__file__).resolve().parents[3] / "FLASH文件/本地镜像/download/firmware"
         self.image = RemoteImage(slot=17, chip="MM32G0001A", desc="slot 017",
@@ -75,7 +73,7 @@ class ServiceTests(unittest.TestCase):
         page = body.decode()
         for value in (str(self.db.parent), '017', 'app.bin', '&lt;safe&gt;'):
             self.assertIn(value, page)
-        for value in ('<safe>', 'private-code', self.key, base64.b64encode(self.image.encode()).decode()):
+        for value in ('<safe>', 'private-code', base64.b64encode(self.image.encode()).decode()):
             self.assertNotIn(value, page)
         self.assertEqual(self.reader.query(17, 'private-code')['used'], 0)
         for path in ('/publisher.key', '/fleet.key', '/images.sqlite3', '/local/open-folder'):
@@ -117,14 +115,14 @@ class ServiceTests(unittest.TestCase):
             server = create.return_value.__enter__.return_value
             server.handle_request.side_effect = KeyboardInterrupt
             main(['--host', '0.0.0.0', '--port', '18765', '--data-dir', str(data_dir)])
-        key = (data_dir / 'publisher.key').read_text(encoding='ascii').strip()
-        create.assert_called_once_with('0.0.0.0', 18765, data_dir / 'images.sqlite3', key)
+        create.assert_called_once_with('0.0.0.0', 18765, data_dir / 'images.sqlite3')
+        self.assertFalse((data_dir / 'publisher.key').exists())
 
     @unittest.skipUnless(os.name == 'nt', 'Winsock wildcard/specific-address overlap')
     def test_standalone_does_not_take_over_an_existing_port(self):
         with self.assertRaises(OSError):
             create_server('0.0.0.0', self.server.server_port,
-                          self.db.with_name('other.sqlite3'), self.key)
+                          self.db.with_name('other.sqlite3'))
         self.assertFalse(self.db.with_name('other.sqlite3').exists())
 
     def test_publish_query_claim_and_database_persistence(self):
@@ -160,7 +158,7 @@ class ServiceTests(unittest.TestCase):
         self.assertNotIn(hashlib.sha256(self.image.opt).hexdigest(), manifest)
         self.assertEqual((first["limit"], first["used"], first["remaining"]), (2, 1, 1))
         self.server.shutdown()
-        with running(create_server("127.0.0.1", 0, self.db, self.key)) as url:
+        with running(create_server("127.0.0.1", 0, self.db)) as url:
             self.assertEqual(RemoteImageClient(url).query(17, "000023"), first)
 
     def test_publish_sends_only_ciphertext_and_public_summary(self):
@@ -193,7 +191,7 @@ class ServiceTests(unittest.TestCase):
             name: value for name, value in published.items()
             if name not in ("published_at", "limit", "used", "remaining")
         }, package=base64.b64encode(self.image.encode()).decode())
-        headers = {"Content-Type": "application/json", "Authorization": "Bearer " + self.key}
+        headers = {"Content-Type": "application/json"}
         self.assertEqual(self.request("/v5/publish", json.dumps(fields), headers)[0], 400)
         self.assertEqual(self.reader.query(17, "old-code"), published)
 
@@ -204,7 +202,7 @@ class ServiceTests(unittest.TestCase):
 
         published = self.client.publish(self.image, "old-code", 2)
         asset, summary = seal_image(self.image, self.fleet_key_data, uuid4())
-        headers = {"Content-Type": "application/json", "Authorization": "Bearer " + self.key}
+        headers = {"Content-Type": "application/json"}
         for change in (
             {"sealed_suite": "NXS3"}, {"device_id": "0123456789abcdef00112233"}, {"device_id": None},
             {"slot": 18}, {"revision": "0" * 32}, {"checksum": 0},
@@ -236,15 +234,15 @@ class ServiceTests(unittest.TestCase):
 
     def test_bad_replacement_preserves_working_publication(self):
         initial = self.client.publish(self.image, " 038 ", 3)
-        for key in ("", " 038 "):
-            with self.assertRaises(RemoteImageRejected):
-                RemoteImageClient(self.url, key, sealing_key=self.fleet_key_data).publish(self.image, "replacement", 5)
+        for code in ("", " ", "a" * 129, "中" * 43):
+            with self.subTest(code=code), self.assertRaisesRegex(RemoteImageRejected, "提取码"):
+                self.client.publish(self.image, code, 5)
         for limit in (0, -1, True, "1", 2**31):
             with self.subTest(limit=limit), self.assertRaises(RemoteImageRejected):
                 self.client.publish(self.image, "replacement", limit)
         body = json.dumps({"slot": 17, "code": "new", "limit": 1,
                            "package": base64.b64encode(b"invalid package").decode()}).encode()
-        headers = {"Content-Type": "application/json", "Authorization": "Bearer " + self.key}
+        headers = {"Content-Type": "application/json"}
         self.assertEqual(self.request("/v5/publish", body, headers)[0], 400)
         headers["Content-Length"] = str(2**30)
         self.assertEqual(self.request("/v5/publish", b"", headers)[0], 413)
@@ -272,16 +270,20 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual((info["used"], info["remaining"]), (1, 0))
         self.assertEqual(self.reader.query(17, "read"), info)
 
-    def test_publisher_secret_cannot_be_shared_as_an_extraction_code(self):
-        with self.assertRaises(RemoteImageRejected):
-            self.client.publish(self.image, self.key, 1)
-        with self.assertRaises(RemoteImageRejected):
-            self.reader.query(17, self.key)
+    def test_publication_sends_no_authorization_header(self):
+        from remote_image_server import Handler
+        received = []
+        post = Handler.do_POST
 
-    def test_invalid_publisher_key_never_appears_in_client_error(self):
-        with self.assertRaises((ValueError, RemoteImageError)) as rejected:
-            RemoteImageClient(self.url, "test-secret\ninvalid").publish(self.image, "code", 1)
-        self.assertNotIn("test-secret", str(rejected.exception))
+        def record(handler):
+            received.append((handler.path, handler.headers.get("Authorization")))
+            post(handler)
+
+        with patch.object(Handler, "do_POST", record):
+            self.client.publish(self.image, "000123", 1)
+            app = struct.pack("<II", 0x20001000, 0x0800C009) + bytes(range(64))
+            self.client.publish_firmware(app, "DAPlink.bin", "000456")
+        self.assertEqual(received, [("/v5/publish", None), ("/v5/firmware-publish", None)])
 
     def test_incomplete_summary_is_rejected_before_showing_or_claiming(self):
         self.client.publish(self.image, "code", 3)
@@ -313,20 +315,19 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.reader.query(17, "code")["used"], 1)
 
     def test_remote_plain_http_cannot_receive_a_publish(self):
-        remote = RemoteImageClient("http://192.0.2.21:8765", self.key)
+        remote = RemoteImageClient("http://192.0.2.21:8765")
         with self.assertRaisesRegex(ValueError, "HTTPS"):
             remote.publish(self.image, "code", 2)
         from remote_image_server import Handler
         with patch.object(Handler, "address_string", return_value="192.0.2.21"):
-            status, _ = self.request("/v5/publish", "{}", {"Content-Type": "application/json",
-                                                         "Authorization": "Bearer " + self.key})
+            status, _ = self.request("/v5/publish", "{}", {"Content-Type": "application/json"})
         self.assertEqual(status, 403)
 
     def test_invalid_publisher_sealing_key_cannot_replace_a_publication(self):
         original = self.client.publish(self.image, "old", 2)
         for key in (b"", bytes(range(31)), bytes(range(33)), bytes([0xA5]) * 32, "not-bytes"):
             with self.subTest(key=key):
-                publisher = RemoteImageClient(self.url, self.key, sealing_key=key)
+                publisher = RemoteImageClient(self.url, sealing_key=key)
                 with self.assertRaisesRegex(ValueError, "镜像密封密钥"):
                     publisher.publish(self.image, "new", 1)
                 self.assertEqual(self.reader.query(17, "old"), original)
@@ -377,8 +378,7 @@ class ServiceTests(unittest.TestCase):
                 status, body = self.request(f"/{version}/claim", json.dumps(claims), headers)
                 self.assertEqual(status, 409)
                 self.assertNotIn("package", json.loads(body))
-                self.assertEqual(self.request(f"/{version}/publish", json.dumps(publish),
-                                              dict(headers, Authorization="Bearer " + self.key))[0], 409)
+                self.assertEqual(self.request(f"/{version}/publish", json.dumps(publish), headers)[0], 409)
         for invalid in (dict(claims, device_id="0123456789abcdef00112233"),
                         {"slot": 17, "code": "code"}):
             status, body = self.request("/v5/claim", json.dumps(invalid), headers)
@@ -459,39 +459,15 @@ class ServiceTests(unittest.TestCase):
             with self.assertRaisesRegex(ClaimOutcomeUnknown, "program"):
                 RemoteImageClient(url).claim(17, "code", info["revision"])
 
-    def test_default_secret_persists_and_rejects_empty_keys(self):
-        key_file = self.db.parent / "publisher.key"
-        key = load_or_create_key(key_file)
-        self.assertGreaterEqual(len(key), 32)
-        self.assertEqual(key, load_or_create_key(key_file))
-        with self.assertRaises(ValueError):
-            create_server("127.0.0.1", 0, self.db, "")
-        key_file.write_text("", encoding="ascii")
-        with self.assertRaises(ValueError):
-            load_or_create_key(key_file)
-
-    def test_concurrent_first_start_uses_one_complete_key(self):
-        key_file = self.db.parent / "concurrent.key"
-        first_started = threading.Event()
-        release_first = threading.Event()
-        random_token = secrets.token_urlsafe
-
-        def delayed_token(size):
-            if not first_started.is_set():
-                first_started.set()
-                release_first.wait(3)
-            return random_token(size)
-
-        with patch("secrets.token_urlsafe", side_effect=delayed_token):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                first = pool.submit(load_or_create_key, key_file)
-                self.assertTrue(first_started.wait(2))
-                try:
-                    second_key = load_or_create_key(key_file)
-                finally:
-                    release_first.set()
-                self.assertEqual(first.result(2), second_key)
-        self.assertEqual(load_or_create_key(key_file), second_key)
+    def test_cli_ignores_an_invalid_legacy_key(self):
+        legacy = self.db.parent / "publisher.key"
+        legacy.write_bytes(b"\xff")
+        with patch("remote_image_server.MirrorServer.handle_request", side_effect=KeyboardInterrupt) as serve, \
+                patch("builtins.print") as output:
+            main(["--port", "0", "--data-dir", str(self.db.parent)])
+        serve.assert_called_once()
+        self.assertNotIn("publisher.key", str(output.call_args_list))
+        self.assertEqual(legacy.read_bytes(), b"\xff")
 
 
 if __name__ == "__main__":

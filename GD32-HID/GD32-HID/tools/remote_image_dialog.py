@@ -1,6 +1,5 @@
 """对主界面选定的镜像号执行发布、查询和领取。"""
 from datetime import datetime
-import re
 
 from desktop_qt import ScreenFitMixin
 from PyQt5.QtCore import QThread, Qt, pyqtSignal
@@ -13,7 +12,7 @@ from image_details import _summary_lines
 from image_reader import normalize_url
 
 from remote_image import RemoteImage
-from remote_image_client import DEFAULT_KEY_PATH, DEFAULT_URL, RemoteImageClient
+from remote_image_client import DEFAULT_URL, RemoteImageClient, redact_extraction_code
 from remote_image_device import export_image
 from remote_image_flow import pull_image
 
@@ -22,7 +21,7 @@ ACTION_NAMES = {"publish": "推送", "query": "查询", "pull": "拉取"}
 
 
 class RemoteImageWorker(QThread):
-    def __init__(self, action, slot, code, limit, publisher_key, image=None, device=None,
+    def __init__(self, action, slot, code, limit, image=None, device=None,
                  device_publish_quota=None, *, server_url):
         super().__init__()
         self.action = action
@@ -32,7 +31,6 @@ class RemoteImageWorker(QThread):
         self.slot = slot
         self.code = code
         self.limit = limit
-        self.publisher_key = publisher_key
         self.server_url = server_url
         self.info = None
         self.lines = ()
@@ -40,7 +38,7 @@ class RemoteImageWorker(QThread):
 
     def run(self):
         try:
-            client = RemoteImageClient(self.server_url, publisher_key=self.publisher_key)
+            client = RemoteImageClient(self.server_url)
             if self.action == "query":
                 info = client.query(self.slot, self.code)
             elif self.action == "publish":
@@ -55,15 +53,7 @@ class RemoteImageWorker(QThread):
                 self.lines += (info["warning"],)
             self.info = info
         except Exception as exc:
-            message = str(exc) or type(exc).__name__
-            # Only redact credential fields. A numeric code can also be a real
-            # slot number, an offset or the actual charge/remaining count.
-            for labels, secret in ((r"提取码|extraction[ _-]?code|\bcode", self.code),
-                                   (r"发布凭据|发布密钥|publisher[ _-]?key|\bBearer", self.publisher_key)):
-                if secret:
-                    field = rf"""((?:{labels})["']?(?:\s*[:=：]\s*|\s+)["']?){re.escape(secret)}"""
-                    message = re.sub(field, r"\g<1>•••", message, flags=re.IGNORECASE)
-            self.error = message
+            self.error = redact_extraction_code(str(exc) or type(exc).__name__, self.code)
 
 
 class RemoteImageDialog(ScreenFitMixin, QDialog):
@@ -96,7 +86,7 @@ class RemoteImageDialog(ScreenFitMixin, QDialog):
         access = QFormLayout(access_box)
         self.edit_server = QLineEdit(DEFAULT_URL)
         self.edit_server.setPlaceholderText("http://服务器局域网IP:8765")
-        self.edit_server.setToolTip("局域网 IP 支持 HTTP 发布；发布凭据和提取码明文传输，仅用于可信内网。公网使用 HTTPS。")
+        self.edit_server.setToolTip("HTTP 会明文传输提取码，仅限本机和可信内网 IP。公网请使用 HTTPS。")
         access.addRow("服务器地址", self.edit_server)
         self.edit_code = QLineEdit()
         self.edit_code.setPlaceholderText("输入提取码")
@@ -125,13 +115,8 @@ class RemoteImageDialog(ScreenFitMixin, QDialog):
         self.spin_limit.setSuffix(" 次")
         self.spin_limit.setToolTip("每次领取扣 1 次提取额度。程序烧录次数限制取自主界面设置。")
         publish.addRow("允许提取次数", self.spin_limit)
-        self.edit_key = QLineEdit()
-        self.edit_key.setEchoMode(QLineEdit.Password)
-        self.edit_key.setPlaceholderText("仅推送时需要")
-        self.edit_key.setToolTip("填写所选服务器的发布密钥。默认本机服务可自动读取。")
-        publish.addRow("发布凭据", self.edit_key)
         self.btn_publish = QPushButton("推送到服务器")
-        self.btn_publish.setToolTip("将所选来源发布到此镜像号，烧录次数限制取自主界面设置。")
+        self.btn_publish.setToolTip("同号推送会直接覆盖原镜像，并按本次设置重置提取次数。烧录次数限制取自主界面设置。")
         if not self.cmb_source.count():
             hint = "请在主界面加载程序并选择芯片，或连接已保存此镜像的烧录器。"
             self.btn_publish.setToolTip(hint)
@@ -151,21 +136,9 @@ class RemoteImageDialog(ScreenFitMixin, QDialog):
         self.btn_publish.clicked.connect(lambda: self._start("publish"))
         self.btn_close.clicked.connect(self.reject)
         self.edit_code.textChanged.connect(self._update_controls)
-        self.edit_key.textChanged.connect(self._update_controls)
-        self.edit_server.textChanged.connect(self._load_publisher_key)
         self.cmb_source.currentIndexChanged.connect(self._update_controls)
         self.edit_code.setFocus()
-        self._load_publisher_key(self.edit_server.text())
         self._update_controls()
-
-    def _load_publisher_key(self, address):
-        key = ""
-        if address.strip().rstrip("/") == DEFAULT_URL:
-            try:
-                key = DEFAULT_KEY_PATH.read_text(encoding="utf-8").strip()
-            except (OSError, UnicodeError):
-                pass
-        self.edit_key.setText(key)
 
     def _update_controls(self):
         idle = self.worker is None
@@ -175,9 +148,9 @@ class RemoteImageDialog(ScreenFitMixin, QDialog):
         self.btn_pull.setEnabled(ready and self.usb_available)
         source = self.cmb_source.currentData()
         source_ready = source == "local" or (source == "device" and self.usb_available)
-        self.btn_publish.setEnabled(ready and source_ready and bool(self.edit_key.text().strip()))
+        self.btn_publish.setEnabled(ready and source_ready)
         self.cmb_source.setEnabled(idle and self.cmb_source.count() > 1)
-        for control in (self.edit_server, self.edit_code, self.edit_key, self.spin_limit, self.btn_close):
+        for control in (self.edit_server, self.edit_code, self.spin_limit, self.btn_close):
             control.setEnabled(idle)
 
     def set_pull_available(self, available):
@@ -215,11 +188,10 @@ class RemoteImageDialog(ScreenFitMixin, QDialog):
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if answer != QMessageBox.Yes:
                 return
-        key = self.edit_key.text().strip() if action == "publish" else ""
         device = self.device if action == "pull" or source == "device" else None
         quota = self.device_publish_quota if source == "device" else None
         self.worker = RemoteImageWorker(action, self.slot, self.edit_code.text(), self.spin_limit.value(),
-                                        key, image=image, device=device, device_publish_quota=quota,
+                                        image=image, device=device, device_publish_quota=quota,
                                         server_url=server_url)
         self.worker.finished.connect(self._finished, Qt.QueuedConnection)
         self._append(f"正在{ACTION_NAMES[action]}镜像 {self.slot:03d}…")

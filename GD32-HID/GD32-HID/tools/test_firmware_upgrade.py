@@ -64,10 +64,9 @@ class PackageTests(unittest.TestCase):
 class ServiceTests(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())
-        self.key = "publisher-only-key"
-        self.server = create_server("127.0.0.1", 0, Path(directory) / "images.sqlite3", self.key)
+        self.server = create_server("127.0.0.1", 0, Path(directory) / "images.sqlite3")
         self.url = self.enterContext(running(self.server))
-        self.publisher = RemoteImageClient(self.url, self.key, sealing_key=KEY)
+        self.publisher = RemoteImageClient(self.url, sealing_key=KEY)
         self.reader = ImageReader(self.url)
 
     def test_publish_then_download_by_code_only(self):
@@ -96,7 +95,7 @@ class ServiceTests(unittest.TestCase):
         page = self.request("GET", "/")[1].decode()
         for text in ("a2.bin", "b.bin", burn_code(sum(other) & 0xFFFFFFFF)):
             self.assertIn(text, page)
-        for secret in ("code-a", "code-b", self.key, base64.b64encode(package[:48]).decode()):
+        for secret in ("code-a", "code-b", base64.b64encode(package[:48]).decode()):
             self.assertNotIn(secret, page)
 
     def request(self, method, path, body=None, headers=None):
@@ -109,14 +108,13 @@ class ServiceTests(unittest.TestCase):
         finally:
             connection.close()
 
-    def test_publish_requires_key_and_rejects_bad_packages(self):
-        with self.assertRaisesRegex(RemoteImageRejected, "发布密钥"):
-            RemoteImageClient(self.url, "wrong", sealing_key=KEY).publish_firmware(APP, "a.bin", "c")
-        with self.assertRaisesRegex(RemoteImageRejected, "提取码和发布密钥必须不同"):
-            self.publisher.publish_firmware(APP, "a.bin", self.key)
+    def test_publish_rejects_invalid_codes_and_bad_packages(self):
+        for code in ("", " ", "中" * 43):
+            with self.subTest(code=code), self.assertRaisesRegex(RemoteImageRejected, "提取码"):
+                self.publisher.publish_firmware(APP, "a.bin", code)
         with patch.object(RemoteImageClient, "_exchange", side_effect=AssertionError("unexpected network request")), \
                 self.assertRaisesRegex(ValueError, "HTTPS"):
-            RemoteImageClient("http://192.0.2.1:8765", self.key, sealing_key=KEY).publish_firmware(
+            RemoteImageClient("http://192.0.2.1:8765", sealing_key=KEY).publish_firmware(
                 APP, "a.bin", "c")
         package, summary = seal_firmware(APP, "a.bin", KEY, uuid.uuid4())
         tampered = package[:-1] + bytes([package[-1] ^ 1])
@@ -124,7 +122,7 @@ class ServiceTests(unittest.TestCase):
         body = json.dumps({"code": "c", "summary": summary,
                            "package": base64.b64encode(tampered).decode()}).encode()
         status, reply = self.request("POST", "/v5/firmware-publish", body,
-                                     {"Content-Type": "application/json", "Authorization": "Bearer " + self.key})
+                                     {"Content-Type": "application/json"})
         self.assertEqual(status, 400)
         self.assertIn("摘要", json.loads(reply)["error"])
         status, _ = self.request("POST", "/v5/firmware-download", json.dumps({"code": "c", "x": 1}).encode(),
@@ -359,8 +357,7 @@ class WindowTests(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.folder = Path(directory)
-        self.key = "publisher-only-key"
-        self.url = self.enterContext(running(create_server("127.0.0.1", 0, self.folder / "db", self.key)))
+        self.url = self.enterContext(running(create_server("127.0.0.1", 0, self.folder / "db")))
 
     def until(self, predicate, seconds=10):
         from PyQt5.QtTest import QTest
@@ -373,7 +370,7 @@ class WindowTests(unittest.TestCase):
         from PyQt5.QtWidgets import QInputDialog
         from customer_writer import CustomerWriter
 
-        RemoteImageClient(self.url, self.key, sealing_key=KEY).publish_firmware(APP, "DAPlink.bin", "fw-1")
+        RemoteImageClient(self.url, sealing_key=KEY).publish_firmware(APP, "DAPlink.bin", "fw-1")
         self.enterContext(patch("customer_writer.upgrade_firmware", offline_upgrade))
         devices = Factory()
         ui = CustomerWriter(device_factory=devices)
@@ -410,7 +407,7 @@ class WindowTests(unittest.TestCase):
         dialog = FirmwareUploadDialog(open_file=lambda: files.pop(0))
         self.addCleanup(dialog.close)
         dialog.edit_server.setText(self.url)
-        dialog.edit_key.setText(self.key)
+        self.assertFalse(hasattr(dialog, "edit_key"))
         dialog.edit_code.setText("fw-code")
         self.assertFalse(dialog.btn_upload.isEnabled())
         dialog.btn_open.click()
@@ -419,7 +416,7 @@ class WindowTests(unittest.TestCase):
         dialog.btn_open.click()
         self.assertEqual(dialog.lbl_code.text(), burn_code(CHECKSUM))
         self.assertTrue(dialog.btn_upload.isEnabled())
-        sealed = lambda url, publisher_key: RemoteImageClient(url, publisher_key, sealing_key=KEY)
+        sealed = lambda url: RemoteImageClient(url, sealing_key=KEY)
         with patch.object(firmware_upload_dialog, "RemoteImageClient", sealed):
             dialog.btn_upload.click()
             self.until(lambda: dialog.worker is None)

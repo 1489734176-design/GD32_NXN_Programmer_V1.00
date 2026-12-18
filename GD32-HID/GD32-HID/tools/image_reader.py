@@ -42,7 +42,7 @@ class ClaimOutcomeUnknown(RemoteImageError):
 
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args):
-        # 发布密钥和提取码仅发送到用户选择的服务。
+        # 提取码仅发送到用户选择的服务。
         return None
 
 
@@ -85,14 +85,12 @@ class ImageReader:
         self.url = normalize_url(url)
         self._opener = build_opener(ProxyHandler({}), _NoRedirect())
 
-    def _request(self, action, payload, extra_headers=None):
-        return self._exchange(action, payload, extra_headers, MAX_JSON_BYTES,
+    def _request(self, action, payload):
+        return self._exchange(action, payload, MAX_JSON_BYTES,
                               lambda message: _check_info(message.get("info"), payload["slot"], action))
 
-    def _exchange(self, action, payload, extra_headers, maximum, check):
+    def _exchange(self, action, payload, maximum, check):
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
-        if extra_headers:
-            headers.update(extra_headers)
         request = Request(f"{self.url}/{PROTOCOL_VERSION}/{action}", method="POST", headers=headers,
                           data=json.dumps(payload, ensure_ascii=True).encode("ascii"))
         try:
@@ -137,7 +135,7 @@ class ImageReader:
 
     def download_firmware(self, code):
         """Fetch the sealed programmer firmware published under this extraction code."""
-        message = self._exchange("firmware-download", {"code": code}, None,
+        message = self._exchange("firmware-download", {"code": code},
                                  FIRMWARE_JSON_BYTES, check_firmware_message)
         info = message["info"]
         try:

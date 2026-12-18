@@ -1,98 +1,30 @@
-# AGENTS.md
+# DAPlink 离线烧录器与 NX Writer
 
-This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
+## 先选对工程和版本
 
-## What this repository is
-
-This is a hand-built **CMSIS-DAP debug probe / standalone (offline) flash programmer** for GD32/STM32/MM32 targets, plus its toolchain. It is a hardware product bundle, not a single software project: it contains multiple Keil MDK-ARM firmware projects, a Python PC host tool, and a flash-algorithm conversion utility. Most subfolders are self-contained, and many exist twice (a working directory plus a same-named `.zip` backup, and often a nested same-named inner folder — e.g. the real files live in `烧录算法转换工具/烧录算法转换工具/` and `GD32-HID/GD32-HID/`).
-
-The product's signature feature is **target chip "encryption" = read protection**: after flashing main Flash, an extended algorithm writes the target's Option Bytes (RDP) so the programmed chip cannot be read back. This is *not* firmware encryption — firmware is stored and transferred in plaintext.
-
-## Repository layout (the parts that matter)
-
-| Path | Role |
+| 任务 | 从这里开始 |
 |---|---|
-| `GD32-HID/GD32-HID/` | **The offline programmer firmware** (GD32F103), OPT-encryption version. This is the main project. |
-| `GD32-HID-标准FLM/GD32-HID/` | Same programmer, standard version **without** OPT encryption. Diff against `GD32-HID/` to see what the encryption feature adds. |
-| `Bootloader/Bootloader/` | Bootloader for the programmer's GD32; main app runs at Flash offset `0xC000`. |
-| `烧录算法转换工具/烧录算法转换工具/` | `.FLM` → C/`.bin` flash-algorithm converter (`flm2c.py`, `flm2c_opt.py`) + generated algorithms. |
-| `_Template-opt/`, `_Template/` | Keil CMSIS FLM source projects (`FlashPrg.c`) that compile *target-side* flash algorithms. `-opt` adds `ProgramOpt`. |
-| `G0001-FLM/` | Another FLM project (MM32G0001); `APP/main.c` is an empty stub — real code is `flash_loader.c`. |
-| `仿真器根目录/仿真器根目录/` | Image of the programmer's on-device SPI-Flash filesystem (`download/`, `update/`, `system/`). |
+| 烧录器应用 | `GD32-HID/GD32-HID/`。看 `DAPlink/src/main.c` 的向量表、任务创建和调度，再看 `USER/APP/run.c` 的 `run_task()`、`mode2()` 和 `channel_burn()`。 |
+| 引导程序 | `Bootloader/Bootloader/`。看 `USER/APP/run.c`、`sealed_update.c`、`secure_update.c`。应用起始地址为 `0x0800C000`。 |
+| 上位机和镜像服务 | 以下 `tools/` 均指 `GD32-HID/GD32-HID/tools/`。按功能看 `full_writer.py`、`customer_writer.py`、`remote_image_*.py` 与 `windows_release/`。 |
+| 算法和参考资料 | `资料/烧录算法转换工具/烧录算法转换工具/`、`资料/_Template-opt/`、`资料/G0001-FLM/APP/flash_loader.c`。标准 FLM 版及旧文件系统镜像只供对照。 |
 
-## Two distinct meanings of "flash algorithm" — do not confuse them
+- 先分清客户程序、烧录器应用、引导程序和上位机。修改指定一端时，检查关联接口，保留其他端的现有行为。区分开发版、客户版和 NoDisk 等发布目标。核对 `windows_release/release_policy.py`、`windows_release/build.py` 和现有配对要求，保留原版本和既有批次。
+- 新版本放独立目录。交付物按角色检查文件清单、版本、目标、校验值和实际路径。禁止把工位私有目录、密钥、原始客户固件或调试数据带进客户包、截图或日志。未明确要求时不重新配对、不发布、不清空设备。
 
-1. **Target-side algorithm** (`_Template-opt/FlashPrg.c`, `G0001-FLM/flash_loader.c`): C code compiled into a CMSIS `.FLM` (an ELF), whose machine code runs *inside the target chip's RAM* to erase/program it. `ProgramOpt()` here is what writes RDP.
-2. **Packaged `.bin` header format** (`flm2c_opt.py` + `USER/ALGO/flash_blob.h`): the offline programmer does not consume `.FLM`. `flm2c_opt.py` parses the FLM ELF and emits a private container = a 14-field header (`program_target_t`) or a 17-field header (`program_target_ext_t`, adds `opt_program`/`opt_addr`/`opt_size`) followed by the raw algorithm blob. The programmer reads this `.bin` from its filesystem and drives it over SWD. The struct layout in `flash_blob.h` must stay byte-compatible with the converter's output.
+## 维护固件、显示和数据格式
 
-## Offline programmer firmware architecture (`GD32-HID/GD32-HID/USER/`)
+- 修改原始 `.c`、`.h` 时，给函数头、参数和改动逻辑加中文注释。逐文件核实编码。当前应用的 `USER/APP/run.c`、`USER/BSP/font.h` 和 `ui_chinese_font.h` 为 UTF-8，Bootloader 的 `USER/APP/run.c`、`USER/BSP/font.h` 与应用 USB 库的 `usbd_custombulk.c/.h` 为 GBK。保留原换行和编码。
+- 两个 Bootloader 目标都直接编入应用目录下的 `USER/BSP/bsp_lcd.c`、`USER/BSP/bsp_spi0_bus.c` 和 `USER/APP/quota_auth.c`。改动这些共用文件时核对应用和两种引导的影响，验证时分别记录目标。
+- 屏幕文字的字节编码与源码编码分开处理。沿 `run.c` → `BSP/bsp_oled.c` → `bsp_lcd.c` 检查。固定中文字形看 `ui_chinese_font.h`，动态说明与文件名看 `tools/note_font.py` 和 `UI_SetDynamicGlyphs()`。按现有 GBK 字节约定核对缺字回退、完整字符换行及边界，区分 NXNF 说明和 NXFN 文件名。开机图路径为 `0:/system/boot_logo.bin`。
+- 烧录流程对照 `USER/DAPlink/SWD_flash.c`、`SWD_host.c`、`SWD_opt.c`。A、B 两通道均有执行逻辑，按 `DAP_config.h` 核对 SWCLK、SWDIO、nRESET，分别为 A 的 PA15、PC10、PC12 和 B 的 PB15、PC6、PC8。核查单通道、双通道、重试与失败退出，不假设 B 始终开启。
+- 区分目标芯片的 OPT/RDP 读保护、烧录资产的封装校验和烧录器自身升级。目标 RAM 执行的 FLM 算法经转换后由设备读取，`flm2c_opt.py` 必须与 `USER/ALGO/flash_blob.h` 的字段顺序、偏移和长度一致。普通头 `program_target_t` 为 14 个字段、56 字节，扩展头 `program_target_ext_t` 为 17 个字段、68 字节，增加 `opt_program`、`opt_addr`、`opt_size`。修改时同时检查两种格式和 `target_opt_program_ext()` 的调用条件。
+- 镜像导入看 `tools/remote_image_device.py` 的 `install_image()`，以及 `USER/APP/` 下的 `image_task.c`、`sealed_asset.c`、`selection_store.c` 和 `burn_quota*.c`。区分显示名、物理文件名、槽位、版本和次数。核对 `0:/download/firmware/` 的算法、`0:/download/bin/` 的程序与可选 `_opt.bin`。覆盖重新导入、切换槽位、校验失败、断电恢复和次数边界，确认失败不会误报成功。
+- 应用的 USB 描述符见 `hidmsccdc/usbd_composite.c`，VID/PID 为 `28E9:128A`。在线 HID 受 `USER/APP/firmware_features.h` 中 `DAP_ONLINE_ENABLE` 控制。常规文件传输走 WinUSB，应用升级从 `tools/firmware_upgrade.py` 的 `upgrade_firmware()` 查到引导端 `USER/APP/sealed_update.h`，核对 `0:/update/DAPlink.nxu` 和结果文件 `0:/update/result.txt`。区分生产引导与维护引导，勿把裸 BIN 拖盘当作量产升级方法。
 
-`DAPlink/src/main.c` in the Keil tree is a **leftover USB-keyboard demo stub** — ignore it. The real firmware lives under `USER/`:
+## 构建和验证
 
-- `APP/run.c` — FreeRTOS task orchestration and the whole UI/flashing state machine. `mode2()` is the flashing flow; `run_task()` sets up tasks. This is the first file to read.
-- `DAPlink/SWD_flash.c` / `SWD_opt.c` / `SWD_host.c` — SWD-driven target flashing. `SWD_opt.c:target_opt_program_ext()` is the OPT-encryption step (writes OPT data into target RAM, then runs the target's `ProgramOpt` via `swd_flash_syscall_exec`).
-- `ALGO/flash_blob.h` — the `program_target_t` / `program_target_ext_t` structs + `PROG_TARGET_EXT_HDR_SIZE = 68`. Foundation for all of the above.
-- `BSP/` — `bsp_key.c` (3 keys, short/long press), `bsp_oled.c`, `font.h`, `bsp_pwr.c`, `bsp_gd25qxx.c` (SPI Flash).
-- `FATFS/` — FatFs over the 8MB GD25QXX SPI Flash, drive `0:`.
-
-### On-device file convention (hardcoded in `run.c` `mode2()`)
-- `0:/download/firmware/<name>` — packaged flash algorithm `.bin`
-- `0:/download/bin/<name>` — target firmware (plaintext)
-- `0:/download/bin/<name>_opt.bin` — OPT/RDP data; only needed for encryption. Name = firmware name with extension replaced by `_opt.bin`.
-
-Extended (encrypting) algorithms are detected at runtime by `fw_size == algo_size + 68`; the blob is then `memmove`'d back 12 bytes so the same code path can treat it as a plain 14-field `program_target_t`.
-
-### USB
-The device enumerates as a composite **HID + WinUSB + CDC** device (`hidmsccdc/usbd_composite.c`), VID `0x28E9` PID `0x128A`. Despite the folder name it does **not** expose a USB mass-storage drive, so files cannot be drag-dropped — they go over the WinUSB bulk protocol via the PC tool.
-
-## Common commands
-
-### Firmware (Keil MDK-ARM — no CLI build in this repo)
-Open the `.uvprojx` in Keil µVision and build there. Key projects:
-- Programmer (encrypting): `GD32-HID/GD32-HID/DAPlink/MDK-ARM/DAPlink.uvprojx` → output `DAPlink.bin`
-- Programmer (standard): `GD32-HID-标准FLM/GD32-HID/DAPlink/MDK-ARM/DAPlink.uvprojx`
-- Bootloader: `Bootloader/Bootloader/DAPlink/MDK-ARM/DAPlink.uvprojx`
-- Target FLM algorithm: `_Template-opt/NewDevice.uvprojx`
-
-To update a physical programmer: rename the built `DAPlink.bin` (or `DAPlink-HID.bin` / `DAPlink-WINUSB.bin`) and place it in the device's `update/` directory, then power-cycle (the bootloader picks it up).
-
-### Flash-algorithm conversion (`烧录算法转换工具/烧录算法转换工具/`)
-```bash
-python flm2c_opt.py MM32G001-OPT.FLM            # → .c + .bin (17-field, Flash+OPT)
-python flm2c_opt.py MM32G001-OPT.FLM --no-opt   # standard 14-field
-python flm2c_opt.py MM32G001-OPT.FLM --dry-run  # preview only
-python flm2c.py <file>.FLM                       # standard converter (14-field only)
-```
-Source: `.FLM` files come from Keil chip DFP packs (`C:\Users\<user>\AppData\Local\Arm\Packs\...\Flash`). `readme.txt` in this folder documents the header format and the required manual `sizeof(...)` edits when using the older `flash_algo.exe` GUI path.
-
-### PC host tool (`GD32-HID/GD32-HID/tools/`)
-Requires Python **3.12** (3.14 alpha segfaults PyQt5) in a local `.venv`:
-```bash
-py -3.12 -m venv .venv
-.venv/Scripts/python -m pip install intelhex pyusb PyQt5 libusb-package
-```
-Run the GUI: `run.bat` (Windows) or `run.sh` (Git Bash) — launches `daplink_manager.py`.
-
-CLI file transfer (`file_transfer.py`) pushes files onto the device's SPI-Flash filesystem over WinUSB:
-```bash
-python file_transfer.py list  /download/bin/
-python file_transfer.py push  firmware.bin /download/bin/firmware.bin
-python file_transfer.py push  algo.bin      /download/firmware/algo.bin
-python file_transfer.py pull  /download/bin/x.bin local.bin
-python file_transfer.py rm    /download/bin/x.bin
-```
-On Windows, first connection needs the WinUSB driver (BOS descriptor, auto on Win8.1+). `enable_bos.py` / `fix_bos.py` / `restore_bos.py` manage that. `opt_config.py` + `chip_config.json` provide per-chip OPT byte definitions to the GUI.
-
-There is no automated test suite; verification is done by flashing real hardware and reading the OLED status codes.
-
-## Editing the device OLED display (frequent request)
-
-- English/digits/status strings: string literals in `USER/APP/run.c` via `OLED_ShowString(...)`. ASCII only.
-- Chinese text: NOT literals — 16×16 dot-matrix arrays `string_1..string_4` in `USER/BSP/font.h`, selected by the `index` arg of `OLED_ShowChinese(x, y, index, len, mode)` (`bsp_oled.c`). Regenerate glyphs with a font-extraction tool (16×16, column-major) and replace the array; add a new `case` in `bsp_oled.c`'s `switch(index)` to add entries.
-- Boot logo: read at runtime from `0:/system/logo.bin` (128×8 = 1024 bytes) — replace the file, no recompile needed.
-
-## Gotchas
-
-- Chinese-comment source files (`run.c`, `font.h`) are **GBK-encoded** — Keil expects GBK; saving as UTF-8 corrupts existing comments. `tools/gbk_edit.py` does safe GBK find/replace on such files.
-- Target channel A SWD pin mapping (GD32F103RCT6 board) is `SWCLK=PA15 SWDIO=PC10 nRESET=PC12` in `USER/DAPlink/DAP_config.h`; channel B pins (`PB15/PC6/PC8`) are defined but not implemented yet.
-- The flashing flow races to grab SWD before the target firmware can disable the debug port (retry loop in `run.c` `mode2()`), and `EraseChip` writes RDP key `0x5AA5` to *un*-protect before mass-erasing a previously encrypted chip.
+- 两个固件工程相对各自目录均为 `DAPlink/MDK-ARM/DAPlink.uvprojx`。**只用 AC5（armcc）**，检查目标 `uAC6=0`、ARMCC V5 和本次构建日志，不用 AC6 或 armclang 替代。应用目标为 `DAPlink`，引导目标为 `DAPlink` 或 `DAPlink-USBDISK`。以工程路径和目标共同识别同名产物。保留引导工程的 `keil_bootloader.py` 构建后处理，模板文件不可直接交付。
+- 上位机使用 `tools/.venv` 的 Python 3.12。Windows 用 `run.bat`，Git Bash 用 `run.sh`，当前都启动 `full_writer.py`。中文路径下注意 Qt 插件路径。按改动选择离线测试，先读入口，部分文件有独立 `main()`，仅跑 unittest 自动发现会漏测。
+- 在 `tools/` 中可用 `.\.venv\Scripts\python.exe -B test_note_font.py` 查字库，用 `.\.venv\Scripts\python.exe -B test_image_protocol.py` 查镜像协议。镜像流程、固件升级、配对与发布另查 `test_remote_image_flow.py`、`test_firmware_upgrade.py`、`test_release_pair.py`、`windows_release/test_release.py`。使用隔离样本和测试目录，不碰工位真实材料。
+- 纯规则或注释变更查差异和编码。涉及硬件时分开报告离线测试、AC5 编译和上板实测。未实测时给出最小复现步骤、屏幕预期、设备状态和失败恢复检查点。

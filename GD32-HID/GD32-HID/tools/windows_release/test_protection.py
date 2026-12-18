@@ -93,9 +93,9 @@ class ProtectionTests(unittest.TestCase):
         self.assertEqual(roles, ['full', 'nodisk'])
         self.assertEqual(args.reuse_bootloader, ROOT / '工位私有/nx-writer-internal/NX-Bootloader.bin')
         self.assertEqual(RELEASE['full'] / (policy.NAMES['full'] + '.exe'),
-                         ROOT / '工位私有/nx-writer-internal/NX-Writer.exe')
+                         ROOT / 'output/NX-Writer-免发布凭证/NX-Writer.exe')
         self.assertEqual(RELEASE['nodisk'] / (policy.NAMES['nodisk'] + '.exe'),
-                         ROOT / 'output/nx-writer-protected/NX-Writer-NoDisk.exe')
+                         ROOT / 'output/NX-Writer-免发布凭证/NX-Writer-NoDisk.exe')
 
     def test_nodisk_keeps_image_publishing_without_disk_or_firmware_upload(self):
         for role in ('full', 'nodisk'):

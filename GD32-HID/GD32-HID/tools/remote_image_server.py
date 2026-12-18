@@ -6,11 +6,10 @@ import hmac
 import ipaddress
 import json
 import os
-import secrets
 import signal
 import socket
 import sqlite3
-import tempfile
+import sys
 import threading
 from contextlib import closing
 from datetime import datetime, timezone
@@ -24,7 +23,7 @@ from firmware_package import burn_code, check_package
 from firmware_package import validate_summary as validate_firmware_summary
 from image_reader import MAX_JSON_BYTES, MAX_SEALED_BYTES, PROTOCOL_VERSION
 from remote_image import validate_summary
-from remote_image_client import DEFAULT_KEY_PATH, allows_http_publish, validate_publisher_key
+from remote_image_client import allows_http_publish
 from sealed_image import ASSET_ROLES, SEALED_SUITE, SealedImage, revision_bytes
 
 
@@ -376,8 +375,6 @@ class Handler(BaseHTTPRequestHandler):
             raise Rejected(400, "镜像号必须在 000 至 099 之间")
         code = _code_bytes(request.get("code"))
         if publish:
-            if hmac.compare_digest(b"Bearer " + code, self.server.publisher_auth):
-                raise Rejected(400, "提取码和发布密钥必须不同")
             return self.server.store.publish(slot, code, request)
         if action == "query":
             if set(request) != {"slot", "code"}:
@@ -401,18 +398,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise Rejected(404, "未知的镜像服务接口")
             publish = action in ("publish", "firmware-publish")
             firmware = action in FIRMWARE_ACTIONS
-            if publish:
-                if not allows_http_publish(self.address_string()):
-                    raise Rejected(403, "仅允许本机、局域网 IP 或本机 HTTPS 反向代理发布")
-                bearer = self.headers.get("Authorization", "").encode("latin-1")
-                if not hmac.compare_digest(bearer, self.server.publisher_auth):
-                    raise Rejected(403, "发布密钥缺失或错误")
+            if publish and not allows_http_publish(self.address_string()):
+                raise Rejected(403, "仅允许本机、局域网 IP 或本机 HTTPS 反向代理发布")
             if firmware:
                 request = self.read_json(FIRMWARE_JSON_BYTES if publish else 4096)
                 code = _code_bytes(request.get("code"))
                 if publish:
-                    if hmac.compare_digest(b"Bearer " + code, self.server.publisher_auth):
-                        raise Rejected(400, "提取码和发布密钥必须不同")
                     result = self.server.store.publish_firmware(code, request)
                 else:
                     if set(request) != {"code"}:
@@ -486,13 +477,11 @@ class MirrorServer(ThreadingHTTPServer):
         super().server_close()
 
 
-def create_server(host, port, db_path, publisher_key):
-    validate_publisher_key(publisher_key)
+def create_server(host, port, db_path):
     server = MirrorServer((host, port))
     try:
         server.server_bind()
         server.store = ImageStore(db_path)
-        server.publisher_auth = ("Bearer " + publisher_key).encode("ascii")
         server.server_activate()
     except BaseException:
         server.server_close()
@@ -500,33 +489,11 @@ def create_server(host, port, db_path, publisher_key):
     return server
 
 
-def load_or_create_key(path):
-    path = Path(path)
-    if not path.exists():
-        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        fd, staging = tempfile.mkstemp(prefix=".publisher-", dir=path.parent)
-        try:
-            with os.fdopen(fd, "w", encoding="ascii") as output:
-                output.write(secrets.token_urlsafe(32) + "\n")
-                output.flush()
-                os.fsync(output.fileno())
-            # 完整写出后才发布。并行启动只能成功创建一次。
-            if os.name == "nt":
-                os.rename(staging, path)
-            else:
-                os.link(staging, path)
-        except FileExistsError:
-            pass
-        finally:
-            Path(staging).unlink(missing_ok=True)
-    key = path.read_text(encoding="ascii").rstrip("\r\n")
-    validate_publisher_key(key)
-    return key
-
-
 def default_data_dir():
     if os.name == "nt":
-        return DEFAULT_KEY_PATH.parent
+        if getattr(sys, "frozen", False):
+            return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "NX Writer" / "service"
+        return Path(__file__).resolve().parent / ".remote_image_service"
     xdg_data_home = Path(os.environ.get("XDG_DATA_HOME", ""))
     if not xdg_data_home.is_absolute():
         xdg_data_home = Path.home() / ".local" / "share"
@@ -539,7 +506,7 @@ def main(argv=None):
                         help="监听 IPv4 地址，默认 127.0.0.1，0.0.0.0 监听所有 IPv4 接口")
     parser.add_argument("--port", type=int, default=SERVICE_PORT, help="监听端口，默认 8765")
     parser.add_argument("--data-dir", type=Path,
-                        help="本地密钥和数据库目录")
+                        help="镜像数据库目录")
     args = parser.parse_args(argv)
     if not 0 <= args.port <= 65535:
         parser.error("监听端口必须在 0 至 65535 之间")
@@ -551,13 +518,12 @@ def main(argv=None):
 
     try:
         data_dir = (args.data_dir or default_data_dir()).expanduser().resolve()
-        key_path = data_dir / "publisher.key"
-        key = load_or_create_key(key_path)
-        with create_server(str(args.host), args.port, data_dir / "images.sqlite3", key) as server:
+        with create_server(str(args.host), args.port, data_dir / "images.sqlite3") as server:
             previous_handler = signal.signal(signal.SIGTERM, stop) if os.name == "posix" else None
             try:
                 print(f"镜像服务监听 http://{args.host}:{server.server_port}  (Ctrl+C 结束)", flush=True)
-                print(f"发布密钥文件 {key_path}", flush=True)
+                print(f"数据目录 {data_dir}", flush=True)
+                print("允许直接发布和覆盖镜像及升级固件，请仅向可信设备开放发布接口。", flush=True)
                 while not stopping:
                     server.handle_request()
             finally:

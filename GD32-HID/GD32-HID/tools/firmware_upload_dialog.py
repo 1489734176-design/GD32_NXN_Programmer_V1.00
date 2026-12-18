@@ -1,7 +1,6 @@
 """Upload a sealed programmer firmware (DAPlink.bin) to the image service."""
 from datetime import datetime
 from pathlib import Path
-import re
 
 from desktop_qt import ScreenFitMixin
 from PyQt5.QtCore import QThread, Qt
@@ -11,29 +10,22 @@ from PyQt5.QtWidgets import (QDialog, QFileDialog, QFormLayout, QGroupBox, QHBox
 
 from firmware_package import APP_LIMIT, burn_code, check_app_binary, display_name
 from image_reader import normalize_url
-from remote_image_client import DEFAULT_KEY_PATH, DEFAULT_URL, RemoteImageClient
+from remote_image_client import DEFAULT_URL, RemoteImageClient, redact_extraction_code
 
 
 class FirmwareUploadWorker(QThread):
-    def __init__(self, server_url, publisher_key, code, app, name):
+    def __init__(self, server_url, code, app, name):
         super().__init__()
-        self.server_url, self.publisher_key, self.code = server_url, publisher_key, code
+        self.server_url, self.code = server_url, code
         self.app, self.name = app, name
         self.info, self.error = None, ""
 
     def run(self):
         try:
-            client = RemoteImageClient(self.server_url, publisher_key=self.publisher_key)
+            client = RemoteImageClient(self.server_url)
             self.info = client.publish_firmware(self.app, self.name, self.code)
         except Exception as exc:
-            message = str(exc) or type(exc).__name__
-            # Same redaction as the image dialog: only labelled credential fields.
-            for labels, secret in ((r"提取码|extraction[ _-]?code|\bcode", self.code),
-                                   (r"发布凭据|发布密钥|publisher[ _-]?key|\bBearer", self.publisher_key)):
-                if secret:
-                    field = rf"""((?:{labels})["']?(?:\s*[:=：]\s*|\s+)["']?){re.escape(secret)}"""
-                    message = re.sub(field, r"\g<1>•••", message, flags=re.IGNORECASE)
-            self.error = message
+            self.error = redact_extraction_code(str(exc) or type(exc).__name__, self.code)
 
 
 class FirmwareUploadDialog(ScreenFitMixin, QDialog):
@@ -79,13 +71,8 @@ class FirmwareUploadDialog(ScreenFitMixin, QDialog):
         upload = QFormLayout(upload_box)
         self.edit_server = QLineEdit(DEFAULT_URL)
         self.edit_server.setPlaceholderText("http://服务器局域网IP:8765")
-        self.edit_server.setToolTip("局域网 IP 支持 HTTP 发布；发布凭据和提取码明文传输，仅用于可信内网。公网使用 HTTPS。")
+        self.edit_server.setToolTip("HTTP 会明文传输提取码，仅限本机和可信内网 IP。公网请使用 HTTPS。")
         upload.addRow("服务器地址", self.edit_server)
-        self.edit_key = QLineEdit()
-        self.edit_key.setEchoMode(QLineEdit.Password)
-        self.edit_key.setPlaceholderText("所选服务器的发布密钥")
-        self.edit_key.setToolTip("默认本机服务可自动读取。")
-        upload.addRow("发布凭据", self.edit_key)
         self.edit_code = QLineEdit()
         self.edit_code.setPlaceholderText("输入提取码")
         self.edit_code.setToolTip("客户凭此提取码升级。同一提取码重新上传会覆盖原固件。最多 128 个 UTF-8 字节。")
@@ -104,31 +91,19 @@ class FirmwareUploadDialog(ScreenFitMixin, QDialog):
         self.btn_upload.clicked.connect(self._start)
         self.btn_close.clicked.connect(self.reject)
         self.edit_code.textChanged.connect(self._update_controls)
-        self.edit_key.textChanged.connect(self._update_controls)
-        self.edit_server.textChanged.connect(self._load_publisher_key)
-        self._load_publisher_key(self.edit_server.text())
         self._update_controls()
 
     def _ask_file(self):
         path, _ = QFileDialog.getOpenFileName(self, "选择烧录器固件", "", "烧录器固件 (*.bin);;所有文件 (*)")
         return path
 
-    def _load_publisher_key(self, address):
-        key = ""
-        if address.strip().rstrip("/") == DEFAULT_URL:
-            try:
-                key = DEFAULT_KEY_PATH.read_text(encoding="utf-8").strip()
-            except (OSError, UnicodeError):
-                pass
-        self.edit_key.setText(key)
-
     def _update_controls(self):
         idle = self.worker is None
         code = self.edit_code.text()
         ready = (idle and self.app is not None and bool(code.strip())
-                 and len(code.encode("utf-8")) <= 128 and bool(self.edit_key.text().strip()))
+                 and len(code.encode("utf-8")) <= 128)
         self.btn_upload.setEnabled(ready)
-        for control in (self.btn_open, self.edit_server, self.edit_code, self.edit_key, self.btn_close):
+        for control in (self.btn_open, self.edit_server, self.edit_code, self.btn_close):
             control.setEnabled(idle)
 
     def _append(self, message):
@@ -173,8 +148,7 @@ class FirmwareUploadDialog(ScreenFitMixin, QDialog):
         except ValueError:
             self._append("请输入有效的 HTTP 或 HTTPS 服务器地址。")
             return
-        self.worker = FirmwareUploadWorker(server_url, self.edit_key.text().strip(),
-                                           self.edit_code.text(), self.app, self.app_name)
+        self.worker = FirmwareUploadWorker(server_url, self.edit_code.text(), self.app, self.app_name)
         self.worker.finished.connect(self._finished, Qt.QueuedConnection)
         self._append(f"正在加密并上传 {self.app_name}…")
         self._update_controls()

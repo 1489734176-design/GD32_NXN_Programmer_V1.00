@@ -1,4 +1,4 @@
-"""Offscreen GUI and loopback HTTP tests with an isolated key, DB and port."""
+"""Offscreen GUI and loopback HTTP tests with an isolated DB and port."""
 import http.client
 import io
 import os
@@ -34,7 +34,7 @@ class FullWriterTests(unittest.TestCase):
         import full_writer as writer
         self.writer = writer
         self.key = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'data' / 'publisher.key'
-        self.enterContext(patch.object(client, 'DEFAULT_KEY_PATH', self.key))
+        self.enterContext(patch.object(writer, 'default_data_dir', return_value=self.key.parent))
         self.assertEqual(writer.SERVICE_PORT, urlsplit(client.DEFAULT_URL).port)
         # Port zero delegates port allocation to the OS; no tests take over port 8765.
         self.enterContext(patch.object(writer, 'SERVICE_PORT', 0))
@@ -97,7 +97,7 @@ class FullWriterTests(unittest.TestCase):
                     panel.lan.setChecked.assert_not_called()
                     window.return_value._show_service.assert_not_called()
 
-    def test_publish_stop_and_restart_preserve_key_and_publication(self):
+    def test_publish_and_restart_preserve_publication_without_creating_key(self):
         url = self.start()
         self.assertEqual(urlsplit(url).hostname, '127.0.0.1')
         self.assertEqual(self.panel.addresses.count(), 1)
@@ -105,10 +105,9 @@ class FullWriterTests(unittest.TestCase):
         self.assertFalse(self.panel.start_button.isEnabled())
         self.assertTrue(self.panel.stop_button.isEnabled())
         self.assertTrue(self.key.with_name('images.sqlite3').is_file())
-        key = self.key.read_text('ascii').strip()
-        self.assertNotIn(key, self.panel.status.text())
+        self.assertFalse(self.key.exists())
         image = make_image()
-        published = client.RemoteImageClient(url, key, sealing_key=bytes(range(32))).publish(image, '012', 3)
+        published = client.RemoteImageClient(url, sealing_key=bytes(range(32))).publish(image, '012', 3)
         self.stop()
         self.assertFalse(self.panel.copy_button.isEnabled())
         self.assertTrue(self.panel.lan.isEnabled())
@@ -116,18 +115,18 @@ class FullWriterTests(unittest.TestCase):
         with patch.object(self.writer, 'SERVICE_PORT', urlsplit(url).port):
             self.assertEqual(self.start(), url)
         self.assertEqual(client.RemoteImageClient(url).query(image.slot, '012'), published)
-        self.assertEqual(self.key.read_text('ascii').strip(), key)
+        self.assertFalse(self.key.exists())
 
     def test_existing_service_survives_start_conflict_and_window_close(self):
         external_dir = self.key.parent.parent
-        external = self.enterContext(create_server('127.0.0.1', 0, external_dir / 'external.db', 'external-key'))
+        external = self.enterContext(create_server('127.0.0.1', 0, external_dir / 'external.db'))
         thread = threading.Thread(target=external.serve_forever, kwargs={'poll_interval': 0.02})
         thread.start()
         self.addCleanup(thread.join)
         self.addCleanup(external.shutdown)
         url = f'http://127.0.0.1:{external.server_port}'
         image = make_image()
-        published = client.RemoteImageClient(url, 'external-key', sealing_key=bytes(range(32))).publish(image, '024', 2)
+        published = client.RemoteImageClient(url, sealing_key=bytes(range(32))).publish(image, '024', 2)
         with patch.object(self.writer, 'SERVICE_PORT', external.server_port):
             self.panel.start_button.click()
             self.until(self.panel.start_button.isEnabled)
@@ -145,7 +144,6 @@ class FullWriterTests(unittest.TestCase):
 
         self.window.edit_image.setValue(image.slot)
         with patch.object(remote_dialog, 'DEFAULT_URL', url), \
-             patch.object(remote_dialog, 'DEFAULT_KEY_PATH', self.key), \
              patch.object(remote_dialog.RemoteImageDialog, 'exec_', query):
             self.window._on_remote_image()
         self.assertIn('查询成功', logs[0])
@@ -221,15 +219,15 @@ class FullWriterTests(unittest.TestCase):
         with self.assertRaises(OSError):
             socket.create_connection((addr.hostname, addr.port), timeout=0.3).close()
 
-    def test_bad_key_is_not_replaced_or_reported_verbatim(self):
+    def test_invalid_legacy_key_does_not_affect_service(self):
         self.key.parent.mkdir()
         invalid = b'secret-not-for-the-screen\ninvalid'
         self.key.write_bytes(invalid)
-        self.panel.start_button.click()
-        self.until(self.panel.start_button.isEnabled)
-        self.assertIn('密钥', self.panel.status.text())
+        url = self.start()
         self.assertNotIn('secret-not-for-the-screen', self.panel.status.text())
-        self.assertFalse(self.panel.stop_button.isEnabled())
+        published = client.RemoteImageClient(url, sealing_key=bytes(range(32))).publish(make_image(), '012', 3)
+        self.assertEqual(published['remaining'], 3)
+        self.stop()
         self.assertEqual(self.key.read_bytes(), invalid)
 
 

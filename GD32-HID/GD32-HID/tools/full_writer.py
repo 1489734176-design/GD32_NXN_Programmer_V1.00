@@ -13,8 +13,7 @@ from PyQt5.QtWidgets import (
 )
 
 import publisher_wipe
-import remote_image_client
-from remote_image_server import LOOPBACK, SERVICE_PORT, ImageStore, load_or_create_key
+from remote_image_server import LOOPBACK, SERVICE_PORT, ImageStore, default_data_dir
 from remote_image_server import MirrorServer as _MirrorServer
 
 
@@ -41,7 +40,7 @@ class _ServiceThread(QThread):
         super().__init__(parent)
         self.host = '0.0.0.0' if lan else LOOPBACK
         self.port = SERVICE_PORT
-        self.key_path = remote_image_client.DEFAULT_KEY_PATH
+        self.db_path = default_data_dir() / 'images.sqlite3'
         self.error = ''
 
     def run(self):
@@ -55,15 +54,13 @@ class _ServiceThread(QThread):
                     return
                 if self.isInterruptionRequested():
                     return
-                key = load_or_create_key(self.key_path)
-                server.publisher_auth = ('Bearer ' + key).encode('ascii')
-                server.store = ImageStore(self.key_path.parent / 'images.sqlite3')
+                server.store = ImageStore(self.db_path)
                 server.server_activate()
                 self.listening.emit(server.server_port)
                 while not self.isInterruptionRequested():
                     server.handle_request()
         except (OSError, sqlite3.Error, ValueError):
-            self.error = '启动失败，请检查本机发布密钥、镜像数据库及目录权限。'
+            self.error = '启动失败，请检查镜像数据库及目录权限。'
 
 
 class _ServiceDialog(ScreenFitMixin, QDialog):
@@ -77,7 +74,7 @@ class _ServiceDialog(ScreenFitMixin, QDialog):
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         self.lan = QCheckBox('允许局域网访问（仅限可信网络）')
-        self.lan.setToolTip('勾选后允许局域网查询、领取和凭发布密钥上传；HTTP 明文传输凭据，仅限可信内网。')
+        self.lan.setToolTip('局域网用户可以直接发布和覆盖镜像及升级固件。HTTP 会明文传输提取码，仅限可信内网。')
         layout.addWidget(self.lan)
         row = QHBoxLayout()
         layout.addLayout(row)
@@ -128,7 +125,7 @@ class _ServiceDialog(ScreenFitMixin, QDialog):
             self.addresses.addItems([f'http://{ip}:{port}' for ip in ips])
             if ips:
                 self.addresses.setCurrentIndex(1)  # Default Copy to the first LAN URL.
-                self.status.setText('运行中：允许局域网访问。')
+                self.status.setText('运行中，局域网用户可直接发布和覆盖镜像及升级固件。')
             else:
                 self.status.setText('运行中：未找到局域网 IPv4 地址。下方地址仅供本机使用。')
         else:

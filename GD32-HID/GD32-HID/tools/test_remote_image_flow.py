@@ -28,8 +28,8 @@ class TransferTests(unittest.TestCase):
         self.flow = remote_image_flow
         folder = self.enterContext(tempfile.TemporaryDirectory())
         self.db = Path(folder) / 'images.sqlite3'
-        url = self.enterContext(running(create_server('127.0.0.1', 0, self.db, 'publisher')))
-        self.publisher = RemoteImageClient(url, 'publisher', sealing_key=bytes(range(32)))
+        url = self.enterContext(running(create_server('127.0.0.1', 0, self.db)))
+        self.publisher = RemoteImageClient(url, sealing_key=bytes(range(32)))
         self.customer = RemoteImageClient(url)
         self.image = RemoteImage(12, 'MM32G0001A', 'local task', '012_demo.bin',
                                  'loader.bin', True, True, 42, PROGRAM, ALGORITHM, OPT)

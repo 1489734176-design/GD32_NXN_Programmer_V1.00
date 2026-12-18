@@ -145,6 +145,7 @@ def launch(start, expected_class):
                                 raise RuntimeError('Missing image publishing action')
                             # Exercise the real menu handlers in the frozen app without any server or device.
                             dialogs = record['publishing_dialogs'] = []
+                            record['publisher_key_fields'] = []
                             checks = []
                             upload = window.btn_firmware_upload
                             if EDITION == 'nodisk':
@@ -164,8 +165,10 @@ def launch(start, expected_class):
                                 def check_dialog(controls=controls):
                                     dialog = app.activeModalWidget()
                                     if dialog is not None:
+                                        if hasattr(dialog, 'edit_key'):
+                                            record['publisher_key_fields'].append(type(dialog).__name__)
                                         if all(hasattr(dialog, name) and getattr(dialog, name).isVisible()
-                                               for name in controls):
+                                               for name in (*controls, 'edit_server', 'edit_code')):
                                             dialogs.append(type(dialog).__name__)
                                         dialog.reject()
 

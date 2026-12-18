@@ -48,9 +48,8 @@ class OfflinePublicationTest(unittest.TestCase):
     def setUp(self):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch("publisher_secret.load_sealing_key", return_value=FLEET_KEY))
-        self.url = self.enterContext(running(create_server("127.0.0.1", 0, self.folder / "db", "publisher")))
+        self.url = self.enterContext(running(create_server("127.0.0.1", 0, self.folder / "db")))
         self.enterContext(patch.object(remote_ui, "DEFAULT_URL", self.url))
-        self.enterContext(patch.object(remote_ui, "DEFAULT_KEY_PATH", self.folder / "unused-key"))
         self.window = host.DAPLinkManager(auto_connect=False)
         self.addCleanup(self.window.close)
 
@@ -58,7 +57,6 @@ class OfflinePublicationTest(unittest.TestCase):
         logs = []
 
         def run_dialog(dialog):
-            dialog.edit_key.setText("publisher")
             dialog.edit_code.setText("020927")
             dialog.spin_limit.setValue(1)
             for button in (dialog.btn_publish, dialog.btn_query):
@@ -162,7 +160,7 @@ class OfflinePublicationTest(unittest.TestCase):
     def test_pull_keeps_original_name_and_initializes_new_batch_despite_device_collision(self):
         image = LoadedProgram("BLDC-6Step.bin", b"\x03\x12").as_remote_image(
             9, "MM32G0001A", "32", True, True, 100, b"\x7f\x80")
-        RemoteImageClient(self.url, "publisher").publish(image, "020927", 1)
+        RemoteImageClient(self.url).publish(image, "020927", 1)
         target = MemoryProbe()
         image_info = target.image_info
         target.image_info = lambda: dict(image_info(), display_name=True)

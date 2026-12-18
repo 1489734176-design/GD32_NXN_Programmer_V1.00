@@ -20,13 +20,14 @@ from release_policy import (BOOTLOADER_NAME, LICENSE_PUBLIC_MODULE, NAMES, REQUI
 HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parent
 ROOT = TOOLS.parents[2]
-RELEASE = {'full': ROOT / '工位私有/nx-writer-internal',
-           'nodisk': ROOT / 'output/nx-writer-protected',
+WRITER_RELEASE = ROOT / 'output/NX-Writer-免发布凭证'
+RELEASE = {'full': WRITER_RELEASE,
+           'nodisk': WRITER_RELEASE,
            'customer': ROOT / 'output/nx-unbound-image-release/customer',
            'commercial': ROOT / 'output/nx-writer-commercial'}
 EVIDENCE = ROOT / 'output/nx-writer-windows-smoke/protected'
 WORK = ROOT / '工位私有/nx-build'
-PRIVATE_BOOT = RELEASE['full'] / BOOTLOADER_NAME
+PRIVATE_BOOT = ROOT / '工位私有/nx-writer-internal' / BOOTLOADER_NAME
 
 sys.path.insert(1, str(TOOLS))
 from publisher_secret import BOOT_MARKER, FLEET_RECORD_OFFSET, pair_bootloader, read_paired_bootloader
@@ -136,6 +137,7 @@ def verify(role, exe, work, evidence, env, sealing_key, modulus, smoke_license, 
         dialogs = ['FirmwareUploadDialog', 'RemoteImageDialog'] if role == 'full' else ['RemoteImageDialog']
         if (actual.get('firmware_check') != hashlib.sha256(firmware).hexdigest()
                 or actual.get('edition') != role or actual.get('publishing_dialogs') != dialogs
+                or actual.get('publisher_key_fields') != []
                 or actual.get('usb_disk') != (role == 'full')):
             raise RuntimeError(f'{role}: wrong disk, firmware or image publishing configuration')
     if not (actual['assets'] == archive['assets']
@@ -270,11 +272,12 @@ def main(argv=None):
         if not args.verify_only and not args.stage_only:
             if 'full' in roles:
                 released_full = RELEASE['full'] / (NAMES['full'] + '.exe')
-                if PRIVATE_BOOT.exists() or released_full.exists():
+                legacy_full = PRIVATE_BOOT.with_name(released_full.name)
+                if PRIVATE_BOOT.exists() or released_full.exists() or legacy_full.exists():
                     if not PRIVATE_BOOT.is_file() or PRIVATE_BOOT.read_bytes() != boot:
                         raise RuntimeError('A different internal pair exists. Use --stage-only for the new pair.')
                 else:
-                    RELEASE['full'].mkdir(parents=True, exist_ok=True)
+                    PRIVATE_BOOT.parent.mkdir(parents=True, exist_ok=True)
                     with PRIVATE_BOOT.open('xb') as stream:
                         stream.write(boot)
                 log['paired_bootloader'] = str(PRIVATE_BOOT)

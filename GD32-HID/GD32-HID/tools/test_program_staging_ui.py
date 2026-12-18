@@ -144,7 +144,6 @@ class ProgramStagingTests(unittest.TestCase):
 
         def session(dialog):
             dialog.edit_code.setText('1234')
-            dialog.edit_key.setText('test')
             with patch.object(QMessageBox, 'question', return_value=QMessageBox.No):
                 dialog.btn_pull.click()
             with patch.object(QMessageBox, 'question', return_value=QMessageBox.Yes):

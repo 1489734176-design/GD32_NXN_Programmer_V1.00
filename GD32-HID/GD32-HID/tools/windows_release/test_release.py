@@ -84,13 +84,13 @@ from remote_image_server import create_server
 assert importlib.util.find_spec('publisher_secret') is None
 assert importlib.util.find_spec('publisher_seal') is None
 request = json.load(sys.stdin)
-with create_server('127.0.0.1', 0, Path(sys.argv[2]), 'test-publisher') as server:
+with create_server('127.0.0.1', 0, Path(sys.argv[2])) as server:
     thread = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.02})
     thread.start()
     try:
         url = f'http://127.0.0.1:{server.server_port}'
         publish = Request(url + '/v5/firmware-publish', data=json.dumps(request).encode(),
-                          headers={'Authorization': 'Bearer test-publisher', 'Content-Type': 'application/json'})
+                          headers={'Content-Type': 'application/json'})
         with urlopen(publish, timeout=3) as response:
             assert json.load(response)['info']['downloads'] == 0
         package, info = ImageReader(url).download_firmware(request['code'])

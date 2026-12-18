@@ -4,8 +4,10 @@
 
 | 文件（相对于仓库根目录） | 使用范围 | 维护 U 盘 |
 | --- | --- | --- |
-| `工位私有/nx-writer-internal/NX-Writer.exe` | 开发内部 | 有开关，设备须使用同配对的 U 盘调试引导 |
-| `output/nx-writer-protected/NX-Writer-NoDisk.exe` | 客户交付 | 无开关，不打包维护 U 盘模块 |
+| `output/NX-Writer-免发布凭证/NX-Writer.exe` | 开发内部 | 有开关，设备须使用同配对的 U 盘调试引导 |
+| `output/NX-Writer-免发布凭证/NX-Writer-NoDisk.exe` | 客户交付 | 无开关，不打包维护 U 盘模块 |
+
+原有凭证版保留在 `工位私有/nx-writer-internal/NX-Writer.exe` 和 `output/nx-writer-protected/NX-Writer-NoDisk.exe`。默认构建仅更新上表中的两份免凭证版程序。需要验证发布凭证时，请使用原版镜像服务。
 
 两版都保留本地下载、OPT 配置、云端镜像推送、查询、拉取和清空烧录器存储。仅开发内部版在顶部菜单显示「镜像服务」。清空操作不可撤销。客户版可通过 USB 正常连接烧录器。
 
@@ -15,8 +17,9 @@
 
 ## 交付前核对
 
-- 只向客户提供表中的 NoDisk 文件。旧的 `batch-001` 版本和对应引导不用于本次交付。不要随 EXE 发送工位文件、开发版、构建目录或服务器发布凭据。
-- 开发内部版的「上传升级文件」用于向镜像服务器发布烧录器主程序。推送镜像和上传升级文件仍需所选服务器的发布凭据。此前按提取码领取升级包的 NX Image Client 是独立工具。
+- 只向客户提供表中的 NoDisk 文件。旧的 `batch-001` 版本和对应引导不用于本次交付。不要随 EXE 发送工位文件、开发版或构建目录。
+- 开发内部版的「上传升级文件」用于向镜像服务器发布烧录器主程序。两版推送镜像和开发内部版上传升级文件都只需设置提取码。同号镜像直接覆盖并重置提取次数，升级文件按相同提取码覆盖。此前按提取码领取升级包的 NX Image Client 是独立工具。
+- 先停止旧服务，使用新版开发内部版启动内置服务或部署[新版独立服务](../镜像服务部署.md)。只向可信设备开放发布接口。旧服务仍会要求发布凭证，新服务会忽略旧凭证文件。
 - 两版使用 AES-256-GCM 保护内置算法、芯片配置、开机图和配对材料，关键处理模块编译为本机扩展。离线运行仍需在本机使用配对材料，增强保护能提高提取难度，无法完全阻止逆向提取。客户设备应使用不开放维护 U 盘的出厂引导。开发版的按钮不能让出厂引导提供维护盘。
 - 若旧窗口还在运行，关闭后从表中路径重新打开。离线检查不会操作实物。上板时用开发设备检查维护盘打开与弹出，在出厂设备上检查两版下载、镜像互用和升级包验收。用测试服务器和测试镜像号验证上传与拉取，避免覆盖线上内容。
 
@@ -29,4 +32,4 @@
 & './GD32-HID/GD32-HID/tools/windows_release/build.ps1' -VerifyOnly
 ```
 
-第一条命令构建两版并检查结果，第二条只检查现有 EXE。报告在 `output/nx-writer-windows-smoke/protected/` 的对应运行目录中。检查 `result.json` 中两个文件的路径和 SHA-256，以及两份运行记录中的 `usb_disk`、`publishing_dialogs`、`burn_limit` 和 `rpo_defaults`。
+第一条命令构建两版并检查结果，第二条只检查现有 EXE。报告在 `output/nx-writer-windows-smoke/protected/` 的对应运行目录中。检查 `result.json` 中两个文件的路径和 SHA-256，以及两份运行记录中的 `publisher_key_fields`（应为空列表）、`usb_disk`、`publishing_dialogs`、`burn_limit` 和 `rpo_defaults`。
