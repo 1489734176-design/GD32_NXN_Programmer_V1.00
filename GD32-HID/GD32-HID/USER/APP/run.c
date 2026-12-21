@@ -633,7 +633,9 @@ static void finish_burn_ui(void)
 typedef struct {
     uint8_t slot;
     uint8_t role_flags;
+    uint8_t program_unit;
     uint8_t revision[SEALED_REVISION_SIZE];
+    uint32_t program_size;  /* 已认证的主固件长度（字节），擦除前用于检查目标容量。 */
 } image_asset_group_t;
 
 static FRESULT open_image_asset(sealed_file_t *file, const char *path,
@@ -651,6 +653,7 @@ static void clear_image_plaintext(const image_asset_group_t *group, void *data, 
         while(len--) *p++ = 0;
 }
 
+/* 打开已选主固件，记录经认证的长度、版本和角色，供同一次烧录核对算法与 OPT。 */
 static FRESULT image_asset_group(sealed_file_t *file, const image_record_t *rec,
                                 image_asset_group_t *group)
 {
@@ -665,6 +668,9 @@ static FRESULT image_asset_group(sealed_file_t *file, const image_record_t *rec,
     result = sealed_open(file, path, rec->id, SEALED_ROLE_PROGRAM | group->role_flags, NULL);
     if(result != FR_OK) return result;
     memcpy(group->revision, sealed_revision(file), sizeof(group->revision));
+    group->program_size = sealed_size(file);
+    /* 打包的 001 算法按半字取数，002/003 共用的 0230 算法按整字取数。 */
+    group->program_unit = !strncmp(rec->chip, "MM32G0001A", sizeof(rec->chip)) ? 2U : 4U;
     group->slot = rec->id;
     return sealed_close(file);
 }
@@ -1425,11 +1431,99 @@ static void auto_draw(void)
     draw_main();
 }
 
-/* 统一烧录流程：先检查额度并开启RAM会话，再烧录和校验主固件/OPT；
+/* 主固件缓冲区占用每路 4096 字节的后半段，前半段始终保留算法。 */
+#define BURN_DATA_BYTES  2048U
+
+typedef struct {
+    uint32_t size;
+    uint32_t block;
+    uint32_t count;
+#if SWD_SHUFFLE_ENABLE
+    uint32_t sequence;
+    uint8_t order[(IMAGE_FW_MAX + SEALED_BLOCK_SIZE - 1U) / SEALED_BLOCK_SIZE];
+#endif
+} burn_plan_t;
+
+/* 单通道独占 A，双通道各用自己的表，避免占用工作任务的有限栈空间。 */
+static burn_plan_t g_burn_plan[2];
+
+#if SWD_SHUFFLE_ENABLE
+static void burn_shuffle(uint8_t ch, uint8_t verify)
+{
+    burn_plan_t *plan = &g_burn_plan[ch];
+    uint32_t last = plan->count - 1U;
+    uint32_t i, pick;
+    uint32_t seed = DWT->CYCCNT ^ (++plan->sequence * 0x9E3779B9U) ^ (ch * 0x85EBCA6BU);
+    if(!seed) seed = 1U;
+
+    /* 向量表最后写，断电时尽量不留下指向残缺程序的复位入口。 */
+    for(i = 0; i < last; i++) plan->order[i] = (uint8_t)(i + 1U);
+    plan->order[last] = 0U;
+    for(i = last; i > 1U; i--)
+    {
+        uint8_t tmp = plan->order[i - 1U];
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        pick = seed % i;
+        plan->order[i - 1U] = plan->order[pick];
+        plan->order[pick] = tmp;
+    }
+    /* 校验不复用写入顺序；仅两块时唯一不同的排列是 0、1。 */
+    if(verify && last)
+    {
+        pick = last == 1U ? 0U : 1U + seed % (last - 1U);
+        plan->order[last] = plan->order[pick];
+        plan->order[pick] = 0U;
+    }
+}
+#endif
+
+static uint8_t burn_plan_init(uint8_t ch, const program_target_t *algo, const image_asset_group_t *group)
+{
+    burn_plan_t *plan = &g_burn_plan[ch];
+    uint32_t page = algo->program_buffer_size;
+    uint32_t size = group->program_size;
+    uint32_t mask = group->program_unit - 1U;
+    uint32_t padded = (size + mask) & ~mask;
+    if(!size || size > IMAGE_FW_MAX || !page || ((page | algo->flash_addr) & mask) ||
+       padded > algo->flash_size || algo->flash_addr > 0xFFFFFFFFU - (padded - 1U)) return 0U;
+
+    /* 小页按整页凑到至少一个认证块，使 100 KB 镜像最多需要 200 个块号。 */
+    if(page > BURN_DATA_BYTES) page = BURN_DATA_BYTES;
+    plan->block = ((SEALED_BLOCK_SIZE + page - 1U) / page) * page;
+    plan->size = size;
+    plan->count = (size + plan->block - 1U) / plan->block;
+#if SWD_SHUFFLE_ENABLE
+    if(plan->count > sizeof(plan->order) || plan->count > 256U) return 0U;
+    burn_shuffle(ch, 0U);
+#endif
+    return 1U;
+}
+
+/* 由发送序号求明文偏移和有效长度。尾块即使最先发送，仍按原始文件末尾截断。 */
+static UINT burn_block(const burn_plan_t *plan, uint32_t index, uint32_t *offset)
+{
+#if SWD_SHUFFLE_ENABLE
+    index = plan->order[index];
+#endif
+    *offset = index * plan->block;
+    return (UINT)(plan->size - *offset > plan->block ? plan->block : plan->size - *offset);
+}
+
+static UINT burn_pad_tail(uint8_t *data, UINT valid, UINT unit)
+{
+    while(valid & (unit - 1U)) data[valid++] = 0xFFU;
+    return valid;
+}
+
+/* 单通道先检查额度并开启 RAM 会话，再按本次块序烧录和校验主固件，最后处理 OPT。
  * 完整成功才提交扣次，失败或未完成时断电均不扣。
  * 返回 - 无 */
 void mode4(void)
 {
+    burn_plan_t *plan = &g_burn_plan[0];  /* 单通道模式只使用 A 的计划。 */
+    uint32_t block, offset;              /* 本次传输序号与对应的原文件偏移（字节）。 */
 	uint8_t err_flag = 0, is_ext_algo = 0;
 	uint32_t ret, i, j;
 	uint32_t ulReadNum, bin_size;
@@ -1502,7 +1596,8 @@ quota_rejected:
 			uint32_t fw_size = sealed_size(&asset);
 			ret = sealed_read(&asset, DATA_BUFFER, 2048, &ulReadNum);
 			burn_time_stage(0, BT_OTHER);
-			if(ret == FR_OK && ulReadNum != 0)
+			/* 至少读齐普通头的 14 个字段，才能使用其中的算法长度和页长。 */
+			if(ret == FR_OK && ulReadNum >= PROG_TARGET_EXT_HDR_SIZE - 12U)
 			{
 				uint32_t algo_size = ((program_target_t *)DATA_BUFFER)->algo_size;
 				uint32_t hdr_size;
@@ -1526,12 +1621,21 @@ quota_rejected:
 					goto download_return;
 				}
 				/* 只读取了2048字节，算法块必须放得下，否则目标端会执行未初始化数据 */
-				if(algo_size > 2048U - hdr_size)
+				if(algo_size > 2048U - hdr_size || ulReadNum != fw_size)
 				{
 					burn_time_stage(0, BT_IO);
 					sealed_close(&asset);
 					burn_time_stage(0, BT_OTHER);
 					show_download_status("ALGO SIZE ERR");
+					goto download_return;
+				}
+				/* 先检查主固件和补齐字节能否放入目标，再允许初始化算法和擦除。 */
+				if(!burn_plan_init(0, (program_target_t *)DATA_BUFFER, &group))
+				{
+					burn_time_stage(0, BT_IO);
+					sealed_close(&asset);
+					burn_time_stage(0, BT_OTHER);
+					show_download_status("BIN SIZE");
 					goto download_return;
 				}
 				err_flag = 1;
@@ -1669,30 +1773,38 @@ quota_rejected:
 			show_download_status("\xD5\xFD\xD4\xDA\xC9\xD5\xC2\xBC\xB9\xCC\xBC\xFE"); /* 显示文字：正在烧录固件 */
 			OLED_Refresh();
 			
-			bin_size = sealed_size(&asset);
-			taskENTER_CRITICAL();
-			for(i = 0; i < bin_size;)
+			/* 同一槽位重新打开后仍须匹配擦除前核对的长度。 */
+			bin_size = plan->size;
+			if(sealed_size(&asset) != bin_size)
 			{
+				sealed_close(&asset);
+				show_download_status("BIN SIZE");
+				goto download_return;
+			}
+			taskENTER_CRITICAL();
+			/* i 只累计成功写入的有效字节，目标地址和解密偏移取自同一个原块号。 */
+			i = 0;
+			for(block = 0; block < plan->count; block++)
+			{
+				UINT want = burn_block(plan, block, &offset);
 				burn_time_stage(0, BT_IO);
-				ret = sealed_read(&asset, (DATA_BUFFER + 2048), 2048, &ulReadNum);
+				ret = sealed_read_at(&asset, offset, DATA_BUFFER + 2048, want, &ulReadNum);
 				burn_time_stage(0, BT_OTHER);
-				if(ret == FR_OK && ulReadNum != 0)
+				if(ret == FR_OK && ulReadNum == want)
 				{
-					if(target_flash_program_page((program_target_t *)DATA_BUFFER, 							
-																			((program_target_t *)DATA_BUFFER)->flash_addr + i,
-																			(const uint8_t *)(DATA_BUFFER + 2048), ulReadNum) != ERROR_SUCCESS)
+					uint32_t addr = ((program_target_t *)DATA_BUFFER)->flash_addr + offset;
+					UINT length = burn_pad_tail(DATA_BUFFER + 2048, want, group.program_unit);
+					if(target_flash_program_page((program_target_t *)DATA_BUFFER, addr,
+					                             DATA_BUFFER + 2048, length) != ERROR_SUCCESS)
 					{
 						show_download_error("\x45\x52\x36\x3A\xC9\xD5\xC2\xBC\xCA\xA7\xB0\xDC", /* 显示文字：ER6:烧录失败 */
 						                    g_last_syscall_r0,
 						                    g_diag_step,
-						                    ((program_target_t *)DATA_BUFFER)->flash_addr + i);
+						                    addr);
 						break;
 					}
 					i += ulReadNum;
-					j = i;
-					j = (uint32_t)(j * 100.0/ bin_size);
-								
-					show_download_progress((uint8_t)j);
+					show_download_progress((uint8_t)(i * 100U / bin_size));
 				}
 				else 
 				{
@@ -1701,30 +1813,33 @@ quota_rejected:
 				}
 			}
 
-						/* 编程完成后校验固件 */
 			if(i == bin_size)
 			{
+#if SWD_SHUFFLE_ENABLE
+				burn_shuffle(0, 1U);
+#endif
 				show_download_status("\xD5\xFD\xD4\xDA\xD0\xA3\xD1\xE9\xB9\xCC\xBC\xFE"); /* 显示文字：正在校验固件 */
 				OLED_Refresh();
 				burn_time_stage(0, BT_IO);
 				sealed_close(&asset);
 				sprintf((char *)D, "0:/download/bin/%s", app_data.bin_name);
-				if(open_image_asset(&asset, (const char *)D, &group, SEALED_ROLE_PROGRAM) == FR_OK)
+				if(open_image_asset(&asset, (const char *)D, &group, SEALED_ROLE_PROGRAM) == FR_OK &&
+				   sealed_size(&asset) == bin_size)
 				{
 					burn_time_stage(0, BT_OTHER);
-					for(j = 0; j < bin_size; )
+					for(j = 0; j < plan->count; j++)
 					{
+						UINT want = burn_block(plan, j, &offset);
 						burn_time_stage(0, BT_IO);
-						ret = sealed_read(&asset, (DATA_BUFFER + 2048), 2048, &ulReadNum);
+						ret = sealed_read_at(&asset, offset, DATA_BUFFER + 2048, want, &ulReadNum);
 						burn_time_stage(0, BT_OTHER);
-						if(ret != FR_OK || ulReadNum == 0) { i = 0; break; }
+						if(ret != FR_OK || ulReadNum != want) { i = 0; break; }
 						burn_time_stage(0, BT_VERIFY);
 						if(target_flash_verify((program_target_t *)DATA_BUFFER,
-						                        ((program_target_t *)DATA_BUFFER)->flash_addr + j,
+						                        ((program_target_t *)DATA_BUFFER)->flash_addr + offset,
 						                        (const uint8_t *)(DATA_BUFFER + 2048),
 						                        ulReadNum) != ERROR_SUCCESS) { burn_time_stage(0, BT_OTHER); i = 0; break; }
 						burn_time_stage(0, BT_OTHER);
-						j += ulReadNum;
 					}
 				}
 				else { burn_time_stage(0, BT_OTHER); i = 0; }
@@ -1926,7 +2041,9 @@ quota_rejected:
 			}
 
 
-			swd_set_target_state_hw(RESET_RUN);
+			/* 乱序写入中断时向量表可能已经有效，只有主固件和所选 OPT 均成功才允许启动。 */
+			g_burn_ok = (i == bin_size && !opt_failed && opt_state != 2);
+			if(g_burn_ok) swd_set_target_state_hw(RESET_RUN);
 			swd_off();
 			TARGET_PWR_OFF;
 			if(i == bin_size)
@@ -1940,13 +2057,10 @@ quota_rejected:
 				else
 					show_download_status("\xC9\xD5\xC2\xBC\xB3\xC9\xB9\xA6");	/* 不加密 */ /* 显示文字：烧录成功 */
 
-				/* 只有全程无错才算自动模式烧录成功 */
-				if(!opt_failed && opt_state != 2)
-					g_burn_ok = 1;
-
 				OLED_Refresh();
 				for(volatile uint32_t _d = 0; _d < 500000; _d++);
-				swd_set_target_reset(0);
+				/* 释放复位会附带软件复位请求，失败时一并跳过。 */
+				if(g_burn_ok) swd_set_target_reset(0);
 			}
 			taskEXIT_CRITICAL();
 			burn_time_stage(0, BT_IO);
@@ -2136,6 +2250,16 @@ static FRESULT wf_read(uint8_t ch, burn_stage_t stage, sealed_file_t *fp, void *
 {
     burn_stage_t prev = wf_lock(ch, stage);
     FRESULT r = sealed_read(fp, buf, len, br);
+    burn_time_stage(ch, prev);
+    fs_unlock();
+    return r;
+}
+
+/* 两路共用认证缓冲区，定位、验签和解密须在同一把文件锁内完成。 */
+static FRESULT wf_read_at(uint8_t ch, sealed_file_t *fp, uint32_t offset, void *buf, UINT len, UINT *br)
+{
+    burn_stage_t prev = wf_lock(ch, BT_IO);
+    FRESULT r = sealed_read_at(fp, offset, buf, len, br);
     burn_time_stage(ch, prev);
     fs_unlock();
     return r;
@@ -2435,8 +2559,45 @@ static probe_result_t channel_probe(uint8_t ch, uint8_t may_yield, probe_purpose
     return result;
 }
 
+/* 按算法缓冲区拆分一个已补齐的块。只重试未启动的 SRAM 搬运，页启动后释放总线等待结果。 */
+static uint8_t channel_program_block(uint8_t ch, program_target_t *algo, uint32_t addr,
+                                     const uint8_t *data, UINT length, char *failure)
+{
+    while(length)
+    {
+        UINT n = length > algo->program_buffer_size ? algo->program_buffer_size : length;
+        uint8_t ok = 1U;
+        swd_lock(ch);
+        burn_time_stage(ch, BT_LOAD);
+        if(target_flash_program_prepare(algo, addr, data, n) != n)
+        {
+            uint8_t ack = swd_last_ack();
+            if(!swd_can_retry_ram_write(ack) || target_flash_program_prepare(algo, addr, data, n) != n)
+            { sprintf(failure, "SRAM %02X @%08lX", (unsigned)ack, (unsigned long)addr); ok = 0U; }
+        }
+        burn_time_stage(ch, ok ? BT_PAGE : BT_OTHER);
+        if(ok && !target_flash_program_start(algo, addr, n))
+        {
+            burn_time_stage(ch, BT_OTHER);
+            sprintf(failure, "START %02lX @%08lX", (unsigned long)g_diag_step, (unsigned long)addr); ok = 0U;
+        }
+        swd_unlock();
+        if(ok && !channel_wait_page(ch, addr, failure)) ok = 0U;
+        burn_time_stage(ch, BT_OTHER);
+        if(!ok) return 0U;
+        /* 上一页确认完成后才能复用该目标的 SRAM。 */
+        addr += n;
+        data += n;
+        length -= n;
+    }
+    return 1U;
+}
+
+/* 通道工作任务每颗芯片调用一次，ch 为 A(0) 或 B(1)。本路完整写入、读回及 OPT 成功后扣次。 */
 static void channel_burn(uint8_t ch)
 {
+    burn_plan_t *plan = &g_burn_plan[ch];
+    uint32_t block, offset;              /* 发送序号、对应的明文偏移（字节）。 */
     uint8_t *buf = g_ch_buf[ch];
     program_target_t *algo = (program_target_t *)buf;
     uint8_t is_ext = 0, ok = 1;
@@ -2499,7 +2660,8 @@ static void channel_burn(uint8_t ch)
         burn_active(0); return;
     }
     fw_size = sealed_size(&fd);
-    if(wf_read(ch, BT_IO, &fd, buf, 2048, &n) != FR_OK || n == 0U)
+    /* 头部不足 56 字节时不能读取上一颗芯片留在缓冲区中的算法字段。 */
+    if(wf_read(ch, BT_IO, &fd, buf, 2048, &n) != FR_OK || n < PROG_TARGET_EXT_HDR_SIZE - 12U)
     {
         wf_close(ch, BT_IO, &fd);
         burn_time_end(ch, 0U);
@@ -2517,8 +2679,10 @@ static void channel_burn(uint8_t ch)
         clear_image_plaintext(&group, buf, sizeof(g_ch_buf[ch]));
         burn_active(0); return;
     }
-    if(n != fw_size || !algo->program_buffer_size ||
-       algo->algo_size > 2048U - (is_ext ? PROG_TARGET_EXT_HDR_SIZE : (PROG_TARGET_EXT_HDR_SIZE - 12U)))
+    /* 擦除前确认目标容量、地址和编程缓冲区可容纳本次写入。 */
+    if(n != fw_size ||
+       algo->algo_size > 2048U - (is_ext ? PROG_TARGET_EXT_HDR_SIZE : (PROG_TARGET_EXT_HDR_SIZE - 12U)) ||
+       !burn_plan_init(ch, algo, &group))
     {
         wf_close(ch, BT_IO, &fd);
         burn_time_end(ch, 0U);
@@ -2598,34 +2762,19 @@ static void channel_burn(uint8_t ch)
         if(fr != FR_OK) { sprintf(failure, "OPEN %u", (unsigned)fr); ok = 0U; }
         else
         {
-            uint32_t page = algo->program_buffer_size;
-            if(page > 2048U) page = 2048U;
-            bin_size = sealed_size(&fd);
-            if(!bin_size || bin_size > algo->flash_size) { strcpy(failure, "BIN SIZE"); ok = 0U; }
+            /* 重新打开的镜像必须与擦除前生成的块序匹配。 */
+            bin_size = plan->size;
+            if(sealed_size(&fd) != bin_size) { strcpy(failure, "BIN SIZE"); ok = 0U; }
             w_status(ch, UI_PROGRESS_RUNNING, 15, "\xD5\xFD\xD4\xDA\xC9\xD5\xC2\xBC\xB9\xCC\xBC\xFE");
-            for(i = 0; i < bin_size && ok; )
+            /* 文件偏移与 Flash 地址同步跳转，进度仅累计已写入的有效字节。 */
+            i = 0;
+            for(block = 0; block < plan->count && ok; block++)
             {
-                uint32_t addr = algo->flash_addr + i;
-                UINT want = (UINT)(bin_size - i > page ? page : bin_size - i);
-                fr = wf_read(ch, BT_IO, &fd, buf + 2048, want, &n);
-                if(fr != FR_OK || n != want) { sprintf(failure, "READ %u @%08lX", (unsigned)fr, (unsigned long)i); ok = 0U; break; }
-                swd_lock(ch);
-                burn_time_stage(ch, BT_LOAD);
-                if(target_flash_program_prepare(algo, addr, buf + 2048, n) != n)
-                {
-                    uint8_t ack = swd_last_ack();
-                    if(!swd_can_retry_ram_write(ack) || target_flash_program_prepare(algo, addr, buf + 2048, n) != n)
-                    { sprintf(failure, "SRAM %02X @%08lX", (unsigned)ack, (unsigned long)addr); ok = 0U; }
-                }
-                burn_time_stage(ch, ok ? BT_PAGE : BT_OTHER);
-                if(ok && !target_flash_program_start(algo, addr, n))
-                {
-                    burn_time_stage(ch, BT_OTHER);
-                    sprintf(failure, "START %02lX @%08lX", (unsigned long)g_diag_step, (unsigned long)addr); ok = 0U;
-                }
-                swd_unlock();
-                if(ok && !channel_wait_page(ch, addr, failure)) ok = 0U;
-                burn_time_stage(ch, BT_OTHER);
+                UINT want = burn_block(plan, block, &offset);
+                fr = wf_read_at(ch, &fd, offset, buf + 2048, want, &n);
+                if(fr != FR_OK || n != want) { sprintf(failure, "READ %u @%08lX", (unsigned)fr, (unsigned long)offset); ok = 0U; break; }
+                ok = channel_program_block(ch, algo, algo->flash_addr + offset, buf + 2048,
+                                           burn_pad_tail(buf + 2048, n, group.program_unit), failure);
                 if(!ok) break;
                 i += n;
                 w_progress(ch, (uint8_t)(i * 100U / bin_size));
@@ -2641,13 +2790,18 @@ static void channel_burn(uint8_t ch)
         if(wf_open(ch, BT_IO, &fd, path, &group, SEALED_ROLE_PROGRAM) != FR_OK) { strcpy(failure, "VERIFY OPEN"); ok = 0U; }
         else
         {
-            for(j = 0; j < bin_size && ok; )
+#if SWD_SHUFFLE_ENABLE
+            burn_shuffle(ch, 1U);
+#endif
+            if(sealed_size(&fd) != bin_size) { strcpy(failure, "VERIFY SIZE"); ok = 0U; }
+            j = 0;
+            for(block = 0; block < plan->count && ok; block++)
             {
-                UINT want = (UINT)(bin_size - j > 2048U ? 2048U : bin_size - j);
+                UINT want = burn_block(plan, block, &offset);
                 error_t err;
-                fr = wf_read(ch, BT_IO, &fd, buf + 2048, want, &n);
-                if(fr != FR_OK || n != want) { sprintf(failure, "VREAD %u @%08lX", (unsigned)fr, (unsigned long)j); ok = 0U; break; }
-                addr = algo->flash_addr + j;
+                fr = wf_read_at(ch, &fd, offset, buf + 2048, want, &n);
+                if(fr != FR_OK || n != want) { sprintf(failure, "VREAD %u @%08lX", (unsigned)fr, (unsigned long)offset); ok = 0U; break; }
+                addr = algo->flash_addr + offset;
                 swd_lock(ch);
                 burn_time_stage(ch, BT_VERIFY);
                 err = target_flash_verify(algo, addr, buf + 2048, n);

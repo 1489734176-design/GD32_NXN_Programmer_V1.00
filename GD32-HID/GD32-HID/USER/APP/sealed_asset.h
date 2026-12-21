@@ -34,6 +34,8 @@ FRESULT sealed_open(sealed_file_t *asset, const char *path, uint8_t slot,
 /* A disk or authentication failure closes the reader and clears any output
  * already written by this call. A short successful read indicates end of file. */
 FRESULT sealed_read(sealed_file_t *asset, void *buf, UINT len, UINT *read_len);
+/* 从明文偏移 offset（字节）开始认证并读取，成功时不改变顺序游标，出错处理同上。 */
+FRESULT sealed_read_at(sealed_file_t *asset, uint32_t offset, void *buf, UINT len, UINT *read_len);
 FRESULT sealed_close(sealed_file_t *asset);
 uint32_t sealed_size(const sealed_file_t *asset);
 const uint8_t *sealed_revision(const sealed_file_t *asset);

@@ -223,7 +223,17 @@ fail:
     return result;
 }
 
+/* 从顺序游标读取，成功才按实际明文字节数推进，保留算法和 OPT 的顺序读语义。 */
 FRESULT sealed_read(sealed_file_t *asset, void *buf, UINT len, UINT *read_len)
+{
+    FRESULT result = sealed_read_at(asset, asset ? asset->offset : 0U, buf, len, read_len);
+    if (result == FR_OK)
+        asset->offset += *read_len;
+    return result;
+}
+
+/* 从明文偏移 offset 读取至多 len 字节，不改变顺序游标。失败时清除本次已输出的明文。 */
+FRESULT sealed_read_at(sealed_file_t *asset, uint32_t offset, void *buf, UINT len, UINT *read_len)
 {
     uint8_t *output = (uint8_t *)buf;
     uint32_t block, begin, written = 0;
@@ -238,9 +248,10 @@ FRESULT sealed_read(sealed_file_t *asset, void *buf, UINT len, UINT *read_len)
     if (buf == NULL && len != 0)
         return FR_INVALID_PARAMETER;
 
-    while (written < len && asset->offset < asset->length) {
-        block = asset->offset / SEALED_BLOCK_SIZE;
-        begin = asset->offset % SEALED_BLOCK_SIZE;
+    /* 随机定位后仍逐块认证，再按绝对偏移解密，包括不对齐的首尾片段。 */
+    while (written < len && offset < asset->length) {
+        block = offset / SEALED_BLOCK_SIZE;
+        begin = offset % SEALED_BLOCK_SIZE;
         length = block_length(asset, block);
         result = auth_block(asset, block, length);
         if (result != FR_OK) {
@@ -251,8 +262,8 @@ FRESULT sealed_read(sealed_file_t *asset, void *buf, UINT len, UINT *read_len)
         take = length - begin;
         if (take > len - written)
             take = len - written;
-        decrypt_range(asset->enc_key, asset->offset, ciphertext + begin, output + written, take);
-        asset->offset += take;
+        decrypt_range(asset->enc_key, offset, ciphertext + begin, output + written, take);
+        offset += take;
         written += take;
     }
     *read_len = (UINT)written;

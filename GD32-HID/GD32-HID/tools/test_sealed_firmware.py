@@ -207,12 +207,33 @@ class SealedFirmwareTest(unittest.TestCase):
         return self.call("sealed_open", 0x20006000, slot, role,
                          0x20006020 if expected_revision else 0)
 
-    def read(self, count):
+    def read(self, count, offset=None):
+        """调用 AC5 读接口，省略明文偏移时使用原顺序游标。"""
         self.uc.mem_write(0x20006060, b"\xde\xad\xbe\xef")
         self.uc.mem_write(0x20007000, b"\xcc" * count)
-        result = self.call("sealed_read", 0x20007000, count, 0x20006060)
+        args = (0x20007000, count, 0x20006060)
+        if offset is None:
+            result = self.call("sealed_read", *args)
+        else:
+            result = self.call("sealed_read_at", offset, *args)
         actual, = struct.unpack("<I", self.uc.mem_read(0x20006060, 4))
         return result, actual, bytes(self.uc.mem_read(0x20007000, count))
+
+    def test_offset_reads_do_not_advance_sequential_cursor(self):
+        """跨块、回跳和越过文件尾均不改变下一次顺序读取的位置。"""
+        self.assertEqual(self.open(), FR_OK)
+        self.assertEqual(self.read(13), (FR_OK, 13, PROGRAM[:13]))
+        for offset in (1024, 509, 0, len(PROGRAM), 0xffffffff):
+            chunk = PROGRAM[offset:offset + 550]
+            self.assertEqual(self.read(550, offset), (FR_OK, len(chunk), chunk.ljust(550, b"\xcc")))
+        self.assertEqual(self.read(23), (FR_OK, 23, PROGRAM[13:36]))
+
+    def test_offset_read_rejects_corrupt_block_and_wipes_partial_output(self):
+        """定位读跨入损坏块时应清除已输出部分，并关闭失效的文件。"""
+        self.set_file(self.vector[:-1] + bytes([self.vector[-1] ^ 1]))
+        self.assertEqual(self.open(), FR_OK)
+        self.assertEqual(self.read(24, 1015), (FR_DENIED, 0, b"\0" * 9 + b"\xcc" * 15))
+        self.assertEqual(self.read(1), (FR_INVALID_OBJECT, 0, b"\xcc"))
 
     def test_publisher_matches_openssl_and_firmware_reads_across_blocks(self):
         from publisher_seal import _seal_asset

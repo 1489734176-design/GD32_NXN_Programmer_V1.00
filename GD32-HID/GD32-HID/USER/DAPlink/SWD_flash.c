@@ -84,7 +84,7 @@ error_t target_flash_uninit(program_target_t *algo)
  * algo - Flash算法描述，需提供program_buffer/program_buffer_size/program_page
  * addr - 目标Flash起始地址
  * buf  - 源数据缓冲区
- * size - 待写入字节数，超过缓冲区大小时自动分多次写入
+ * size - 本次写入字节数（含调用方按编程单位补齐的尾部），超过缓冲区时自动分多次写入
  * 返回 - ERROR_SUCCESS=全部写入成功，ERROR_ALGO_DATA_SEQ=数据搬到SRAM失败，
  *        ERROR_WRITE=算法program_page返回非0 */
 error_t target_flash_program_page(program_target_t *algo, uint32_t addr, const uint8_t *buf, uint32_t size)
@@ -101,12 +101,12 @@ error_t target_flash_program_page(program_target_t *algo, uint32_t addr, const u
             return ERROR_ALGO_DATA_SEQ;
         }
 
-        // 执行Flash编程
+        /* 只编程本次实际送到 SRAM 的字节，短尾块可能先写，不能把旧数据写入余下空间。 */
         burn_time_stage(0, BT_PAGE);
         if (!swd_flash_syscall_exec(&algo->sys_call_s,
                                     algo->program_page,
                                     addr,
-                                    algo->program_buffer_size,
+                                    write_size,
                                     algo->program_buffer,
                                     0))
         {
