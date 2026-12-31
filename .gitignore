@@ -43,17 +43,10 @@ NX-Bootloader.bin
 /Bootloader/Bootloader/DAPlink/MDK-ARM/GD32F10X_OBJ_USBDISK/
 /Bootloader/Bootloader/DAPlink/MDK-ARM/GD32F10X_EVAL_USBDISK/
 _nx_release_seal.py
-/output/nx-push-encrypted-image-release/
-/output/nx-unbound-image-release/
-/output/nx-usb-upgrade-release/
-/output/nx-raw-usb-dev-release/
-/output/nx-firmware-upgrade-*/
+# 输出/构建产物目录整体忽略（发布包、测试报告、临时固件等不纳入版本管理）
+/output/
 # Local authorized publisher EXE and station-only paired bootloaders (not customer files).
-/output/nx-writer-sealed-storage-*/
 /工位私有/
-/output/nx-writer-protected/
-/output/NX-Writer-免发布凭证/
-/output/nx-writer-windows-smoke/protected/
 
 # ===== 资料目录下的 Keil 编译中间产物 =====
 资料/**/Objects/
